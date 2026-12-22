@@ -1,0 +1,54 @@
+# Privado / local (NUNCA subir al repo)
+AGENTS.local.md
+*.local.md
+.env
+.env.*
+
+# Archivos del juego, dumps, saves, cachés y runtimes pesados
+game/
+games/
+dumps/
+saves/
+cache/
+logs/
+runtime/
+dist/
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.pak
+*.rpf
+*.xvd
+*.xvc
+*.bin
+*.dxil
+*.cso
+
+# Repositorios de referencia clonados localmente
+refs/*
+!refs/README.md
+
+# Build artifacts (Rust / CMake / Python)
+target/
+build/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Capturas y artefactos de prueba local
+playtest_out/
+captures/
+*.mp4
+*.mkv
+*.png
+*.bmp
+*.jpg
+!docs/**/*.png
+
+# IDEs / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

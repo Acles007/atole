@@ -1,0 +1,10 @@
+[package]
+name = "atole-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+atole-core = { path = "../atole-core" }
+atole-mh = { path = "../atole-mh" }
+atole-amd-fallback = { path = "../atole-amd-fallback" }

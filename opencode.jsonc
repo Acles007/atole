@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Instrucciones cargadas automáticamente al abrir OpenCode en este repo.
+  // Mantiene sincronía exacta con Antigravity usando AGENTS.md + HANDOFF.md.
+  "instructions": [
+    "AGENTS.md",
+    "HANDOFF.md"
+  ],
+  "watcher": {
+    "ignore": [
+      "target/**",
+      "build/**",
+      "refs/**",
+      "runtime/**",
+      "game/**",
+      "dumps/**",
+      "cache/**",
+      "captures/**"
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+# Local Machine Context (PRIVATE — copy to AGENTS.local.md, NEVER commit)
+
+## Local Paths (example — customize on your PC)
+- Repo checkout: `C:\path\to\atole`
+- Local test executable dir: `D:\isolated_test_title\`
+- Local `mesh-hybrid-rs` checkout: `C:\path\to\mesh-hybrid-rs`
+
+## Local Hardware Profile
+- CPU/APU: AMD Ryzen 7 7730U (8C/16T)
+- GPU: AMD Radeon Graphics (Vega 8 / GCN 5, MeshShader Tier-0, No Hardware DXR)
+- RAM: 32 GB DDR4 (UMA shared)
+- OS: Windows 10 IoT Enterprise LTSC + Agility SDK 1.620.2
+
+## Local Verification Rules
+- Always keep Windows pagefile >= 24 GB before launching full title smoke tests.
+- Never run capture overlays during benchmark timing passes (`ATOLE_CAPTURE=0`).
