@@ -41,6 +41,7 @@ pub mod convert_ms;
 pub mod dxbc;
 pub mod ir;
 pub mod meta;
+pub mod ps_sanitize;
 pub mod pull_vs;
 pub mod static_topo;
 
@@ -96,7 +97,8 @@ pub use convert_ms::{
 pub use dxbc::{
     build_dxil_part, dxbc_md5, null_vs_bytecode, parse_dxil_part, parse_hash_part, parse_psv0,
     parse_rdef_header, parse_sfi0, parse_sig1, shader_needs_native16, DxbcContainer, DxbcPart,
-    DxbcSigElement, DxilProgramHeader, Psv0Info, RdefHeader,
+    DxbcSigElement, DxilProgramHeader, Psv0Info, RdefHeader, SFI0_NATIVE_16BIT_OPS,
+    SFI0_REQUIRES_BARYCENTRICS,
 };
 pub use meta::{
     cache_meta_matches_request, compute_bundle_crc, compute_bundle_crc_ex,
@@ -104,6 +106,10 @@ pub use meta::{
     parse_ms_info, set_tier0_vs_meta, should_prefer_direct_r16,
     should_prefer_direct_r16_from_dxbc, should_prefer_direct_r16_with_mode, tier0_vs_meta,
     validate_variant_basic, AsInfo, CacheMatchRequest, MetaFile, MsInfo, MsMeta, VariantMeta,
+};
+pub use ps_sanitize::{
+    dxbc_requires_barycentrics, sanitize_ps_barycentrics_ll, PsBarycentricsSanitize,
+    SHADER_FLAG_BARYCENTRICS,
 };
 pub use pull_vs::{
     analyze_pull_vs_eligibility, analyze_pull_vs_eligibility_from_dxbc, convert_ms_to_pull_vs,

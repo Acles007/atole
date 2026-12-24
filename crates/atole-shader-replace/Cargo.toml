@@ -1,0 +1,53 @@
+[package]
+name = "atole-shader-replace"
+description = "Shader replacement loader/validator and no-DXR miss forms (port of vodka and pascalvodka)"
+version.workspace = true
+# Upstream `larp-gpu::shader_replace` uses let chains and edition-2024 syntax.
+edition = "2024"
+license.workspace = true
+
+[lib]
+name = "atole_shader_replace"
+path = "src/lib.rs"
+
+[dependencies]
+larp-shader = { package = "atole-shader", path = "../atole-shader" }
+blake3 = { package = "atole-blake3", path = "../atole-blake3" }
+atole-amd-fallback = { path = "../atole-amd-fallback" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+# Mirrors refs/vodka's workspace lint policy for the ported loader/validator.
+# The newer clippy style lints below fire on behavior-preserving upstream code,
+# so they are allowed at crate level to keep the port reviewable against upstream.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
+collapsible_if = "allow"
+explicit_counter_loop = "allow"
+extend_with_drain = "allow"
+for_kv_map = "allow"
+if_same_then_else = "allow"
+int_plus_one = "allow"
+let_and_return = "allow"
+manual_contains = "allow"
+manual_flatten = "allow"
+manual_is_multiple_of = "allow"
+manual_map = "allow"
+manual_range_contains = "allow"
+manual_slice_fill = "allow"
+needless_bool = "allow"
+question_mark = "allow"
+redundant_closure = "allow"
+redundant_guards = "allow"
+single_match = "allow"

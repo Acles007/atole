@@ -1,0 +1,11 @@
+[package]
+name = "atole-tracy"
+description = "No-op local substitute for larp-tracy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "larp_tracy"
+
+[dependencies]

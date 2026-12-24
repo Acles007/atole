@@ -1,0 +1,11 @@
+[package]
+name = "atole-zlib"
+description = "Pure-Rust zlib/DEFLATE inflater (local substitute for zlib-rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "zlib_rs"
+
+[dependencies]

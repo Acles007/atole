@@ -7,6 +7,10 @@ name = "atole-amd-fallback"
 version = "0.1.0-alpha.0"
 
 [[package]]
+name = "atole-blake3"
+version = "0.1.0-alpha.0"
+
+[[package]]
 name = "atole-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -19,7 +23,14 @@ dependencies = [
 name = "atole-core"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "atole-amd-fallback",
+ "atole-blake3",
  "atole-mh",
+ "atole-shader",
+ "atole-shader-replace",
+ "atole-zlib",
+ "mh-d3d12-raw",
+ "windows-sys",
 ]
 
 [[package]]
@@ -33,19 +44,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "atole-shader"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "atole-blake3",
+ "atole-tracy",
+ "atole-zlib",
+ "windows-sys",
+]
+
+[[package]]
+name = "atole-shader-replace"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "atole-amd-fallback",
+ "atole-blake3",
+ "atole-shader",
+]
+
+[[package]]
+name = "atole-tracy"
+version = "0.1.0-alpha.0"
+
+[[package]]
+name = "atole-zlib"
+version = "0.1.0-alpha.0"
+
+[[package]]
 name = "mh-abi"
-version = "0.10.8"
+version = "0.10.9"
 
 [[package]]
 name = "mh-d3d12-raw"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "mh-dxil"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",

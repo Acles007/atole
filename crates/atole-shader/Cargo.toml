@@ -1,0 +1,64 @@
+[package]
+name = "atole-shader"
+description = "Xbox shader containers (DXBC/DXIL + precompiled GFX10) to host shaders."
+version.workspace = true
+# Upstream `larp-shader` is edition 2024 (let chains throughout); inherit the
+# workspace version/license but keep the source's required edition.
+edition = "2024"
+license.workspace = true
+
+[lib]
+name = "larp_shader"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = { package = "atole-blake3", path = "../atole-blake3" }
+zlib-rs = { package = "atole-zlib", path = "../atole-zlib" }
+larp-tracy = { package = "atole-tracy", path = "../atole-tracy" }
+windows-sys = { version = "0.101", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }
+
+[build-dependencies]
+blake3 = { package = "atole-blake3", path = "../atole-blake3" }
+
+[features]
+# Debugging switches (emitted-module dumps and the like).
+diagnostics = []
+# Host D3D12 pipeline checks (`emit::host`) are intentionally not ported yet.
+# host = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+# Mirrors refs/vodka's workspace lint policy for the ported translator. The
+# newer clippy style lints below fire on behavior-preserving upstream code, so
+# they are allowed at crate level to keep the port reviewable against upstream.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
+collapsible_if = "allow"
+explicit_counter_loop = "allow"
+extend_with_drain = "allow"
+for_kv_map = "allow"
+if_same_then_else = "allow"
+int_plus_one = "allow"
+let_and_return = "allow"
+manual_contains = "allow"
+manual_flatten = "allow"
+manual_is_multiple_of = "allow"
+manual_map = "allow"
+manual_range_contains = "allow"
+manual_slice_fill = "allow"
+needless_bool = "allow"
+question_mark = "allow"
+redundant_closure = "allow"
+redundant_guards = "allow"
+single_match = "allow"

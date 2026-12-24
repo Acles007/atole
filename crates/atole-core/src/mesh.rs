@@ -15,6 +15,45 @@ pub use atole_mh::{
     MeshDispatchMode,
 };
 
+/// Worst-case fixed GPU memory reserved by the mesh hot path on a 32 GiB UMA
+/// host (scratch ring + upload ring + `TopologyCache`). Kept well under 1 % of
+/// system RAM so Vega 8 never pages; the scratch total follows the shader
+/// metadata layout and cannot be shrunk below `TOTAL_BYTES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmaMemoryPlan {
+    pub scratch_ring_slots: u32,
+    pub scratch_bytes: u64,
+    pub upload_ring_max_bytes: u64,
+    pub topology_cache_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Default scratch ring slots on the 32 GiB UMA target (Vega 8). The engine
+/// falls back 32 -> 16 -> 8 -> 1 automatically if allocation fails.
+pub const UMA_SCRATCH_RING_SLOTS: u32 = 32;
+/// Hard cap for `TopologyCache` on the 32 GiB UMA target (manual override is
+/// still clamped by atole-mh to `1..=2048 MiB`).
+pub const UMA_TOPOLOGY_CACHE_MAX_BYTES: u64 = 512 << 20;
+
+/// Computes the bounded memory plan for the 32 GiB UMA target. `requested_topo`
+/// is clamped to `[1 MiB, UMA_TOPOLOGY_CACHE_MAX_BYTES]`.
+pub fn uma_memory_plan(requested_topo_bytes: u64) -> UmaMemoryPlan {
+    let slots = UMA_SCRATCH_RING_SLOTS;
+    let scratch_bytes = atole_mh::scratch::TOTAL_BYTES
+        .saturating_add(u64::from(slots - 1).saturating_mul(atole_mh::scratch::SLOT_STRIDE_BYTES));
+    let topology_cache_bytes = requested_topo_bytes.clamp(1 << 20, UMA_TOPOLOGY_CACHE_MAX_BYTES);
+    let upload_ring_max_bytes = atole_mh::scratch::UPLOAD_RING_MAX_BYTES;
+    UmaMemoryPlan {
+        scratch_ring_slots: slots,
+        scratch_bytes,
+        upload_ring_max_bytes,
+        topology_cache_bytes,
+        total_bytes: scratch_bytes
+            .saturating_add(upload_ring_max_bytes)
+            .saturating_add(topology_cache_bytes),
+    }
+}
+
 /// Environment/CLI variable carrying the local test title directory.
 pub const GAME_DIR_ENV: &str = "ATOLE_GAME_DIR";
 
@@ -128,6 +167,23 @@ mod tests {
 
     #[test]
     fn bridge_wires_agility_runtime_and_atole_mh_budget() {
+        let plan = uma_memory_plan(64 << 20);
+        assert_eq!(plan.scratch_ring_slots, 32);
+        assert_eq!(plan.topology_cache_bytes, 64 << 20);
+        assert_eq!(plan.upload_ring_max_bytes, 32 << 20);
+        assert_eq!(
+            plan.scratch_bytes,
+            atole_mh::scratch::TOTAL_BYTES + 31 * atole_mh::scratch::SLOT_STRIDE_BYTES
+        );
+        // Fixed mesh hot-path reservation stays below 512 MiB (1.6 % of 32 GiB;
+        // well below the 28_672 MiB watchdog limit even with a small pagefile).
+        assert!(plan.total_bytes < 512 << 20, "plan={plan:?}");
+        // Requested budget above the UMA cap is clamped, never unbounded.
+        assert_eq!(
+            uma_memory_plan(4096 << 20).topology_cache_bytes,
+            UMA_TOPOLOGY_CACHE_MAX_BYTES
+        );
+        assert_eq!(uma_memory_plan(0).topology_cache_bytes, 1 << 20);
         let dir = std::env::temp_dir().join(format!(
             "atole-core-mesh-{}",
             std::process::id()

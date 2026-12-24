@@ -120,6 +120,10 @@ pub struct RootSigRewrite {
     pub gfx_param_map: Vec<i32>,
     /// Original parameter index -> trimmed compute-variant index (`-1` removed).
     pub compute_param_map: Vec<i32>,
+    /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` parameters that
+    /// were converted to root CBVs in the GFX variant to fit the 64-DWORD
+    /// budget. Empty unless the GFX variant overflowed. Not a binary format.
+    pub gfx_cbv_shrink: Vec<(u32, u32)>,
     /// Original (untrimmed) parameter layouts, indexed by game root args.
     pub params: Vec<RsParamLayout>,
 }
@@ -142,6 +146,10 @@ pub struct RsEmuInfo {
     pub off_is_cbv: bool,
     pub gfx_param_map: Arc<[i32]>,
     pub compute_param_map: Arc<[i32]>,
+    /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` parameters
+    /// converted to root CBVs in the GFX variant. Propagated to `EmuPso` and
+    /// `PendingDispatch` just like `gfx_param_map`.
+    pub gfx_cbv_shrink: Arc<[(u32, u32)]>,
     pub params: Arc<[RsParamLayout]>,
     pub param_sig_info: Arc<[RootParamSigInfo]>,
     pub mesh: bool,
@@ -299,6 +307,65 @@ fn make_gfx_variant_attempt(
         }
     }
     (out_params, map, cost, out_samplers)
+}
+
+/// Shrinks oversized `32BIT_CONSTANTS` parameters of the GFX attempt into
+/// root CBVs (same register/space/visibility, flags NONE) ordered by savings
+/// descending (tie: original parameter index ascending) until the compute+GFX
+/// pair fits the 64-DWORD budget in full or compact mode. Records each
+/// conversion in `gfx_cbv_shrink` as `(original_param_idx, num_dwords)`.
+fn shrink_gfx_consts_to_cbv(
+    orig_params: &[D3D12RootParameter1],
+    gfx_params: &mut [D3D12RootParameter1],
+    gfx_param_map: &[i32],
+    gfx_cost: &mut u32,
+    compute_cost: u32,
+    gfx_cbv_shrink: &mut Vec<(u32, u32)>,
+) -> Option<bool> {
+    if compute_cost.saturating_add(OVERHEAD_COMPACT) > ROOT_SIG_BUDGET {
+        return None;
+    }
+    let mut cands: Vec<(u32, usize, usize, u32)> = Vec::new(); // (orig_idx, gfx_idx, num_dwords, saving)
+    for (i, p) in orig_params.iter().enumerate() {
+        let gi = gfx_param_map.get(i).copied().unwrap_or(-1);
+        if gi < 0 || (gi as usize) >= gfx_params.len() {
+            continue;
+        }
+        if p.parameter_type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+            // SAFETY: Union field selected by `parameter_type`.
+            let n = unsafe { p.data.constants.num_32bit_values };
+            if n > 2 {
+                cands.push((i as u32, gi as usize, n as usize, n - 2));
+            }
+        }
+    }
+    cands.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+    for (orig_idx, gi, num, saving) in cands {
+        if gfx_params[gi].parameter_type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+            continue;
+        }
+        let p = &gfx_params[gi];
+        // SAFETY: Union field selected by `parameter_type`.
+        let (reg, space) = unsafe { (p.data.constants.shader_register, p.data.constants.register_space) };
+        let q = D3D12RootParameter1 {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            data: D3D12RootParameter1Union {
+                descriptor: D3D12RootDescriptor1 {
+                    shader_register: reg,
+                    register_space: space,
+                    flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            shader_visibility: p.shader_visibility,
+        };
+        gfx_params[gi] = q;
+        *gfx_cost = gfx_cost.saturating_sub(saving);
+        gfx_cbv_shrink.push((orig_idx, num as u32));
+        if let Some(mode) = choose_aux_mode(compute_cost, *gfx_cost) {
+            return Some(mode);
+        }
+    }
+    None
 }
 
 /// Returns `Some(off_is_cbv)` if the compute/gfx costs fit in full (`false`)
@@ -615,22 +682,45 @@ pub fn build_root_signature_variants(
     // GFX variant attempts:
     // 1. Keep ALL + PIXEL + MESH/AMP (remapping MESH->VERTEX, AMP->HULL) for
     //    Tier-0/v0.10.1 parity.
-    // 2. Only if attempt 1 cannot fit in full or compact mode (including the
-    //    compute variant cost), drop MESH/AMP and keep only ALL + PIXEL.
-    let (mut gfx_params, mut gfx_param_map, gfx_cost_with_mesh, mut gfx_samplers) =
+    //    If it does not fit in full/compact mode, shrink oversized
+    //    `32BIT_CONSTANTS` params into root CBVs (preserving every parameter
+    //    and visibility) before ever dropping MESH/AMP.
+    // 2. Only if attempt 1 cannot fit even after shrinking (including the
+    //    compute variant cost), drop MESH/AMP and keep only ALL + PIXEL,
+    //    applying the same shrink strategy.
+    let (mut gfx_params, mut gfx_param_map, mut gfx_cost_with_mesh, mut gfx_samplers) =
         make_gfx_variant_attempt(&params, &samplers, true);
-    let off_is_cbv =
-        if let Some(mode) = choose_aux_mode(compute_cost, gfx_cost_with_mesh) {
-            mode
-        } else {
-            let (params2, map2, cost2, samplers2) =
-                make_gfx_variant_attempt(&params, &samplers, false);
-            let mode = choose_aux_mode(compute_cost, cost2)?;
-            gfx_params = params2;
-            gfx_param_map = map2;
-            gfx_samplers = samplers2;
-            mode
-        };
+    let mut gfx_cbv_shrink: Vec<(u32, u32)> = Vec::new();
+    let off_is_cbv = if let Some(mode) = choose_aux_mode(compute_cost, gfx_cost_with_mesh) {
+        mode
+    } else if let Some(mode) = shrink_gfx_consts_to_cbv(
+        &params,
+        &mut gfx_params,
+        &gfx_param_map,
+        &mut gfx_cost_with_mesh,
+        compute_cost,
+        &mut gfx_cbv_shrink,
+    ) {
+        mode
+    } else {
+        let (mut params2, map2, mut cost2, samplers2) =
+            make_gfx_variant_attempt(&params, &samplers, false);
+        gfx_cbv_shrink.clear();
+        let mode = choose_aux_mode(compute_cost, cost2).or_else(|| {
+            shrink_gfx_consts_to_cbv(
+                &params,
+                &mut params2,
+                &map2,
+                &mut cost2,
+                compute_cost,
+                &mut gfx_cbv_shrink,
+            )
+        })?;
+        gfx_params = params2;
+        gfx_param_map = map2;
+        gfx_samplers = samplers2;
+        mode
+    };
 
     let uav = D3D12RootParameter1 {
         parameter_type: D3D12_ROOT_PARAMETER_TYPE_UAV,
@@ -752,6 +842,7 @@ pub fn build_root_signature_variants(
         off_is_cbv,
         gfx_param_map,
         compute_param_map,
+        gfx_cbv_shrink,
         params: orig_layouts,
     })
 }
@@ -802,6 +893,7 @@ fn make_rs_info(
     );
     let gfx_param_map: Arc<[i32]> = Arc::from(rw.gfx_param_map.as_slice());
     let compute_param_map: Arc<[i32]> = Arc::from(rw.compute_param_map.as_slice());
+    let gfx_cbv_shrink: Arc<[(u32, u32)]> = Arc::from(rw.gfx_cbv_shrink.as_slice());
     Box::leak(Box::new(Mutex::new(RsEmuInfo {
         original_hash64: hash64,
         original_blob: blob_copy,
@@ -818,6 +910,7 @@ fn make_rs_info(
         off_is_cbv: rw.off_is_cbv,
         gfx_param_map,
         compute_param_map,
+        gfx_cbv_shrink,
         params: params_arc,
         param_sig_info,
         mesh,
@@ -1107,6 +1200,7 @@ pub unsafe fn ensure_rs_variants(
     info.off_is_cbv = rw.off_is_cbv;
     info.gfx_param_map = Arc::from(rw.gfx_param_map.as_slice());
     info.compute_param_map = Arc::from(rw.compute_param_map.as_slice());
+    info.gfx_cbv_shrink = Arc::from(rw.gfx_cbv_shrink.as_slice());
     info.param_sig_info = Arc::from(
         rw.params
             .iter()
@@ -1401,7 +1495,11 @@ mod tests {
     }
 
     #[test]
-    fn build_62_dwords_mixed_full_and_param_maps_remap() {
+    fn build_62_dwords_mixed_shrinks_oversized_const_to_cbv_before_dropping() {
+        // Behavior change in v0.10.9: oversized GFX 32BIT_CONSTANTS params are
+        // converted to root CBVs (same register/space/visibility) so every
+        // game parameter (including MESH/AMP) is preserved in the GFX variant,
+        // instead of dropping MESH/AMP first.
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ser, deser) = init_cpu_rs_api();
         let params = [
@@ -1416,30 +1514,52 @@ mod tests {
         ];
         let blob = serialize_test_rs(ser, &params, &samplers);
         let rw = build_root_signature_variants(&blob, false).expect("trimmed 62 DW must fit");
-        assert!(!rw.off_is_cbv, "trimmed cost 42+12=54 fits full mode");
-        assert_eq!(rw.gfx_param_map, vec![-1, 0, 1]);
+        assert!(!rw.off_is_cbv, "shrunk gfx 42+12=54 fits full mode");
+        assert_eq!(rw.gfx_param_map, vec![0, 1, 2], "GFX keeps MESH/AMP attempt");
+        assert_eq!(
+            rw.gfx_cbv_shrink,
+            vec![(2, 22)],
+            "largest 32BIT_CONSTANTS param converted to CBV first"
+        );
         assert_eq!(rw.compute_param_map, vec![0, -1, 1]);
-        assert_eq!(rw.emu_uav, 2);
+        assert_eq!(rw.emu_uav, 2, "compute-variant index of u0");
         assert_eq!(rw.emu_args_compute, 4);
         assert_eq!(rw.emu_off_compute, 5);
-        assert_eq!(rw.emu_srv, 3);
-        assert_eq!(rw.emu_args_gfx, 4);
-        assert_eq!(rw.emu_off_gfx, 5);
+        assert_eq!(rw.emu_srv, 4);
+        assert_eq!(rw.emu_args_gfx, 5);
+        assert_eq!(rw.emu_off_gfx, 6);
 
         let g = inspect_rs_blob(deser, &rw.gfx_blob);
-        assert_eq!(g.cost, 54);
-        assert_eq!(g.param_regs[..2], [1, 2], "gfx keeps PIXEL then ALL");
+        assert_eq!(g.cost, 42 + 12);
+        assert_eq!(g.param_regs[..3], [0, 1, 2], "gfx keeps MESH then PIXEL then ALL");
         assert_eq!(
-            g.param_vis[..2],
-            [D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_ALL],
-            "gfx PIXEL/ALL visibility stays unchanged"
+            g.param_vis[..3],
+            [
+                D3D12_SHADER_VISIBILITY_VERTEX,
+                D3D12_SHADER_VISIBILITY_PIXEL,
+                D3D12_SHADER_VISIBILITY_ALL
+            ],
+            "gfx remaps MESH->VERTEX and keeps PIXEL/ALL unchanged"
         );
-        assert_eq!(g.sampler_regs, vec![1, 2]);
+        assert_eq!(
+            g.param_types[2],
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            "oversized ALL const param becomes a root CBV in GFX"
+        );
+        assert_eq!(g.sampler_regs, vec![0, 1, 2]);
         assert_eq!(
             g.sampler_vis,
-            vec![D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_ALL]
+            vec![
+                D3D12_SHADER_VISIBILITY_VERTEX,
+                D3D12_SHADER_VISIBILITY_PIXEL,
+                D3D12_SHADER_VISIBILITY_ALL
+            ]
         );
-        assert_eq!(g.param_types.last().copied(), Some(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS));
+        assert_eq!(
+            g.param_types.last().copied(),
+            Some(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS),
+            "aux off param stays full-mode constants"
+        );
 
         let c = inspect_rs_blob(deser, &rw.compute_blob);
         assert_eq!(c.cost, 54);
@@ -1452,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn build_64_dwords_mixed_full_and_maps_remap() {
+    fn build_64_dwords_mixed_shrinks_oversized_const_and_keeps_mesh() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ser, deser) = init_cpu_rs_api();
         let params = [
@@ -1468,13 +1588,119 @@ mod tests {
         let blob = serialize_test_rs(ser, &params, &samplers);
         let rw = build_root_signature_variants(&blob, false).expect("trimmed 64 DW must fit");
         assert!(!rw.off_is_cbv);
-        assert_eq!(rw.gfx_param_map, vec![-1, 0, 1]);
+        assert_eq!(rw.gfx_param_map, vec![0, 1, 2]);
+        assert_eq!(rw.gfx_cbv_shrink, vec![(2, 24)]);
         assert_eq!(rw.compute_param_map, vec![0, -1, 1]);
         let g = inspect_rs_blob(deser, &rw.gfx_blob);
         let c = inspect_rs_blob(deser, &rw.compute_blob);
-        assert_eq!(g.cost, 56);
-        assert_eq!(c.cost, 56);
+        assert_eq!(g.cost, 42 + 12);
+        assert_eq!(c.cost, 44 + 12);
+        assert_eq!(g.param_types[2], D3D12_ROOT_PARAMETER_TYPE_CBV);
         assert!(g.cost <= 64 && c.cost <= 64);
+    }
+
+    #[test]
+    fn build_real_63_dwords_keeps_all_17_params_shrinks_param0_full_mode() {
+        // Mirrors the real v0.10.9 repro root signature shape:
+        // 17 params, MESH params 0..7 = 28 DW (param0 b0 20 DW + 1 CBV + 6
+        // tables), PIXEL params 8..16 = 35 DW (param8 b0 20 DW + 7 CBVs + 1
+        // table), original flags 0xd1e (heap-direct + deny flags).
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ser, deser) = init_cpu_rs_api();
+        let aux = |kind: u32, reg: u32, vis: u32| -> D3D12RootParameter1 {
+            match kind {
+                0 => const_param(reg, 20, vis),
+                1 => D3D12RootParameter1 {
+                    parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    data: D3D12RootParameter1Union {
+                        descriptor: D3D12RootDescriptor1 {
+                            shader_register: reg,
+                            register_space: 0,
+                            flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    shader_visibility: vis,
+                },
+                _ => D3D12RootParameter1 {
+                    parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    data: D3D12RootParameter1Union {
+                        descriptor_table: mh_d3d12_raw::types::D3D12RootDescriptorTable1 {
+                            num_descriptor_ranges: 1,
+                            p_descriptor_ranges: &DT_RANGES[(reg as usize) % DT_RANGES.len()]
+                                as *const D3D12DescriptorRange1
+                                as *const c_void,
+                        },
+                    },
+                    shader_visibility: vis,
+                },
+            }
+        };
+        const fn dt_range(reg: u32) -> D3D12DescriptorRange1 {
+            D3D12DescriptorRange1 {
+                range_type: 0,
+                num_descriptors: 1,
+                base_shader_register: reg,
+                register_space: 0,
+                flags: 0,
+                offset_in_descriptors_from_table_start: 0,
+            }
+        }
+        static DT_RANGES: [D3D12DescriptorRange1; 6] = [
+            dt_range(0),
+            dt_range(1),
+            dt_range(2),
+            dt_range(3),
+            dt_range(4),
+            dt_range(5),
+        ];
+        let mut params = Vec::new();
+        // MESH params 0..7: cost 20 + 2 + 6 = 28.
+        params.push(aux(0, 0, D3D12_SHADER_VISIBILITY_MESH));
+        params.push(aux(1, 1, D3D12_SHADER_VISIBILITY_MESH));
+        for r in 0..6u32 {
+            params.push(aux(2, r, D3D12_SHADER_VISIBILITY_MESH));
+        }
+        // PIXEL params 8..16: cost 20 + 14 + 1 = 35.
+        params.push(aux(0, 0, D3D12_SHADER_VISIBILITY_PIXEL));
+        for r in 1..8u32 {
+            params.push(aux(1, r, D3D12_SHADER_VISIBILITY_PIXEL));
+        }
+        params.push(aux(2, 0, D3D12_SHADER_VISIBILITY_PIXEL));
+        assert_eq!(params.len(), 17);
+        // Inbox D3D12SerializeVersionedRootSignature rejects the heap-direct
+        // bits that appear in real Agility blobs (0xc00); use the DENY-only
+        // subset here and assert the same flag rewriting policy.
+        const ORIG_FLAGS: u32 = 0x011e;
+        let blob = serialize_test_rs_flags(ser, &params, &[], ORIG_FLAGS);
+        let rw = build_root_signature_variants(&blob, false)
+            .expect("63-DW real shape must fit after shrinking param0");
+        assert!(!rw.off_is_cbv, "full mode keeps 6-DW off aux param");
+        assert_eq!(rw.gfx_flags, 0x1, "GFX flags clear DENY and add ALLOW_IA");
+        assert_eq!(rw.gfx_param_map, (0..17).collect::<Vec<i32>>());
+        assert_eq!(rw.gfx_cbv_shrink, vec![(0, 20)]);
+        assert_eq!(rw.compute_param_map, {
+            let mut m = vec![-1i32; 17];
+            for (i, slot) in m.iter_mut().enumerate().take(8) {
+                *slot = i as i32;
+            }
+            m
+        });
+        let g = inspect_rs_blob(deser, &rw.gfx_blob);
+        assert_eq!(g.flags, 0x1);
+        assert_eq!(g.param_types.len(), 17 + 4, "all 17 params + 4 aux");
+        assert_eq!(g.cost, (28 + 35 - 18) + 12);
+        assert_eq!(g.cost, 57);
+        assert_eq!(g.param_types[0], D3D12_ROOT_PARAMETER_TYPE_CBV);
+        assert_eq!(g.param_vis[0], D3D12_SHADER_VISIBILITY_VERTEX);
+        assert_eq!(g.param_vis[8], D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(
+            g.param_types[17],
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+            "aux u0 keeps compute/gfx indices"
+        );
+        let c = inspect_rs_blob(deser, &rw.compute_blob);
+        assert_eq!(c.cost, 28 + 12);
+        assert_eq!(c.param_types.len(), 8 + 4);
     }
 
     #[test]
@@ -1555,7 +1781,10 @@ mod tests {
     }
 
     #[test]
-    fn build_large_mesh_pixel_drops_mesh_attempt_to_fit() {
+    fn build_large_mesh_pixel_shrinks_mesh_param_before_dropping() {
+        // Behavior change in v0.10.9: the MESH 30-DWORD constants param is
+        // converted to a root CBV in the GFX variant (saving 28 DW) so the
+        // MESH->VERTEX visibility is preserved instead of dropping MESH.
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ser, deser) = init_cpu_rs_api();
         let params = [
@@ -1570,27 +1799,29 @@ mod tests {
         ];
         let blob = serialize_test_rs(ser, &params, &samplers);
         let rw = build_root_signature_variants(&blob, false)
-            .expect("dropping MESH must make the large root signature fit");
-        assert!(!rw.off_is_cbv, "compute 50 + 12 = 62, gfx 40 + 12 = 52");
-        assert_eq!(
-            rw.gfx_param_map,
-            vec![-1, 0, 1],
-            "large GFX drops MESH and keeps PIXEL+ALL"
-        );
+            .expect("shrinking MESH const must make the large root signature fit");
+        assert!(!rw.off_is_cbv, "compute 50 + 12 = 62, shrunk gfx 42 + 12 = 54");
+        assert_eq!(rw.gfx_param_map, vec![0, 1, 2], "GFX keeps MESH attempt");
+        assert_eq!(rw.gfx_cbv_shrink, vec![(0, 30)]);
         assert_eq!(rw.compute_param_map, vec![0, -1, 1]);
 
         let g = inspect_rs_blob(deser, &rw.gfx_blob);
-        assert_eq!(g.cost, 40 + 12);
-        assert_eq!(g.param_regs[..2], [1, 2]);
+        assert_eq!(g.cost, 42 + 12);
+        assert_eq!(g.param_regs[..3], [0, 1, 2]);
         assert_eq!(
-            g.param_vis[..2],
-            [D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_ALL]
+            g.param_types[0],
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            "MESH b0 constants param shrinks to root CBV"
         );
-        assert_eq!(g.sampler_regs, vec![1, 2]);
         assert_eq!(
-            g.sampler_vis,
-            vec![D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_ALL]
+            g.param_vis[..3],
+            [
+                D3D12_SHADER_VISIBILITY_VERTEX,
+                D3D12_SHADER_VISIBILITY_PIXEL,
+                D3D12_SHADER_VISIBILITY_ALL
+            ]
         );
+        assert_eq!(g.sampler_regs, vec![0, 1, 2]);
 
         let c = inspect_rs_blob(deser, &rw.compute_blob);
         assert_eq!(c.cost, 50 + 12);
@@ -1601,6 +1832,60 @@ mod tests {
         );
         assert_eq!(c.sampler_regs, vec![0, 2]);
         assert!(c.sampler_vis.iter().all(|&v| v == D3D12_SHADER_VISIBILITY_ALL));
+    }
+
+    #[test]
+    fn build_large_unshrinkable_mesh_pixel_drops_mesh_attempt_to_fit() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ser, deser) = init_cpu_rs_api();
+        // 30 parameters of 2 DWORDs each (cannot shrink below 2) => GFX cost
+        // 60 does not fit compact (68 > 64); dropping MESH leaves 40 + 12 = 52.
+        let mut params = Vec::new();
+        for r in 0..10u32 {
+            params.push(const_param(r, 2, D3D12_SHADER_VISIBILITY_MESH));
+        }
+        for r in 10..20u32 {
+            params.push(const_param(r, 2, D3D12_SHADER_VISIBILITY_PIXEL));
+        }
+        for r in 20..30u32 {
+            params.push(const_param(r, 2, D3D12_SHADER_VISIBILITY_ALL));
+        }
+        let blob = serialize_test_rs(ser, &params, &[]);
+        let rw = build_root_signature_variants(&blob, false)
+            .expect("dropping MESH must make the large root signature fit");
+        assert!(!rw.off_is_cbv, "compute 40 + 12 = 52, gfx 40 + 12 = 52");
+        assert!(rw.gfx_cbv_shrink.is_empty());
+        let expected_map: Vec<i32> = (0..30)
+            .map(|i| if i < 10 { -1 } else { i - 10 })
+            .collect();
+        assert_eq!(rw.gfx_param_map, expected_map);
+        let expected_compute_map: Vec<i32> = (0..30)
+            .map(|i| {
+                if (10..20).contains(&i) {
+                    -1
+                } else if i < 10 {
+                    i
+                } else {
+                    i - 10
+                }
+            })
+            .collect();
+        assert_eq!(rw.compute_param_map, expected_compute_map);
+
+        let g = inspect_rs_blob(deser, &rw.gfx_blob);
+        assert_eq!(g.cost, 40 + 12);
+        assert_eq!(g.param_regs[..20], {
+            let mut v: Vec<u32> = (10..20u32).collect();
+            v.extend(20..30u32);
+            v
+        }[..]);
+        let c = inspect_rs_blob(deser, &rw.compute_blob);
+        assert_eq!(c.cost, 40 + 12);
+        assert_eq!(c.param_regs[..20], {
+            let mut v: Vec<u32> = (0..10u32).collect();
+            v.extend(20..30u32);
+            v
+        }[..]);
     }
 
     #[test]

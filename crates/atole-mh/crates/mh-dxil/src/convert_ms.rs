@@ -232,6 +232,41 @@ pub(crate) fn parse_store_vo(code: &str) -> Option<ParsedStoreVo> {
     })
 }
 
+pub(crate) struct ParsedStorePo {
+    pub(crate) ty: String,
+    pub(crate) sig_id: i64,
+    pub(crate) row: String,
+    pub(crate) col: i64,
+    pub(crate) vty: String,
+    pub(crate) val: String,
+    pub(crate) pi: String,
+}
+
+pub(crate) fn parse_store_po(code: &str) -> Option<ParsedStorePo> {
+    let t = code.trim();
+    let rest = t.strip_prefix("call void @dx.op.storePrimitiveOutput.")?;
+    let (ty, args_rest) = rest.split_once('(')?;
+    let args = args_rest.strip_suffix(')')?;
+    let parts: Vec<&str> = args.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 6 || parts[0] != "i32 172" {
+        return None;
+    }
+    let sig_id = parts[1].strip_prefix("i32 ")?.trim().parse::<i64>().ok()?;
+    let row = parts[2].strip_prefix("i32 ")?.trim().to_string();
+    let col = parts[3].strip_prefix("i8 ")?.trim().parse::<i64>().ok()?;
+    let (vty, val) = parts[4].split_once(' ')?;
+    let pi = parts[5].strip_prefix("i32 ")?.trim().to_string();
+    Some(ParsedStorePo {
+        ty: ty.to_string(),
+        sig_id,
+        row,
+        col,
+        vty: vty.to_string(),
+        val: val.trim().to_string(),
+        pi,
+    })
+}
+
 pub(crate) fn parse_set_mesh_counts(code: &str) -> Option<(String, String)> {
     let t = code.trim();
     let args = t
@@ -303,6 +338,9 @@ pub fn vs_mode_blocker(ms_ll_raw: &str) -> Result<Option<String>, DxilError> {
     let ms_ll = strip_debug_info(ms_ll_raw);
     let m = IrModule::parse(&ms_ll);
     let ei = entry_info_of(&m)?;
+    if ms_ll.contains("@dx.op.storePrimitiveOutput") {
+        return Ok(Some("per-primitive outputs".into()));
+    }
     let props_ref =
         md_ref(&ei.eitems[4]).ok_or_else(|| DxilError::InvalidIr("no shader flags".into()))?;
     let props = md_items(m.md_at(props_ref)?)?
@@ -462,11 +500,6 @@ pub fn convert_ms(
         ));
     }
     let legacy_handles = sk.major < 6 || (sk.major == 6 && sk.minor < 6);
-    if ms_ll.contains("@dx.op.storePrimitiveOutput") {
-        return Err(DxilError::Unsupported(
-            "unsupported op storePrimitiveOutput".into(),
-        ));
-    }
     if !opts.has_as && ms_ll.contains("@dx.op.getMeshPayload") {
         return Err(DxilError::Unsupported(
             "unsupported op getMeshPayload".into(),
@@ -477,6 +510,65 @@ pub fn convert_ms(
     let outputs = parse_sig_elements(&m, md_ref(&ei.sig[1]))?;
     if outputs.is_empty() {
         return Err(DxilError::InvalidIr("no vertex outputs".into()));
+    }
+
+    // Per-primitive outputs: only `SV_CullPrimitive` is supported, lowered to
+    // degenerate primitive indices via a groupshared flag array drained in an
+    // epilogue pass (order-independent with respect to `emitIndices`).
+    let prim_outputs = if ei.sig.len() > 2 {
+        parse_sig_elements(&m, md_ref(&ei.sig[2]))?
+    } else {
+        Vec::new()
+    };
+    let cull_ids: BTreeSet<i64> = prim_outputs
+        .iter()
+        .filter(|e| e.name.eq_ignore_ascii_case("SV_CullPrimitive"))
+        .map(|e| e.id)
+        .collect();
+    let has_other_prim_outputs = prim_outputs
+        .iter()
+        .any(|e| !e.name.eq_ignore_ascii_case("SV_CullPrimitive"));
+    let mut cull_active = false;
+    if ms_ll.contains("@dx.op.storePrimitiveOutput") {
+        if has_other_prim_outputs {
+            return Err(DxilError::Unsupported(
+                "per-primitive outputs other than SV_CullPrimitive unsupported".into(),
+            ));
+        }
+        for raw in ms_ll.split('\n') {
+            let code = raw.split(';').next().unwrap_or(raw).trim();
+            if code.starts_with("declare ") || !code.contains("@dx.op.storePrimitiveOutput") {
+                continue;
+            }
+            let po = parse_store_po(code).ok_or_else(|| {
+                DxilError::Unsupported(format!("unhandled mesh op form: {code}"))
+            })?;
+            if !cull_ids.contains(&po.sig_id) {
+                return Err(DxilError::Unsupported(format!(
+                    "storePrimitiveOutput for non-SV_CullPrimitive signature id {}",
+                    po.sig_id
+                )));
+            }
+            if po.col != 0 || !is_integer_literal(&po.row) {
+                return Err(DxilError::Unsupported(
+                    "unsupported SV_CullPrimitive store form".into(),
+                ));
+            }
+            if !matches!(po.ty.as_str(), "i32" | "i1")
+                || !matches!(po.vty.as_str(), "i32" | "i1")
+            {
+                return Err(DxilError::Unsupported(format!(
+                    "unsupported SV_CullPrimitive value type {} / {}",
+                    po.ty, po.vty
+                )));
+            }
+            cull_active = true;
+        }
+    }
+    if cull_active && opts.compacted {
+        return Err(DxilError::Unsupported(
+            "SV_CullPrimitive with compacted mode unsupported".into(),
+        ));
     }
 
     let props_ref =
@@ -518,6 +610,11 @@ pub fn convert_ms(
     if max_verts <= 0 || max_prims <= 0 {
         return Err(DxilError::InvalidIr(
             "invalid mesh shader output limits".into(),
+        ));
+    }
+    if cull_active && (max_prims + 1) * 4 > 32_768 {
+        return Err(DxilError::Unsupported(
+            "SV_CullPrimitive max_prims exceeds groupshared flag capacity".into(),
         ));
     }
     let topology_raw = parse_int(&st[3])?;
@@ -811,7 +908,9 @@ pub fn convert_ms(
             &format!("declare i32 @dx.op.legacyF32ToF16(i32, float) #{readnone}"),
         );
     }
-    if opts.compacted || !tail_fill {
+    {
+        // `dx.op.barrier` is required for the initial degenerate fill (and for
+        // the SV_CullPrimitive epilogue when active).
         let nodup = attr_group(&mut m, "noduplicate nounwind");
         ensure_decl(
             &mut m,
@@ -848,12 +947,29 @@ pub fn convert_ms(
             && (ln.contains("@dx.op.setMeshOutputCounts")
                 || ln.contains("@dx.op.emitIndices")
                 || ln.contains("@dx.op.storeVertexOutput")
+                || ln.contains("@dx.op.storePrimitiveOutput")
                 || ln.contains("@dx.op.getMeshPayload")))
     });
 
     let by_id: BTreeMap<i64, &SigElem> = outputs.iter().map(|e| (e.id, e)).collect();
     let fill_steps = (max_prims + nthreads - 1) / nthreads;
     let prim_idx_stride = verts_per_prim * out_index_size;
+
+    let degenerate_store = |addr: &str| -> String {
+        if is_line {
+            format!(
+                "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 %emu.gv, i32 %emu.gv, i32 undef, i32 undef, i8 3, i32 4)"
+            )
+        } else if use_r16 {
+            format!(
+                "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i16 %emu.gv16, i16 %emu.gv16, i16 %emu.gv16, i16 undef, i8 7, i32 2)"
+            )
+        } else {
+            format!(
+                "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 %emu.gv, i32 %emu.gv, i32 %emu.gv, i32 undef, i8 7, i32 4)"
+            )
+        }
+    };
 
     let degenerate_fill = |tag: &str, lo: Option<&str>| -> Vec<String> {
         let mut lines = Vec::new();
@@ -868,7 +984,10 @@ pub fn convert_ms(
                     "  %emu.{tag}k{j} = and i1 {cond}, %emu.{tag}ge{j}"
                 ));
                 lines.push(format!(
-                    "  br i1 %emu.{tag}k{j}, label %emu.{tag}s{j}, label %emu.{tag}n{j}"
+                    "  %emu.{tag}ok{j} = and i1 %emu.ok, %emu.{tag}k{j}"
+                ));
+                lines.push(format!(
+                    "  br i1 %emu.{tag}ok{j}, label %emu.{tag}s{j}, label %emu.{tag}n{j}"
                 ));
                 lines.push(format!("emu.{tag}s{j}:"));
                 lines.push(format!(
@@ -883,22 +1002,13 @@ pub fn convert_ms(
                     "  %emu.{tag}a{j}y = add i32 %emu.ib, %emu.{tag}a{j}x"
                 ));
                 lines.push(format!(
-                    "  %emu.{tag}a{j} = select i1 {cond}, i32 %emu.{tag}a{j}y, i32 {TRASH}"
+                    "  %emu.{tag}ok{j} = and i1 %emu.ok, {cond}"
+                ));
+                lines.push(format!(
+                    "  %emu.{tag}a{j} = select i1 %emu.{tag}ok{j}, i32 %emu.{tag}a{j}y, i32 {TRASH}"
                 ));
             }
-            if is_line {
-                lines.push(format!(
-                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.{tag}a{j}, i32 undef, i32 %emu.gv, i32 %emu.gv, i32 undef, i32 undef, i8 3, i32 4)"
-                ));
-            } else if use_r16 {
-                lines.push(format!(
-                    "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 %emu.{tag}a{j}, i32 undef, i16 %emu.gv16, i16 %emu.gv16, i16 %emu.gv16, i16 undef, i8 7, i32 2)"
-                ));
-            } else {
-                lines.push(format!(
-                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.{tag}a{j}, i32 undef, i32 %emu.gv, i32 %emu.gv, i32 %emu.gv, i32 undef, i8 7, i32 4)"
-                ));
-            }
+            lines.push(degenerate_store(&format!("%emu.{tag}a{j}")));
             if lo.is_some() {
                 lines.push(format!("  br label %emu.{tag}n{j}"));
                 lines.push(format!("emu.{tag}n{j}:"));
@@ -1160,7 +1270,14 @@ pub fn convert_ms(
     for orig_ln in &m.lines {
         if orig_ln.starts_with(&define) {
             in_main = true;
+            if cull_active {
+                out.push(format!(
+                    "@emu.cullflags = external addrspace(3) global [{} x i32], align 4",
+                    max_prims + 1
+                ));
+            }
             out.push(orig_ln.clone());
+            out.push("  %emu.primbound = alloca i32, align 4".into());
             if legacy_handles {
                 out.push(format!(
                     "  %emu.uav = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 {uav_id}, i32 0, i1 false)"
@@ -1244,6 +1361,12 @@ pub fn convert_ms(
             for (i, ch) in ['x', 'y', 'z'].iter().enumerate() {
                 out.push(format!("  %emu.t{ch} = mul i32 %emu.o{ch}, {}", tdims[i]));
             }
+            // Current primitive bound: `max_prims` until a
+            // `SetMeshOutputCounts(_, p)` executes, then that `p`. Fallback
+            // to `max_prims` keeps existing shaders that omit the call working.
+            out.push(format!(
+                "  store i32 {max_prims}, i32* %emu.primbound, align 4"
+            ));
             if opts.compacted {
                 out.push(format!(
                     "  %emu.aa0 = mul i32 %emu.g, {INDIRECT_DRAW_ARG_STRIDE}"
@@ -1284,8 +1407,37 @@ pub fn convert_ms(
                 out.push("emu.cont:".into());
                 continue;
             }
-            if !tail_fill {
-                out.extend(degenerate_fill("pf", None));
+            if cull_active {
+                let init_n = max_prims + 1;
+                let init_steps = (init_n + nthreads - 1) / nthreads;
+                for j in 0..init_steps {
+                    out.push(format!(
+                        "  %emu.cfi{j}p = add i32 %emu.tid, {}",
+                        j * nthreads
+                    ));
+                    out.push(format!(
+                        "  %emu.cfi{j}c = icmp ult i32 %emu.cfi{j}p, {init_n}"
+                    ));
+                    out.push(format!(
+                        "  %emu.cfi{j}i = select i1 %emu.cfi{j}c, i32 %emu.cfi{j}p, i32 {max_prims}"
+                    ));
+                    out.push(format!(
+                        "  %emu.cfi{j}g = getelementptr [{n} x i32], [{n} x i32] addrspace(3)* @emu.cullflags, i32 0, i32 %emu.cfi{j}i",
+                        n = max_prims + 1
+                    ));
+                    out.push(format!(
+                        "  store i32 0, i32 addrspace(3)* %emu.cfi{j}g, align 4"
+                    ));
+                }
+            }
+            // Always initialize every primitive slot to degenerate once per
+            // group so a slot can never retain indices from a previous
+            // dispatch/group even if the shader does not emit a primitive
+            // below `setMeshOutputCounts`'s primitive count.
+            out.extend(degenerate_fill("pf", None));
+            if cull_active {
+                out.push("  call void @dx.op.barrier(i32 80, i32 11)".into());
+            } else {
                 out.push("  call void @dx.op.barrier(i32 80, i32 3)".into());
             }
             out.push("  %emu.w0 = or i32 %emu.g, %emu.tid".into());
@@ -1315,6 +1467,56 @@ pub fn convert_ms(
         }
         if in_main && orig_ln.starts_with('}') {
             flush_stores(&mut out, &mut pending, &mut counter, &mut nan_sanitized)?;
+            if cull_active {
+                out.push("emu.cf_epi:".into());
+                out.push("  call void @dx.op.barrier(i32 80, i32 11)".into());
+                for j in 0..fill_steps {
+                    counter += 1;
+                    let p = format!("%emu.t{counter}");
+                    out.push(format!("  {p} = add i32 %emu.tid, {}", j * nthreads));
+                    counter += 1;
+                    let inb = format!("%emu.t{counter}");
+                    out.push(format!("  {inb} = icmp ult i32 {p}, {max_prims}"));
+                    counter += 1;
+                    let idx = format!("%emu.t{counter}");
+                    out.push(format!(
+                        "  {idx} = select i1 {inb}, i32 {p}, i32 {max_prims}"
+                    ));
+                    counter += 1;
+                    let gep = format!("%emu.t{counter}");
+                    out.push(format!(
+                        "  {gep} = getelementptr [{n} x i32], [{n} x i32] addrspace(3)* @emu.cullflags, i32 0, i32 {idx}",
+                        n = max_prims + 1
+                    ));
+                    counter += 1;
+                    let fl = format!("%emu.t{counter}");
+                    out.push(format!(
+                        "  {fl} = load i32, i32 addrspace(3)* {gep}, align 4"
+                    ));
+                    counter += 1;
+                    let isc = format!("%emu.t{counter}");
+                    out.push(format!("  {isc} = icmp ne i32 {fl}, 0"));
+                    counter += 1;
+                    let both = format!("%emu.t{counter}");
+                    out.push(format!("  {both} = and i1 {inb}, {isc}"));
+                    counter += 1;
+                    let live = format!("%emu.t{counter}");
+                    out.push(format!("  {live} = and i1 %emu.ok, {both}"));
+                    counter += 1;
+                    let ax = format!("%emu.t{counter}");
+                    out.push(format!("  {ax} = mul i32 {p}, {prim_idx_stride}"));
+                    counter += 1;
+                    let ay = format!("%emu.t{counter}");
+                    out.push(format!("  {ay} = add i32 %emu.ib, {ax}"));
+                    counter += 1;
+                    let addr = format!("%emu.t{counter}");
+                    out.push(format!(
+                        "  {addr} = select i1 {live}, i32 {ay}, i32 {TRASH}"
+                    ));
+                    out.push(degenerate_store(&addr));
+                }
+                out.push("  ret void".into());
+            }
             in_main = false;
             out.push(orig_ln.clone());
             continue;
@@ -1488,7 +1690,49 @@ pub fn convert_ms(
 
         flush_stores(&mut out, &mut pending, &mut counter, &mut nan_sanitized)?;
 
+        if let Some(po) = parse_store_po(&code) {
+            if !cull_active {
+                return Err(DxilError::Unsupported(format!(
+                    "unhandled mesh op form: {}",
+                    code.trim()
+                )));
+            }
+            let val_i32 = if po.vty == "i1" {
+                counter += 1;
+                let z = format!("%emu.t{counter}");
+                out.push(format!("  {z} = zext i1 {} to i32", po.val));
+                z
+            } else {
+                po.val.clone()
+            };
+            counter += 1;
+            let inb = format!("%emu.t{counter}");
+            out.push(format!(
+                "  {inb} = icmp ult i32 {}, {max_prims}",
+                po.pi
+            ));
+            counter += 1;
+            let idxv = format!("%emu.t{counter}");
+            out.push(format!(
+                "  {idxv} = select i1 {inb}, i32 {}, i32 {max_prims}",
+                po.pi
+            ));
+            counter += 1;
+            let gep = format!("%emu.t{counter}");
+            out.push(format!(
+                "  {gep} = getelementptr [{n} x i32], [{n} x i32] addrspace(3)* @emu.cullflags, i32 0, i32 {idxv}",
+                n = max_prims + 1
+            ));
+            out.push(format!(
+                "  store i32 {val_i32}, i32 addrspace(3)* {gep}, align 4"
+            ));
+            continue;
+        }
+
         if let Some((_v, p_cnt)) = parse_set_mesh_counts(&code) {
+            out.push(format!(
+                "  store i32 {p_cnt}, i32* %emu.primbound, align 4"
+            ));
             if tail_fill {
                 out.extend(degenerate_fill("tf", Some(&p_cnt)));
                 split_block = Some(cur_block.clone());
@@ -1501,14 +1745,36 @@ pub fn convert_ms(
                 *c += 1;
                 format!("%emu.t{c}")
             };
+            let bound = next_tmp(&mut counter);
+            out.push(format!(
+                "  {bound} = load i32, i32* %emu.primbound, align 4"
+            ));
             if opts.compacted {
+                let lane_max = next_tmp(&mut counter);
+                out.push(format!(
+                    "  {lane_max} = icmp ult i32 {p}, {max_prims}"
+                ));
+                let lane_bnd = next_tmp(&mut counter);
+                out.push(format!(
+                    "  {lane_bnd} = icmp ult i32 {p}, {bound}"
+                ));
+                let lane_p = next_tmp(&mut counter);
+                out.push(format!(
+                    "  {lane_p} = and i1 {lane_max}, {lane_bnd}"
+                ));
+                let lane_ok = next_tmp(&mut counter);
+                out.push(format!("  {lane_ok} = and i1 %emu.ok, {lane_p}"));
                 let nlanes = next_tmp(&mut counter);
                 out.push(format!(
-                    "  {nlanes} = call i32 @dx.op.waveAllOp(i32 135, i1 true)"
+                    "  {nlanes} = call i32 @dx.op.waveAllOp(i32 135, i1 {lane_ok})"
                 ));
                 let pref = next_tmp(&mut counter);
                 out.push(format!(
                     "  {pref} = call i32 @dx.op.wavePrefixOp(i32 136, i1 true)"
+                ));
+                let rank = next_tmp(&mut counter);
+                out.push(format!(
+                    "  {rank} = call i32 @dx.op.wavePrefixOp(i32 136, i1 {lane_ok})"
                 ));
                 let is_lead = next_tmp(&mut counter);
                 out.push(format!("  {is_lead} = icmp eq i32 {pref}, 0"));
@@ -1539,11 +1805,11 @@ pub fn convert_ms(
                     "  {base_prim} = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 {base_idx})"
                 ));
                 let slot = next_tmp(&mut counter);
-                out.push(format!("  {slot} = add i32 {base_prim}, {pref}"));
+                out.push(format!("  {slot} = add i32 {base_prim}, {rank}"));
                 let slot_cond = next_tmp(&mut counter);
                 out.push(format!("  {slot_cond} = icmp ult i32 {slot}, {max_prims}"));
                 let slot_ok = next_tmp(&mut counter);
-                out.push(format!("  {slot_ok} = and i1 %emu.ok, {slot_cond}"));
+                out.push(format!("  {slot_ok} = and i1 {lane_ok}, {slot_cond}"));
                 let stride = 3 * (opts.index_size as i64);
                 let off = next_tmp(&mut counter);
                 out.push(format!("  {off} = mul i32 {slot}, {stride}"));
@@ -1585,12 +1851,24 @@ pub fn convert_ms(
                 out.push(format!("  {t} = mul i32 {p}, {prim_idx_stride}"));
                 let a = next_tmp(&mut counter);
                 out.push(format!("  {a} = add i32 %emu.ib, {t}"));
+                let okp = next_tmp(&mut counter);
+                out.push(format!("  {okp} = icmp ult i32 {p}, {max_prims}"));
+                let okb = next_tmp(&mut counter);
+                out.push(format!("  {okb} = icmp ult i32 {p}, {bound}"));
+                let okpb = next_tmp(&mut counter);
+                out.push(format!("  {okpb} = and i1 {okp}, {okb}"));
+                let okc = next_tmp(&mut counter);
+                out.push(format!("  {okc} = and i1 %emu.ok, {okpb}"));
+                let addr = next_tmp(&mut counter);
+                out.push(format!(
+                    "  {addr} = select i1 {okc}, i32 {a}, i32 {TRASH}"
+                ));
                 let g0 = next_tmp(&mut counter);
                 let g1 = next_tmp(&mut counter);
                 out.push(format!("  {g0} = add i32 {v0}, %emu.gv"));
                 out.push(format!("  {g1} = add i32 {v1}, %emu.gv"));
                 out.push(format!(
-                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {a}, i32 undef, i32 {g0}, i32 {g1}, i32 undef, i32 undef, i8 3, i32 4)"
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 {g0}, i32 {g1}, i32 undef, i32 undef, i8 3, i32 4)"
                 ));
                 continue;
             }
@@ -1598,6 +1876,18 @@ pub fn convert_ms(
             out.push(format!("  {t} = mul i32 {p}, {prim_idx_stride}"));
             let a = next_tmp(&mut counter);
             out.push(format!("  {a} = add i32 %emu.ib, {t}"));
+            let okp = next_tmp(&mut counter);
+            out.push(format!("  {okp} = icmp ult i32 {p}, {max_prims}"));
+            let okb = next_tmp(&mut counter);
+            out.push(format!("  {okb} = icmp ult i32 {p}, {bound}"));
+            let okpb = next_tmp(&mut counter);
+            out.push(format!("  {okpb} = and i1 {okp}, {okb}"));
+            let okc = next_tmp(&mut counter);
+            out.push(format!("  {okc} = and i1 %emu.ok, {okpb}"));
+            let addr = next_tmp(&mut counter);
+            out.push(format!(
+                "  {addr} = select i1 {okc}, i32 {a}, i32 {TRASH}"
+            ));
             let mut gvs = Vec::with_capacity(3);
             for v in [&v0, &v1, &v2] {
                 let g = next_tmp(&mut counter);
@@ -1612,14 +1902,19 @@ pub fn convert_ms(
                 out.push(format!("  {t1} = trunc i32 {} to i16", gvs[1]));
                 out.push(format!("  {t2} = trunc i32 {} to i16", gvs[2]));
                 out.push(format!(
-                    "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 {a}, i32 undef, i16 {t0}, i16 {t1}, i16 {t2}, i16 undef, i8 7, i32 2)"
+                    "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i16 {t0}, i16 {t1}, i16 {t2}, i16 undef, i8 7, i32 2)"
                 ));
             } else {
                 out.push(format!(
-                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {a}, i32 undef, i32 {}, i32 {}, i32 {}, i32 undef, i8 7, i32 4)",
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 {}, i32 {}, i32 {}, i32 undef, i8 7, i32 4)",
                     gvs[0], gvs[1], gvs[2]
                 ));
             }
+            continue;
+        }
+
+        if cull_active && ln.split(';').next().unwrap_or(&ln).trim() == "ret void" {
+            out.push("  br label %emu.cf_epi".into());
             continue;
         }
 
@@ -1693,6 +1988,11 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
     let mut m = IrModule::parse(&ms_ll);
     let sk = shader_kind_of(&m)?;
     let legacy_handles = sk.major < 6 || (sk.major == 6 && sk.minor < 6);
+    if ms_ll.contains("@dx.op.storePrimitiveOutput") {
+        return Err(DxilError::Unsupported(
+            "unsupported op storePrimitiveOutput in VS mode".into(),
+        ));
+    }
     let mut ei = entry_info_of(&m)?;
 
     let props_ref =
@@ -2689,6 +2989,338 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
 !14 = !{!15, i32 8, i32 12, i32 1, i32 0}\n\
 !15 = !{i32 32, i32 1, i32 1}\n";
 
+    const MS_TRI_DYN_COUNTS: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %p = and i32 %tid, 7\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 %p)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 %tid, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, null}\n\
+!7 = !{!8}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 64, i32 126, i32 2, i32 0}\n\
+!15 = !{i32 128, i32 1, i32 1}\n";
+
+    const MS_CULL_TRI: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %gid = call i32 @dx.op.groupId.i32(i32 94, i32 0)\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 3, i32 1)\n\
+  %c = and i32 %gid, 1\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 2)\n\
+  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 0)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare i32 @dx.op.groupId.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, !11}\n\
+!7 = !{!8}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!11 = !{!12}\n\
+!12 = !{i32 0, !\"SV_CullPrimitive\", i8 1, i8 30, !9, i8 1, i32 1, i8 1, i32 -1, i8 -1, !14}\n\
+!14 = !{i32 3, i32 1}\n\
+!13 = !{i32 0, i64 0, i32 9, !15}\n\
+!15 = !{!16, i32 3, i32 1, i32 2, i32 0}\n\
+!16 = !{i32 32, i32 1, i32 1}\n";
+
+    fn line_pos(ll: &str, needle: &str) -> usize {
+        ll.lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing `{needle}` in LL"))
+    }
+
+    #[test]
+    fn residual_primitives_initialized_and_tail_filled() {
+        // tail_fill = true (constant counts, post-dominating call).
+        let res = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(res.meta.tail_fill);
+        // Every primitive is initialized degenerate once at entry (kill stale
+        // indices from previous dispatches), plus [count, max_prims) is filled
+        // again on each setMeshOutputCounts execution.
+        assert!(res.ll.contains("%emu.pfp0"));
+        assert!(res.ll.contains("and i1 %emu.ok, %emu.pf"));
+        assert!(res.ll.contains("select i1 %emu.pf"));
+        assert!(res.ll.contains("%emu.tfp0"));
+        assert!(res.ll.contains("icmp uge i32 %emu.tfp0, 126"));
+        assert!(res.ll.contains("and i1 %emu.ok, %emu.tfk0"));
+        // Globals used by fills are defined before the first fill.
+        let gv = line_pos(&res.ll, "%emu.gv = mul i32");
+        let ib = line_pos(&res.ll, "%emu.ib = select i1 %emu.ok");
+        let pf = line_pos(&res.ll, "%emu.pfp0 = add i32");
+        let tf = line_pos(&res.ll, "%emu.tfp0 = add i32");
+        assert!(gv < pf && ib < pf && pf < tf);
+        // Barrier orders initial fill before output writes (barrier mode 3).
+        let bar = line_pos(&res.ll, "barrier(i32 80, i32 3)");
+        assert!(pf < bar);
+        assert!(!res.ll.contains("storePrimitiveOutput"));
+
+        // Same coverage on the R16 direct path (16-bit degenerate fill).
+        let r16 = convert_ms(MS_TRI, None, &ConvertMsOptions::fast_r16_direct(false)).unwrap();
+        assert!(r16.meta.tail_fill);
+        assert!(r16.ll.contains("%emu.pfp0"));
+        assert!(r16.ll.contains("%emu.tfp0"));
+        assert!(r16.ll.contains("i16 %emu.gv16"));
+
+        // Compacted mode uses an atomic append cursor, so unwritten slots are
+        // beyond the indirect draw count and no index fill is emitted.
+        let comp = convert_ms(MS_TRI, None, &ConvertMsOptions::fast_r16_compacted(false)).unwrap();
+        assert!(!comp.meta.tail_fill);
+        assert!(!comp.ll.contains("%emu.pfp0"));
+        assert!(!comp.ll.contains("%emu.tfp0"));
+    }
+
+    #[test]
+    fn residual_primitives_dynamic_and_zero_prim_counts() {
+        // Dynamic primitive count `%p`.
+        let dyn_res = convert_ms(
+            MS_TRI_DYN_COUNTS,
+            None,
+            &ConvertMsOptions::fallback(false, 0),
+        )
+        .unwrap();
+        assert!(dyn_res.meta.tail_fill);
+        assert!(dyn_res.ll.contains("%emu.pfp0"));
+        assert!(dyn_res
+            .ll
+            .contains("icmp uge i32 %emu.tfp0, %p"));
+        assert!(dyn_res.ll.contains("and i1 %emu.ok, %emu.tfk0"));
+        // `setMeshOutputCounts` itself is removed from the converted CS.
+        assert!(!dyn_res.ll.contains("@dx.op.setMeshOutputCounts"));
+
+        // p == 0: the tail fill covers [0, max_prims) on every execution.
+        let zero_src = MS_TRI.replace(
+            "call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)",
+            "call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 0)",
+        );
+        let zero = convert_ms(&zero_src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(zero.meta.tail_fill);
+        assert!(zero.ll.contains("%emu.pfp0"));
+        assert!(zero.ll.contains("icmp uge i32 %emu.tfp0, 0"));
+        assert!(zero.ll.contains("and i1 %emu.ok, %emu.tfk0"));
+    }
+
+    fn lhs_of(line: &str) -> &str {
+        line.trim()
+            .split_once(" = ")
+            .map(|(l, _)| l.trim())
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn residual_primitives_non_tail_fill_initializes_all_at_entry() {
+        // Two calls -> call_post_dominates is false -> tail_fill = false; all
+        // primitives are initialized once at entry and no tail fill is emitted.
+        let dup_src = MS_TRI.replace(
+            "call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)\n",
+            "call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)\ncall void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)\n",
+        );
+        let res = convert_ms(&dup_src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(!res.meta.tail_fill);
+        assert!(res.ll.contains("%emu.pfp0"));
+        assert!(!res.ll.contains("%emu.tfp0"));
+        let gv = line_pos(&res.ll, "%emu.gv = mul i32");
+        let pf = line_pos(&res.ll, "%emu.pfp0 = add i32");
+        let bar = line_pos(&res.ll, "barrier(i32 80, i32 3)");
+        assert!(gv < pf && pf < bar);
+    }
+
+    #[test]
+    fn emit_indices_beyond_current_prim_count_is_masked() {
+        // Constant primitive index 100 with current count 5 and max_prims 126.
+        let const_src = MS_TRI_DYN_COUNTS
+            .replace(
+                "call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 %p)",
+                "call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 5)",
+            )
+            .replace(
+                "call void @dx.op.emitIndices(i32 169, i32 %tid, i32 0, i32 1, i32 2)",
+                "call void @dx.op.emitIndices(i32 169, i32 100, i32 0, i32 1, i32 2)",
+            );
+        let res = convert_ms(&const_src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(res.ll.contains("%emu.primbound = alloca i32, align 4"));
+        assert!(res
+            .ll
+            .contains("store i32 126, i32* %emu.primbound, align 4"));
+        assert!(res.ll.contains("store i32 5, i32* %emu.primbound, align 4"));
+        let load_line = res
+            .ll
+            .lines()
+            .find(|l| l.contains("= load i32, i32* %emu.primbound"))
+            .expect("primbound load");
+        let bound = lhs_of(load_line);
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains(&format!("= icmp ult i32 100, {bound}"))));
+        assert!(res.ll.contains("= icmp ult i32 100, 126"));
+        let set_store = line_pos(&res.ll, "store i32 5, i32* %emu.primbound");
+        let load_pos = line_pos(&res.ll, "= load i32, i32* %emu.primbound");
+        assert!(set_store < load_pos);
+        // Tail fill and initial fill remain.
+        assert!(res.ll.contains("%emu.pfp0"));
+        assert!(res.ll.contains("%emu.tfp0"));
+
+        // Dynamic primitive index `%tid` with dynamic count `%p`.
+        let dyn_res = convert_ms(
+            MS_TRI_DYN_COUNTS,
+            None,
+            &ConvertMsOptions::fallback(false, 0),
+        )
+        .unwrap();
+        assert!(dyn_res
+            .ll
+            .contains("store i32 %p, i32* %emu.primbound, align 4"));
+        let load_line = dyn_res
+            .ll
+            .lines()
+            .find(|l| l.contains("= load i32, i32* %emu.primbound"))
+            .expect("primbound load");
+        let bound = lhs_of(load_line);
+        assert!(dyn_res
+            .ll
+            .lines()
+            .any(|l| l.contains(&format!("= icmp ult i32 %tid, {bound}"))));
+    }
+
+    #[test]
+    fn compacted_emit_indices_excludes_primitives_beyond_current_count() {
+        let res = convert_ms(
+            MS_TRI_DYN_COUNTS,
+            None,
+            &ConvertMsOptions::fast_r16_compacted(false),
+        )
+        .unwrap();
+        assert!(res.meta.compacted);
+        assert!(res
+            .ll
+            .contains("store i32 %p, i32* %emu.primbound, align 4"));
+        let load_line = res
+            .ll
+            .lines()
+            .find(|l| l.contains("= load i32, i32* %emu.primbound"))
+            .expect("primbound load");
+        let bound = lhs_of(load_line);
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains(&format!("= icmp ult i32 %tid, {bound}"))));
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains("= icmp ult i32 %tid, 126")));
+        // waveAllOp counts only eligible lanes (not `i1 true`).
+        assert!(!res.ll.contains("waveAllOp(i32 135, i1 true)"));
+        let all_line = res
+            .ll
+            .lines()
+            .find(|l| l.contains("waveAllOp(i32 135, i1 "))
+            .expect("waveAllOp");
+        let pred = all_line
+            .split_once("i1 ")
+            .map(|(_, r)| r.trim_end_matches(')'))
+            .expect("predicate");
+        let lane_ok = pred;
+        // Lead election still uses all-active prefix true; compaction rank uses
+        // the eligible predicate.
+        assert!(res.ll.contains("wavePrefixOp(i32 136, i1 true)"));
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains(&format!("wavePrefixOp(i32 136, i1 {lane_ok})"))));
+        let nlanes = lhs_of(all_line);
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains(&format!("= mul i32 {nlanes}, 3"))));
+        // Slot rank uses the eligible-lane prefix, and the write gate uses
+        // lane_ok.
+        let rank_line = res
+            .ll
+            .lines()
+            .find(|l| l.contains(&format!("wavePrefixOp(i32 136, i1 {lane_ok})")))
+            .expect("rank prefix");
+        let rank = lhs_of(rank_line);
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains("= add i32 ") && l.contains(&format!(", {rank}"))));
+        let slot_ok_line = res
+            .ll
+            .lines()
+            .find(|l| l.contains(&format!("= and i1 {lane_ok}, ")))
+            .expect("slot_ok gate");
+        let slot_ok = lhs_of(slot_ok_line);
+        assert!(res
+            .ll
+            .lines()
+            .any(|l| l.contains(&format!("= select i1 {slot_ok}, ")) && l.contains(&TRASH.to_string())));
+    }
+
+    #[test]
+    fn cull_primitive_uses_groupshared_flags_and_epilogue_degenerate() {
+        let res = convert_ms(MS_CULL_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(res.ll.contains("@emu.cullflags = external addrspace(3) global [2 x i32], align 4"));
+        assert!(!res.ll.contains("storePrimitiveOutput"));
+        assert!(res.ll.contains("store i32"));
+        assert!(res.ll.contains("addrspace(3)*"));
+        assert!(res.ll.contains("load i32, i32 addrspace(3)*"));
+        assert!(res.ll.contains("emu.cf_epi:"));
+        assert!(res.ll.contains("br label %emu.cf_epi"));
+        assert!(res.ll.contains("call void @dx.op.barrier(i32 80, i32 11)"));
+        // Initial fill + tail fill + epilogue all write degenerate indices.
+        assert!(res.ll.contains("%emu.pfp0"));
+        assert!(res.ll.contains("%emu.tfp0"));
+
+        // Non-SV_CullPrimitive per-primitive outputs are rejected.
+        let other = MS_CULL_TRI.replace("SV_CullPrimitive", "TEXCOORD");
+        let err = convert_ms(&other, None, &ConvertMsOptions::fallback(false, 0)).unwrap_err();
+        assert!(matches!(err, DxilError::Unsupported(_)));
+
+        // Compacted mode is rejected deterministically.
+        let err = convert_ms(
+            MS_CULL_TRI,
+            None,
+            &ConvertMsOptions::fast_r16_compacted(false),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DxilError::Unsupported(_)));
+
+        // VS mode rejects per-primitive outputs deterministically.
+        assert!(convert_ms_to_vs(MS_CULL_TRI, false).is_err());
+        assert!(vs_mode_blocker(MS_CULL_TRI).unwrap().is_some());
+    }
+
     #[test]
     fn converts_all_ms_variants() {
         // FALLBACK (triangle, sanitized)
@@ -2890,6 +3522,140 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
 !13 = !{i32 0, i64 0, i32 9, !14}\n\
 !14 = !{!15, i32 64, i32 126, i32 2, i32 0}\n\
 !15 = !{i32 128, i32 1, i32 1}\n";
+
+    const MS_VS_DCE: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %dead = mul i32 %tid, 13\n\
+  %dummy = alloca i32, align 4\n\
+  store i32 7, i32* %dummy, align 4\n\
+  %f = sitofp i32 %tid to float\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 4, i32 2)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float %f, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 0.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 0.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 %tid, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, null}\n\
+!7 = !{!8}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 4, i32 2, i32 2, i32 0}\n\
+!15 = !{i32 32, i32 1, i32 1}\n";
+
+    #[test]
+    fn dce_vs_main_keeps_effects_and_position_math() {
+        let res = convert_ms_to_vs(MS_VS_DCE, true).unwrap();
+        // SV_Position math that feeds storeOutput is kept.
+        assert!(res.ll.contains("sitofp i32 %emu.t to float") || res.ll.contains("sitofp"));
+        assert!(res.ll.contains("storeOutput.f32"));
+        assert_eq!(res.ll.matches("call void @dx.op.storeOutput.f32").count(), 4);
+        // Dead pure SSA computation is removed.
+        assert!(!res.ll.contains("%dead"), "dead pure computation kept");
+        // Side-effect store and its alloca are retained.
+        assert!(res.ll.contains("store i32 7"));
+        assert!(res.ll.contains("alloca i32"));
+        // No leftover mesh ops.
+        assert!(!res.ll.contains("setMeshOutputCounts"));
+        assert!(!res.ll.contains("emitIndices"));
+        assert!(!res.ll.contains("storeVertexOutput"));
+    }
+
+    const MS_PACKED_MIX: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 32, i32 64)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 0, float 4.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 1, float 5.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 2, float 6.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 0, float 7.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 1, float 8.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 2, float 9.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.i32(i32 171, i32 3, i32 0, i8 0, i32 %tid, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.i32(i32 171, i32 3, i32 0, i8 1, i32 %tid, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.i32(i32 171, i32 3, i32 0, i8 2, i32 %tid, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.i32(i32 171, i32 3, i32 0, i8 3, i32 %tid, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 %tid, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.storeVertexOutput.i32(i32, i32, i32, i8, i32, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, null}\n\
+!7 = !{!8, !16, !17, !18}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!16 = !{i32 1, !\"TEXCOORD\", i8 9, i8 0, !9, i8 2, i32 1, i8 3, i32 1, i8 0, !10}\n\
+!17 = !{i32 2, !\"COLOR\", i8 9, i8 0, !9, i8 1, i32 1, i8 4, i32 2, i8 0, !10}\n\
+!18 = !{i32 3, !\"BLENDINDICES\", i8 4, i8 0, !9, i8 2, i32 1, i8 4, i32 3, i8 0, !10}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 32, i32 64, i32 2, i32 0}\n\
+!15 = !{i32 32, i32 1, i32 1}\n";
+
+    #[test]
+    fn packed_attr_mix_compresses_only_compressible_attributes() {
+        let ps = [
+            se(0, "SV_Position", 9, 2, 1, 4, 0),
+            se(1, "TEXCOORD", 9, 2, 1, 3, 0),
+            se(2, "COLOR", 9, 2, 1, 4, 0),
+            se(3, "BLENDINDICES", 4, 2, 1, 4, 0),
+        ];
+        let mut opts = ConvertMsOptions::fallback(false, 0);
+        opts.packed_attr = true;
+        let res = convert_ms(MS_PACKED_MIX, Some(&ps), &opts).unwrap();
+        assert!(res.meta.packed_attr);
+        assert!(res.nan_sanitized);
+        assert_eq!(res.meta.vertex_bytes % 4, 0);
+        // TEXCOORD (float, interpolated, 1 row) is compressed to 3x f16.
+        let tex_off = res.meta.layout[&1];
+        assert_eq!(tex_off % 2, 0);
+        assert_eq!(res.meta.layout[&2] % 4, 0);
+        assert_eq!(res.meta.layout[&3] % 4, 0);
+        assert_eq!(res.meta.layout[&0], 0);
+        assert_eq!(res.ll.matches("call i32 @dx.op.legacyF32ToF16").count(), 3);
+        assert!(res.ll.contains("rawBufferStore.i16"));
+        // Non-compressible COLOR/BLENDINDICES keep float32/int32 stores.
+        assert!(res.ll.contains("rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32"));
+        // NaN sanitization runs before f16 conversion for compressible attrs.
+        assert!(res.ll.contains("2139095040"));
+
+        let vs = gen_vs(&res.meta, &res.outputs, Some(&ps)).unwrap();
+        assert!(vs.contains("f16tof32"));
+        assert!(vs.contains("asfloat"));
+        assert!(vs.contains("asint"));
+        assert!(vs.contains("space999"));
+        // SV_Position stays exact float32 at offset 0 (not f16 compressed).
+        let pos_read = vs
+            .lines()
+            .find(|l| l.trim_start().starts_with("o.f0 ="))
+            .expect("SV_Position read");
+        assert!(pos_read.contains("asfloat"));
+        assert!(!pos_read.contains("f16tof32"));
+    }
 
     #[test]
     fn packed_fallback_ir_and_vs_hlsl() {

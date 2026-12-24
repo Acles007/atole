@@ -14,6 +14,8 @@ pub const MAX_DXBC_PARTS: usize = 64;
 pub const SFI0_MINIMUM_PRECISION: u64 = 0x20;
 /// `D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS` bit in `SFI0`.
 pub const SFI0_NATIVE_16BIT_OPS: u64 = 0x4_0000;
+/// `D3D_SHADER_REQUIRES_BARYCENTRICS` bit in `SFI0`.
+pub const SFI0_REQUIRES_BARYCENTRICS: u64 = 0x2_0000;
 
 /// Shader kind values in the DXIL program header (`program_version >> 16`).
 pub const SHADER_KIND_PIXEL: u16 = 0;

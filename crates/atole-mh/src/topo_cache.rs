@@ -54,11 +54,31 @@ pub fn topo_cache_enabled_from_env(val: Option<&str>) -> bool {
 }
 
 pub fn topo_cache_enabled() -> bool {
+    match TOPO_ENABLED_OVERRIDE.load(Ordering::Acquire) {
+        1 => return true,
+        0 => return false,
+        _ => {}
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let val = std::env::var("MESH_HYBRID_TOPO_CACHE").ok();
         topo_cache_enabled_from_env(val.as_deref())
     })
+}
+
+static TOPO_ENABLED_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+/// Test/diagnostic override for TopologyCache enablement (`None` = env/auto).
+pub fn set_topo_cache_enabled_override(value: Option<bool>) {
+    TOPO_ENABLED_OVERRIDE.store(
+        match value {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        },
+        Ordering::Release,
+    );
 }
 
 pub fn topo_cache_budget_bytes() -> u64 {

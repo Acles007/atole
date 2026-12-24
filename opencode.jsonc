@@ -6,6 +6,10 @@
     "AGENTS.md",
     "HANDOFF.md"
   ],
+  "default_agent": "orquestador",
+  "experimental": {
+    "todo": true
+  },
   "watcher": {
     "ignore": [
       "target/**",

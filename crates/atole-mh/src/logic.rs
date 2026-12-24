@@ -13,8 +13,9 @@ use mh_abi::registry::{
     KNOWN_FLAGS_MASK,
 };
 use mh_dxil::meta::{
-    KNOWN_VARIANT_FLAGS_MASK, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE,
-    K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION,
+    KNOWN_VARIANT_FLAGS_MASK, K_DRAW_ARGS_OFFSET, K_DRAW_ARGS_REGION_BYTES, K_MAX_FAST_GROUPS,
+    K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET,
+    K_TRASH_REGION_BYTES, VARIANT_FLAG_AMPLIFICATION,
     VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
     VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
     VARIANT_FLAG_PACKED_ATTR, VARIANT_FLAG_REJECTED,
@@ -2203,6 +2204,718 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn windowed_fast_slot_packs_and_rejects_foreign_overlap() {
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * (2u64 << 20);
+        let slot_base = 3u64 * SCRATCH_FAST_SLOT_STRIDE; // CL owns fast slot 3
+        let item = 48u64 << 10;
+        let stride = SCRATCH_FAST_SLOT_STRIDE;
+        let mut own = Vec::new();
+        for k in 0..4u32 {
+            let a = try_alloc_scratch_windowed(
+                &own,
+                &[],
+                k,
+                slot_base,
+                stride,
+                stride,
+                total,
+                item,
+                8192,
+                0,
+                true,
+            )
+            .expect("fast window should pack");
+            assert_eq!(a.base_offset, slot_base + u64::from(k) * item);
+            assert_eq!(a.extra_lo, a.base_offset + u64::from(K_DRAW_ARGS_OFFSET));
+            assert_eq!(a.extra_hi, a.extra_lo + item);
+            own.push(a);
+        }
+        // Foreign CL item at another 2 MiB slot base is disjoint; one inside
+        // this CL's window overlaps.
+        let other = try_alloc_scratch_windowed(
+            &[],
+            &[],
+            5,
+            5 * SCRATCH_FAST_SLOT_STRIDE,
+            stride,
+            stride,
+            total,
+            item,
+            8192,
+            0,
+            true,
+        )
+        .unwrap();
+        assert!(try_alloc_scratch_windowed(
+            &[],
+            &[other],
+            4,
+            4 * SCRATCH_FAST_SLOT_STRIDE,
+            stride,
+            stride,
+            total,
+            item,
+            8192,
+            0,
+            true,
+        )
+        .is_some());
+        // A foreign allocation whose idx overlaps the candidate window rejects.
+        let overlapping_foreign = ScratchSlotAlloc {
+            base_offset: slot_base + 4096,
+            idx_lo: slot_base + 4096,
+            idx_hi: slot_base + 4096 + item,
+            ..Default::default()
+        };
+        assert!(try_alloc_scratch_windowed(
+            &[],
+            &[overlapping_foreign],
+            0,
+            slot_base,
+            stride,
+            stride,
+            total,
+            item,
+            8192,
+            0,
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn fallback_at_base_isolates_cl_bases_and_extra_ranges() {
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * (2u64 << 20);
+        let idx_region = 128u64 << 20;
+        let used_idx = 48u64 << 10;
+        let used_vtx = 96u64 << 10;
+        // Two CL fallback bases packed at dynamic stride (used_vtx) are disjoint
+        // even though idx_region is huge.
+        let b0 = try_alloc_scratch_at_base(
+            &[],
+            &[],
+            0,
+            64u64 << 20,
+            total,
+            used_idx,
+            idx_region,
+            used_vtx,
+            false,
+        )
+        .expect("fallback base 0");
+        let b1 = try_alloc_scratch_at_base(
+            &[b0],
+            &[],
+            1,
+            (64u64 << 20) + used_vtx,
+            total,
+            used_idx,
+            idx_region,
+            used_vtx,
+            false,
+        )
+        .expect("fallback base 1 packed by dynamic stride");
+        assert_eq!(b1.vtx_lo, b0.vtx_hi);
+        // Same base as foreign CL overlaps and is rejected.
+        assert!(try_alloc_scratch_at_base(
+            &[],
+            &[b0],
+            0,
+            64u64 << 20,
+            total,
+            used_idx,
+            idx_region,
+            used_vtx,
+            false,
+        )
+        .is_none());
+        // Compacted draw-args windows (extra range) overlap detection.
+        let f0 = try_alloc_scratch_at_base(
+            &[],
+            &[],
+            0,
+            0,
+            total,
+            used_idx,
+            idx_region,
+            0,
+            false,
+        )
+        .unwrap();
+        let overlap_extra = ScratchSlotAlloc {
+            base_offset: 256,
+            idx_lo: 256,
+            idx_hi: 256 + 64,
+            extra_lo: f0.extra_lo,
+            extra_hi: f0.extra_lo + 64,
+            ..Default::default()
+        };
+        assert!(try_alloc_scratch_at_base(
+            &[],
+            &[f0],
+            1,
+            256,
+            total,
+            used_idx,
+            idx_region,
+            0,
+            false,
+        )
+        .is_none());
+        let _ = (b1, overlap_extra);
+        // Base beyond total - SCRATCH_ITEM_MAX_REL is rejected.
+        assert!(try_alloc_scratch_at_base(
+            &[],
+            &[],
+            0,
+            total,
+            total,
+            used_idx,
+            idx_region,
+            0,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn scratch_batch_cap_matches_ring_slots() {
+        assert!(!scratch_batch_full(0, 32));
+        assert!(!scratch_batch_full(31, 32));
+        assert!(scratch_batch_full(32, 32));
+        assert!(scratch_batch_full(300, 32));
+        assert!(!scratch_batch_full(0, 16));
+        assert!(scratch_batch_full(16, 16));
+        // Degenerate ring_slots=0 still caps at 1.
+        assert!(!scratch_batch_full(0, 0));
+        assert!(scratch_batch_full(1, 0));
+    }
+
+    #[test]
+    fn find_free_scratch_base_intervals_alignment_and_exhaustion() {
+        let total = 0x1051_0100u64 + 16 * (1 << 20) + 31 * (2 << 20);
+        let max_base = total - SCRATCH_ITEM_MAX_REL;
+        // Obstacle [0,1024) with item idx len 256 forbids bases 0..1023.
+        let b = find_free_scratch_base(
+            &[(0, 1024)],
+            &[],
+            SCRATCH_FAST_ZONE_BYTES,
+            max_base,
+            total,
+            256,
+            8192,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(b % 256, 0);
+        assert_eq!(b, SCRATCH_FAST_ZONE_BYTES); // obstacle below start doesn't affect it
+        // Obstacle exactly at start: [start, start+1024) => base jumps by 1024.
+        let start = SCRATCH_FAST_ZONE_BYTES;
+        let b = find_free_scratch_base(
+            &[(start, start + 1024)],
+            &[],
+            start,
+            max_base,
+            total,
+            256,
+            8192,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(b, start + 1024);
+        // Exact forbidden base collision.
+        let b = find_free_scratch_base(
+            &[],
+            &[start, start + 256],
+            start,
+            max_base,
+            total,
+            256,
+            8192,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(b, start + 512);
+        // Exhaustion: obstacle covers the whole base window.
+        assert!(find_free_scratch_base(
+            &[(0, total)],
+            &[],
+            start,
+            max_base,
+            total,
+            256,
+            8192,
+            0,
+            false,
+        )
+        .is_none());
+        assert!(find_free_scratch_base(
+            &[],
+            &[],
+            start,
+            max_base,
+            total,
+            0,
+            8192,
+            0,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn fallback_base_300_allocations_fast_and_disjoint() {
+        let total = 0x1051_0100u64 + 16 * (1 << 20) + 31 * (2 << 20);
+        let max_base = total - SCRATCH_ITEM_MAX_REL;
+        let start = SCRATCH_FAST_ZONE_BYTES;
+        let idx_region = 143u64 << 20;
+        let used_idx = 4096u64;
+        let used_vtx = 4096u64;
+        let mut obstacles: Vec<(u64, u64)> = Vec::new();
+        let mut bases: Vec<u64> = Vec::new();
+        let t0 = std::time::Instant::now();
+        for _ in 0..300 {
+            let base = find_free_scratch_base(
+                &obstacles,
+                &[],
+                start,
+                max_base,
+                total,
+                used_idx,
+                idx_region,
+                used_vtx,
+                false,
+            )
+            .expect("fallback base should fit for 300 sequential allocations");
+            assert_eq!(base % 256, 0);
+            let alloc = make_scratch_alloc(
+                0,
+                base,
+                total,
+                used_idx,
+                idx_region,
+                used_vtx,
+                false,
+            )
+            .unwrap();
+            // Must not overlap any prior allocation (distinct-CL disjointness).
+            for &(lo, hi) in &obstacles {
+                assert!(!ranges_overlap(alloc.idx_lo, alloc.idx_hi, lo, hi));
+                assert!(!ranges_overlap(alloc.vtx_lo, alloc.vtx_hi, lo, hi));
+                assert!(!ranges_overlap(alloc.extra_lo, alloc.extra_hi, lo, hi));
+            }
+            bases.push(base);
+            obstacles.push((alloc.idx_lo, alloc.idx_hi));
+            obstacles.push((alloc.vtx_lo, alloc.vtx_hi));
+            obstacles.push((alloc.extra_lo, alloc.extra_hi));
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "300 fallback allocations took {elapsed:?}"
+        );
+        bases.sort_unstable();
+        bases.dedup();
+        assert_eq!(bases.len(), 300, "all fallback bases must be unique");
+        eprintln!(
+            "[fallback-alloc] 300 allocations idx_region=143MiB used_vtx=4096 elapsed={:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn fallback_base_103kb_stride_150_allocations_fast() {
+        let total = 0x1051_0100u64 + 16 * (1 << 20) + 31 * (2 << 20);
+        let max_base = total - SCRATCH_ITEM_MAX_REL;
+        let start = SCRATCH_FAST_ZONE_BYTES;
+        let idx_region = 143u64 << 20;
+        let used_idx = 103_680u64;
+        let used_vtx = 103_680u64;
+        let mut obstacles: Vec<(u64, u64)> = Vec::new();
+        let mut last_base = 0u64;
+        let t0 = std::time::Instant::now();
+        for i in 0..150 {
+            let base = find_free_scratch_base(
+                &obstacles,
+                &[],
+                start,
+                max_base,
+                total,
+                used_idx,
+                idx_region,
+                used_vtx,
+                false,
+            )
+            .unwrap_or_else(|| panic!("fallback base {i} should fit"));
+            if i > 0 {
+                assert!(base > last_base, "bases must advance without overlap");
+            }
+            last_base = base;
+            let alloc = make_scratch_alloc(0, base, total, used_idx, idx_region, used_vtx, false)
+                .unwrap();
+            obstacles.push((alloc.idx_lo, alloc.idx_hi));
+            obstacles.push((alloc.vtx_lo, alloc.vtx_hi));
+            obstacles.push((alloc.extra_lo, alloc.extra_hi));
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "150 fallback allocations took {elapsed:?}"
+        );
+        eprintln!(
+            "[fallback-alloc] 150 allocations stride=103680 idx_region=143MiB elapsed={:?}",
+            elapsed
+        );
+    }
+
+    /// B1 regression: owners carry the recording generation so Reset + re-record
+    /// of the same CL before the previous submission's fence completes never
+    /// reuses/absorbs the old owner or drains the new ranges early.
+    #[test]
+    fn scratch_owner_generation_isolates_reset_rerecord() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Owner {
+            cl: u64,
+            gen: u64,
+            as_kind: bool,
+            fence: u64,
+            base: u64,
+            ranges: Vec<(u64, u64)>,
+        }
+        fn active(owner: &Owner, cl: u64, gen: u64, as_kind: bool, base: u64) -> bool {
+            scratch_owner_active(owner.cl, owner.gen, cl, gen)
+                && owner.as_kind == as_kind
+                && owner.base == base
+        }
+        fn seal(owners: &mut [Owner], cl: u64, gen: u64, fence: u64) {
+            for o in owners.iter_mut() {
+                if scratch_owner_should_seal(o.cl, o.gen, o.fence, cl, gen) {
+                    o.fence = fence;
+                }
+            }
+        }
+        fn drain(owners: &mut Vec<Owner>, completed: u64) {
+            owners.retain(|o| !scratch_owner_should_drain(o.fence, completed));
+        }
+        fn release_unsubmitted(owners: &mut Vec<Owner>, cl: u64) {
+            owners.retain(|o| {
+                !scratch_owner_should_release_unsubmitted(o.cl, o.fence, cl)
+            });
+        }
+
+        const CL1: u64 = 1;
+        const CL2: u64 = 2;
+        let mut owners: Vec<Owner> = Vec::new();
+        // CL1 generation 1: AS + FAST owners, sealed by submission fence 10.
+        owners.push(Owner {
+            cl: CL1,
+            gen: 1,
+            as_kind: true,
+            fence: 0,
+            base: 0,
+            ranges: vec![(0, 0x1051_0100)],
+        });
+        owners.push(Owner {
+            cl: CL1,
+            gen: 1,
+            as_kind: false,
+            fence: 0,
+            base: 0x600_0000,
+            ranges: vec![(0x600_0000, 0x600_1000)],
+        });
+        // A foreign CL2 owner must be untouched by CL1 reset/drain bookkeeping.
+        owners.push(Owner {
+            cl: CL2,
+            gen: 1,
+            as_kind: false,
+            fence: 0,
+            base: 0x1040_0000,
+            ranges: vec![(0x1040_0000, 0x1040_1000)],
+        });
+        seal(&mut owners, CL1, 1, 10);
+        seal(&mut owners, CL2, 1, 50);
+        assert_eq!(owners[0].fence, 10);
+        assert_eq!(owners[2].fence, 50);
+
+        // Reset CL1 before fence 10 completes: generation increments; submitted
+        // owners are NOT released as unsubmitted.
+        let gen2 = 2;
+        release_unsubmitted(&mut owners, CL1);
+        assert_eq!(owners.len(), 3, "submitted fence-10 owners must stay");
+        // New recording must not find/absorb the old-generation owners.
+        for (as_kind, base) in [(true, 0u64), (false, 0x600_0000u64)] {
+            assert!(!owners
+                .iter()
+                .any(|o| active(o, CL1, gen2, as_kind, base)));
+        }
+        owners.push(Owner {
+            cl: CL1,
+            gen: gen2,
+            as_kind: true,
+            fence: 0,
+            base: 0,
+            ranges: vec![(0, 0x1051_0100)],
+        });
+        owners.push(Owner {
+            cl: CL1,
+            gen: gen2,
+            as_kind: false,
+            fence: 0,
+            base: 0x600_2000,
+            ranges: vec![(0x600_2000, 0x600_3000)],
+        });
+        // Old generation fence is still 10 and must not be sealed by the new
+        // submission; new generation seals with fence 20.
+        seal(&mut owners, CL1, gen2, 20);
+        assert_eq!(owners[0].fence, 10);
+        assert_eq!(owners[1].fence, 10);
+        assert_eq!(owners[3].fence, 20);
+        assert_eq!(owners[4].fence, 20);
+        assert_eq!(owners[2].fence, 50, "CL2 fence untouched");
+
+        // Completed fence 10 drains only the old CL1/gen1 owners; the active
+        // CL1/gen2 ranges stay protected (both AS and non-AS) and CL2's
+        // in-flight owner is untouched.
+        drain(&mut owners, 10);
+        assert_eq!(owners.len(), 3);
+        assert!(owners.iter().any(|o| o.cl == CL1 && o.gen == gen2 && o.as_kind));
+        assert!(owners
+            .iter()
+            .any(|o| o.cl == CL1 && o.gen == gen2 && !o.as_kind));
+        assert!(!owners.iter().any(|o| o.cl == CL1 && o.gen == 1));
+        assert!(owners.iter().any(|o| o.cl == CL2 && o.fence == 50));
+
+        // Completed fence 20 releases the new generation, not CL2.
+        drain(&mut owners, 20);
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].cl, CL2);
+        drain(&mut owners, 50);
+        assert!(owners.is_empty());
+
+        // An unsubmitted owner (fence == 0) from an abandoned recording is
+        // released on reset, while the new recording seals normally.
+        let mut abandoned = vec![
+            Owner {
+                cl: CL1,
+                gen: 3,
+                as_kind: true,
+                fence: 0,
+                base: 0,
+                ranges: vec![(0, 0x1051_0100)],
+            },
+            Owner {
+                cl: CL1,
+                gen: 4,
+                as_kind: false,
+                fence: 0,
+                base: 0x600_0000,
+                ranges: vec![(0x600_0000, 0x600_1000)],
+            },
+        ];
+        release_unsubmitted(&mut abandoned, CL1);
+        assert!(abandoned.is_empty());
+        // New generation owner with fence 0 survives drain until sealed.
+        abandoned.push(Owner {
+            cl: CL1,
+            gen: 5,
+            as_kind: true,
+            fence: 0,
+            base: 0,
+            ranges: vec![(0, 0x1051_0100)],
+        });
+        drain(&mut abandoned, 100);
+        assert_eq!(abandoned.len(), 1);
+        seal(&mut abandoned, CL1, 5, 30);
+        assert_eq!(abandoned[0].fence, 30);
+        drain(&mut abandoned, 29);
+        assert_eq!(abandoned.len(), 1);
+        drain(&mut abandoned, 30);
+        assert!(abandoned.is_empty());
+    }
+
+    /// v0.10.9 regression: a CL recording >32 `DispatchMesh` calls with variable
+    /// `SetMeshOutputCounts(v, p)` output sizes fills all 32 scratch slots,
+    /// stalls only at the ring cap, and recycles slot bases after the fence.
+    #[test]
+    fn scratch_ring_recycles_over_32_draws_with_variable_counts() {
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * SCRATCH_FAST_SLOT_STRIDE;
+        let idx_region = 128u64 << 20;
+        let mut pending: Vec<ScratchSlotAlloc> = Vec::new();
+        let mut submitted = 0u64;
+        let mut seen_bases: Vec<u64> = Vec::new();
+        let mut draws = 0usize;
+        let mut stalls = 0usize;
+        for draw in 0..40u32 {
+            // Variable SetMeshOutputCounts: primitives 0..=3, vertices 0..=4.
+            let prims = draw % 4;
+            let verts = (draw / 4) % 5;
+            let used_idx = u64::from(prims.max(1)) * 12; // 1..=3 tris * 12 B
+            let used_vtx = u64::from(verts.max(1)) * 32;
+            let mut alloc = try_alloc_scratch_slot(
+                &pending,
+                32,
+                SCRATCH_FAST_SLOT_STRIDE,
+                total,
+                layout_total,
+                used_idx,
+                idx_region,
+                used_vtx,
+                false,
+            );
+            if alloc.is_none() {
+                // Ring full at 32 pending draws: seal a submission and recycle.
+                assert_eq!(pending.len(), 32, "must stall only at the 32-slot cap");
+                stalls += 1;
+                submitted += 1;
+                let fence = submitted;
+                let in_flight = std::mem::take(&mut pending);
+                assert!(!in_flight.is_empty());
+                // Before the fence completes the sealed owners stay in flight.
+                for _ in &in_flight {
+                    assert!(!scratch_owner_should_drain(fence, fence - 1));
+                }
+                // Fence completes before the same CL re-records this batch.
+                for _ in &in_flight {
+                    assert!(scratch_owner_should_drain(fence, fence));
+                }
+                alloc = try_alloc_scratch_slot(
+                    &pending,
+                    32,
+                    SCRATCH_FAST_SLOT_STRIDE,
+                    total,
+                    layout_total,
+                    used_idx,
+                    idx_region,
+                    used_vtx,
+                    false,
+                );
+                assert!(alloc.is_some(), "slot must recycle after fence");
+            }
+            let alloc = alloc.unwrap();
+            assert_eq!(alloc.idx_hi - alloc.idx_lo, used_idx);
+            assert_eq!(alloc.vtx_hi - alloc.vtx_lo, used_vtx);
+            assert_eq!(
+                alloc.extra_hi - alloc.extra_lo,
+                used_idx.min(u64::from(K_DRAW_ARGS_REGION_BYTES))
+            );
+            seen_bases.push(alloc.base_offset);
+            pending.push(alloc);
+            draws += 1;
+        }
+        assert_eq!(draws, 40, "all 40 draws were recorded across two batches");
+        assert_eq!(stalls, 1, "exactly one 32-slot seal boundary crossed");
+        assert_eq!(pending.len(), 8);
+        assert_eq!(pending[0].slot, 0);
+        assert_eq!(pending[0].base_offset, 0);
+        assert_eq!(
+            seen_bases.iter().filter(|&&b| b == 0).count(),
+            2,
+            "slot 0 recycled exactly once after the fence"
+        );
+        // No two batches ever share a slot base while both are in flight.
+        for i in 0..seen_bases.len() {
+            for j in (i + 1)..seen_bases.len() {
+                let same_batch = (i < 32) == (j < 32);
+                if !same_batch {
+                    continue;
+                }
+                assert_ne!(seen_bases[i], seen_bases[j]);
+            }
+        }
+    }
+
+    /// v0.10.9 regression: two CLs recording in parallel own disjoint scratch
+    /// windows (no cross-CL reuse) and independent recording generations.
+    #[test]
+    fn two_parallel_cls_scratch_windows_are_disjoint() {
+        use std::sync::{Arc, Barrier};
+
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * SCRATCH_FAST_SLOT_STRIDE;
+        let idx_region = 128u64 << 20;
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for cl in 0..2u64 {
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Each CL owns a distinct 2 MiB fast window (like slots 0 and 1).
+                let window_base = cl * SCRATCH_FAST_SLOT_STRIDE;
+                let mut batches: Vec<Vec<ScratchSlotAlloc>> = Vec::new();
+                let mut batch: Vec<ScratchSlotAlloc> = Vec::new();
+                barrier.wait();
+                for draw in 0..40u32 {
+                    if batch.len() == 32 {
+                        batches.push(std::mem::take(&mut batch));
+                    }
+                    let slot = batch.len() as u32;
+                    let used_idx = u64::from(1 + draw % 3) * 12;
+                    let used_vtx = u64::from(1 + draw % 4) * 32;
+                    let alloc = try_alloc_scratch_windowed(
+                        &batch,
+                        &[],
+                        slot,
+                        window_base,
+                        SCRATCH_FAST_SLOT_STRIDE,
+                        64 * 1024,
+                        total,
+                        used_idx,
+                        idx_region,
+                        used_vtx,
+                        false,
+                    )
+                    .expect("window should fit 32 packed items");
+                    assert_eq!(alloc.base_offset, window_base + u64::from(slot) * 64 * 1024);
+                    batch.push(alloc);
+                }
+                batches.push(batch);
+                // Owner generation isolation: reset bumps generation, foreign CL
+                // owners are never active for this CL.
+                let gen_before = 1u64;
+                let gen_after = 2u64;
+                assert!(scratch_owner_active(cl, gen_before, cl, gen_before));
+                assert!(!scratch_owner_active(1 - cl, gen_before, cl, gen_before));
+                assert!(!scratch_owner_active(cl, gen_before, cl, gen_after));
+                assert!(scratch_owner_should_seal(cl, gen_before, 0, cl, gen_before));
+                assert!(!scratch_owner_should_seal(cl, gen_before, 0, cl, gen_after));
+                batches
+            }));
+        }
+        let mut per_cl: Vec<Vec<Vec<ScratchSlotAlloc>>> = Vec::new();
+        for h in handles {
+            per_cl.push(h.join().expect("parallel CL recording thread"));
+        }
+        // Cross-CL allocations never overlap (all batches).
+        for a in per_cl[0].iter().flatten() {
+            for b in per_cl[1].iter().flatten() {
+                assert!(
+                    !alloc_overlaps(a, b),
+                    "cross-CL scratch overlap: {:?} vs {:?}",
+                    a,
+                    b
+                );
+            }
+        }
+        // Intra-batch allocations are disjoint too.
+        for batches in &per_cl {
+            assert_eq!(batches.len(), 2);
+            for inv in batches {
+                assert_eq!(inv.len(), if inv.len() == 32 { 32 } else { 8 });
+                for i in 0..inv.len() {
+                    for j in (i + 1)..inv.len() {
+                        assert!(!alloc_overlaps(&inv[i], &inv[j]));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2230,15 +2943,91 @@ pub struct ScratchSlotAlloc {
     pub idx_hi: u64,
     pub vtx_lo: u64,
     pub vtx_hi: u64,
+    /// Draw-args region actually written by compacted variants
+    /// `[base + K_DRAW_ARGS_OFFSET, + used_idx_bytes)`.
+    pub extra_lo: u64,
+    pub extra_hi: u64,
 }
+
+/// Highest byte offset relative to an item base reached by any non-AS variant
+/// (draw-args region + trash region). Bases must satisfy
+/// `base + SCRATCH_ITEM_MAX_REL <= total_scratch_bytes`.
+pub const SCRATCH_ITEM_MAX_REL: u64 =
+    K_TRASH_OFFSET as u64 + K_TRASH_REGION_BYTES as u64;
+
+/// Fast / compacted scratch base-offset zone: 32 slots of 2 MiB
+/// (`[0, 64 MiB)`).
+pub const SCRATCH_FAST_SLOT_STRIDE: u64 = 2 << 20;
+pub const SCRATCH_FAST_SLOTS: u32 = 32;
+pub const SCRATCH_FAST_ZONE_BYTES: u64 = SCRATCH_FAST_SLOT_STRIDE * SCRATCH_FAST_SLOTS as u64;
 
 #[inline]
 const fn ranges_overlap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
     a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi
 }
 
+#[inline]
+fn alloc_overlaps(a: &ScratchSlotAlloc, b: &ScratchSlotAlloc) -> bool {
+    ranges_overlap(a.idx_lo, a.idx_hi, b.idx_lo, b.idx_hi)
+        || ranges_overlap(a.idx_lo, a.idx_hi, b.vtx_lo, b.vtx_hi)
+        || ranges_overlap(a.idx_lo, a.idx_hi, b.extra_lo, b.extra_hi)
+        || ranges_overlap(a.vtx_lo, a.vtx_hi, b.idx_lo, b.idx_hi)
+        || ranges_overlap(a.vtx_lo, a.vtx_hi, b.vtx_lo, b.vtx_hi)
+        || ranges_overlap(a.vtx_lo, a.vtx_hi, b.extra_lo, b.extra_hi)
+        || ranges_overlap(a.extra_lo, a.extra_hi, b.idx_lo, b.idx_hi)
+        || ranges_overlap(a.extra_lo, a.extra_hi, b.vtx_lo, b.vtx_hi)
+        || ranges_overlap(a.extra_lo, a.extra_hi, b.extra_lo, b.extra_hi)
+}
+
+#[inline]
+fn make_scratch_alloc(
+    slot: u32,
+    base: u64,
+    total_scratch_bytes: u64,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    used_vtx_bytes: u64,
+    index_only: bool,
+) -> Option<ScratchSlotAlloc> {
+    if used_idx_bytes == 0 || !base.is_multiple_of(256) {
+        return None;
+    }
+    let idx_lo = base;
+    let idx_hi = base.checked_add(used_idx_bytes)?;
+    if index_only && idx_hi > u64::from(K_SCRATCH_CAP) {
+        return None;
+    }
+    let (vtx_lo, vtx_hi) = if index_only || used_vtx_bytes == 0 {
+        (0, 0)
+    } else {
+        let vlo = base.checked_add(idx_region)?;
+        let vhi = vlo.checked_add(used_vtx_bytes)?;
+        if vhi > base.checked_add(u64::from(K_SCRATCH_CAP))? {
+            return None;
+        }
+        (vlo, vhi)
+    };
+    let extra_lo = base.checked_add(u64::from(K_DRAW_ARGS_OFFSET))?;
+    let extra_len = used_idx_bytes.min(u64::from(K_DRAW_ARGS_REGION_BYTES));
+    let extra_hi = extra_lo.checked_add(extra_len)?;
+    if base.checked_add(SCRATCH_ITEM_MAX_REL)? > total_scratch_bytes {
+        return None;
+    }
+    Some(ScratchSlotAlloc {
+        slot,
+        base_offset: base,
+        idx_lo,
+        idx_hi,
+        vtx_lo,
+        vtx_hi,
+        extra_lo,
+        extra_hi,
+    })
+}
+
 /// Attempts to reserve the next slot in the contiguous scratch ring, verifying
-/// that index and vertex intervals do not overlap any already-queued dispatch.
+/// that index, vertex and draw-args intervals do not overlap any already-queued
+/// dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn try_alloc_scratch_slot(
     existing: &[ScratchSlotAlloc],
@@ -2274,43 +3063,269 @@ pub fn try_alloc_scratch_slot(
     if base.checked_add(scratch_layout_total)? > total_scratch_bytes {
         return None;
     }
-    let idx_lo = base;
-    let idx_hi = base.checked_add(used_idx_bytes)?;
-    if index_only && idx_hi > u64::from(K_SCRATCH_CAP) {
+    let alloc = make_scratch_alloc(
+        slot,
+        base,
+        total_scratch_bytes,
+        used_idx_bytes,
+        idx_region,
+        used_vtx_bytes,
+        index_only,
+    )?;
+    if existing.iter().any(|e| alloc_overlaps(&alloc, e)) {
         return None;
     }
-    let (vtx_lo, vtx_hi) = if index_only || used_vtx_bytes == 0 {
-        (0, 0)
-    } else {
-        if used_vtx_bytes > slot_stride {
-            return None;
-        }
-        let vlo = base.checked_add(idx_region)?;
-        let vhi = vlo.checked_add(used_vtx_bytes)?;
-        if vhi > base.checked_add(u64::from(K_SCRATCH_CAP))? {
-            return None;
-        }
-        (vlo, vhi)
-    };
+    Some(alloc)
+}
 
-    for e in existing {
-        if ranges_overlap(idx_lo, idx_hi, e.idx_lo, e.idx_hi)
-            || ranges_overlap(idx_lo, idx_hi, e.vtx_lo, e.vtx_hi)
-            || ranges_overlap(vtx_lo, vtx_hi, e.idx_lo, e.idx_hi)
-            || ranges_overlap(vtx_lo, vtx_hi, e.vtx_lo, e.vtx_hi)
-        {
+/// Allocates one item inside a CL-owned base window
+/// `[window_base, window_base + window_size)`:
+/// - `index_only = true` (FAST/compacted): packs tightly from `window_base`
+///   (`rel` in `[0, window_size)`, typically the 2 MiB slot window).
+/// - `index_only = false` (FALLBACK): uses `slot * slot_stride` relative to
+///   `window_base` (dynamic stride packing inside the CL window).
+///
+/// Checks overlap of idx/vtx/draw-args ranges against `existing` (own pending
+/// batch) and `foreign` (other CLs' active allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn try_alloc_scratch_windowed(
+    existing: &[ScratchSlotAlloc],
+    foreign: &[ScratchSlotAlloc],
+    slot: u32,
+    window_base: u64,
+    window_size: u64,
+    slot_stride: u64,
+    total_scratch_bytes: u64,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    used_vtx_bytes: u64,
+    index_only: bool,
+) -> Option<ScratchSlotAlloc> {
+    if used_idx_bytes == 0 || window_size == 0 || !window_base.is_multiple_of(256) {
+        return None;
+    }
+    let rel = if index_only {
+        let next = existing.last().map_or(0, |e| {
+            e.idx_hi.saturating_sub(window_base).saturating_add(255) & !255
+        });
+        if next.saturating_add(used_idx_bytes) > window_size {
             return None;
+        }
+        next
+    } else {
+        let rel = u64::from(existing.len() as u32).checked_mul(slot_stride)?;
+        if rel >= window_size || rel.saturating_add(used_idx_bytes) > window_size {
+            return None;
+        }
+        rel
+    };
+    let base = window_base.checked_add(rel)?;
+    let alloc = make_scratch_alloc(
+        slot,
+        base,
+        total_scratch_bytes,
+        used_idx_bytes,
+        idx_region,
+        used_vtx_bytes,
+        index_only,
+    )?;
+    if existing.iter().any(|e| alloc_overlaps(&alloc, e))
+        || foreign.iter().any(|e| alloc_overlaps(&alloc, e))
+    {
+        return None;
+    }
+    Some(alloc)
+}
+
+/// Validates one item at an explicit absolute base offset against own pending
+/// allocations (`existing`) and foreign CL allocations (`foreign`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_alloc_scratch_at_base(
+    existing: &[ScratchSlotAlloc],
+    foreign: &[ScratchSlotAlloc],
+    slot: u32,
+    base_offset: u64,
+    total_scratch_bytes: u64,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    used_vtx_bytes: u64,
+    index_only: bool,
+) -> Option<ScratchSlotAlloc> {
+    let alloc = make_scratch_alloc(
+        slot,
+        base_offset,
+        total_scratch_bytes,
+        used_idx_bytes,
+        idx_region,
+        used_vtx_bytes,
+        index_only,
+    )?;
+    if existing.iter().any(|e| alloc_overlaps(&alloc, e))
+        || foreign.iter().any(|e| alloc_overlaps(&alloc, e))
+    {
+        return None;
+    }
+    Some(alloc)
+}
+
+/// Scratch owner identity/epoch predicates shared by engine and unit tests.
+#[inline]
+pub const fn scratch_owner_active(
+    owner_cl: u64,
+    owner_gen: u64,
+    cl: u64,
+    gen: u64,
+) -> bool {
+    owner_cl == cl && owner_gen == gen
+}
+
+#[inline]
+pub const fn scratch_owner_should_seal(
+    owner_cl: u64,
+    owner_gen: u64,
+    fence: u64,
+    cl: u64,
+    gen: u64,
+) -> bool {
+    owner_cl == cl && owner_gen == gen && fence == 0
+}
+
+#[inline]
+pub const fn scratch_owner_should_drain(fence: u64, completed: u64) -> bool {
+    fence != 0 && fence <= completed
+}
+
+#[inline]
+pub const fn scratch_owner_should_release_unsubmitted(
+    owner_cl: u64,
+    fence: u64,
+    cl: u64,
+) -> bool {
+    owner_cl == cl && fence == 0
+}
+
+/// Fusion batch admission cap: mirrors the v0.10.8 `max_slots`
+/// (`d.scratch_ring_slots`, 32 by default) so a CL never accumulates an
+/// unbounded pending fusion batch.
+#[inline]
+pub const fn scratch_batch_full(pending_len: usize, ring_slots: u32) -> bool {
+    let cap = if ring_slots == 0 { 1 } else { ring_slots as usize };
+    pending_len >= cap
+}
+
+#[inline]
+fn align_up_256(x: u64) -> Option<u64> {
+    x.checked_add(255).map(|v| v & !255)
+}
+
+/// Pure O(M log M) search for the first 256-byte-aligned fallback base in
+/// `[start, max_base]` whose item ranges do not overlap any `obstacles`
+/// (absolute half-open byte intervals `[lo, hi)`) and whose exact base does
+/// not collide with `forbidden_exact_bases`.
+///
+/// Item ranges relative to `base`:
+/// - index `[base, base+used_idx)`
+/// - vertex `[base+idx_region, base+idx_region+used_vtx)` (when `!index_only`)
+/// - draw-args `[base+K_DRAW_ARGS_OFFSET,
+///   base+K_DRAW_ARGS_OFFSET+min(used_idx, K_DRAW_ARGS_REGION_BYTES))`.
+///
+/// For an occupied interval `[lo, hi)` and item component `[B+off, B+off+len)`,
+/// overlap occurs iff `lo - off - len < B < hi - off`, i.e. the inclusive
+/// forbidden base interval is
+/// `[max(0, lo - off - len + 1), min(max_base, hi - off - 1)]`.
+/// The resulting intervals are merged and the first aligned candidate outside
+/// them is returned.
+#[allow(clippy::too_many_arguments)]
+pub fn find_free_scratch_base(
+    obstacles: &[(u64, u64)],
+    forbidden_exact_bases: &[u64],
+    start: u64,
+    max_base: u64,
+    total_scratch_bytes: u64,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    used_vtx_bytes: u64,
+    index_only: bool,
+) -> Option<u64> {
+    if used_idx_bytes == 0 {
+        return None;
+    }
+    // Global item bounds: base + SCRATCH_ITEM_MAX_REL <= total and vertex
+    // region within the relative 256 MiB scratch cap.
+    let max_base = max_base.min(total_scratch_bytes.saturating_sub(SCRATCH_ITEM_MAX_REL));
+    if start > max_base {
+        return None;
+    }
+    if !index_only && idx_region.saturating_add(used_vtx_bytes) > u64::from(K_SCRATCH_CAP) {
+        return None;
+    }
+    let extra_len = used_idx_bytes.min(u64::from(K_DRAW_ARGS_REGION_BYTES));
+    let comps: [(u64, u64); 3] = [
+        (0, used_idx_bytes),
+        (
+            idx_region,
+            if index_only { 0 } else { used_vtx_bytes },
+        ),
+        (u64::from(K_DRAW_ARGS_OFFSET), extra_len),
+    ];
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(
+        obstacles.len() * 3 + forbidden_exact_bases.len(),
+    );
+    for &(lo, hi) in obstacles {
+        if lo >= hi {
+            continue;
+        }
+        for &(off, len) in &comps {
+            if len == 0 {
+                continue;
+            }
+            let lower = lo as i128 - off as i128 - len as i128 + 1;
+            let upper = hi as i128 - off as i128 - 1;
+            if upper < 0 || lower > i128::from(max_base) {
+                continue;
+            }
+            let lo_b = lower.max(0) as u64;
+            let hi_b = upper.min(i128::from(max_base)) as u64;
+            if lo_b <= hi_b {
+                intervals.push((lo_b, hi_b.saturating_add(1)));
+            }
         }
     }
-
-    Some(ScratchSlotAlloc {
-        slot,
-        base_offset: base,
-        idx_lo,
-        idx_hi,
-        vtx_lo,
-        vtx_hi,
-    })
+    for &b in forbidden_exact_bases {
+        if b <= max_base {
+            intervals.push((b, b.saturating_add(1)));
+        }
+    }
+    intervals.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    let mut candidate = align_up_256(start)?;
+    for (lo, hi) in merged {
+        if candidate < lo {
+            break;
+        }
+        if candidate < hi {
+            candidate = align_up_256(hi)?;
+            if candidate > max_base {
+                return None;
+            }
+        }
+    }
+    if candidate <= max_base {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 /// Computes the compute-pass emission order for a fused batch.

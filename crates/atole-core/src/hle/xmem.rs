@@ -1,0 +1,1137 @@
+//! `xmem.dll`: console memory, served from host virtual allocations with the
+//! UMA watchdog in front of every new reservation.
+
+#![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, HANDLE};
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, VirtualQuery, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use super::host;
+use super::{HleExport, HleModule};
+use crate::logging;
+use crate::memory::{
+    check_global_allocation, check_global_reservation, release_global_reservation, MemoryDecision,
+    DEFAULT_UMA_LIMIT_MIB,
+};
+
+/// Console physical page size used by `XMemAllocatePhysicalPages` and friends.
+const PAGE: usize = 64 * 1024;
+/// Page numbers count 4 KiB frames, so a 64 KiB page's number is a multiple of 16.
+const FRAMES_PER_PAGE: usize = PAGE >> 12;
+/// Host protection bits; console GPU-access bits above these are dropped.
+const HOST_PROTECTION: u32 = 0x1ff;
+/// XMem flags of memory both processors reach (graphics memory).
+const GRAPHICS_FLAGS: u64 = 3;
+/// Console allocation-kind bit for 2 MiB pages.
+const PAGES_2M: u32 = 0x2000_0000;
+/// With [`PAGES_2M`]: 64 KiB pages / placeholder flag.
+const PAGES_64K_BIT: u32 = 0x40_0000;
+/// Console 64 KiB placeholder kind.
+const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
+/// Requests at or above this size get a dedicated `stage=xmem_request` log line.
+const LARGE_LOG_BYTES: usize = 64 << 20;
+/// Host placeholder allocation types (`VirtualAlloc2`).
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+/// Result/free diagnostic logging is bounded to the first 64 calls per export.
+const MAX_RESULT_LOGS: u64 = 64;
+/// XMemAlloc/XMemAllocDefault also log any large call in that bounded window,
+/// even after the first 32 calls.
+const ALLOC_FIRST_CALLS: u64 = 32;
+const ALLOC_LARGE_BYTES: usize = 64 * 1024;
+
+static VIRTUAL_ALLOC_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
+static XMEM_ALLOC_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
+static XMEM_ALLOC_DEFAULT_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
+static LARGE_POOL_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Base of the 1.2 GiB title memory pool (`XMemVirtualAlloc` 0x20003000/0x183),
+/// for diagnostics that compare title addresses against pool offsets.
+pub(crate) fn large_pool_base() -> Option<usize> {
+    let base = LARGE_POOL_BASE.load(Ordering::Relaxed);
+    (base != 0).then_some(base)
+}
+static XMEM_FREE_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
+static XMEM_FREE_DEFAULT_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+fn log_alloc_null(site: &'static str, kind: u32, bytes: usize, error: u32) {
+    logging::warn(format_args!(
+        "stage=xmem_alloc_null site={site} kind={kind:#x} bytes={bytes} err={error}"
+    ));
+}
+
+fn log_physical(op: &'static str, n: usize, address: usize, counter: &AtomicU64) {
+    let call = counter.fetch_add(1, Ordering::Relaxed);
+    if call < 8 {
+        logging::info(format_args!(
+            "stage=xmem_physical op={op} n={n} address=0x{address:x}"
+        ));
+    }
+}
+
+fn log_free_result(
+    site: &'static str,
+    address: usize,
+    attributes: u64,
+    known: bool,
+    reserved: bool,
+    counter: &AtomicU64,
+) {
+    let call = counter.fetch_add(1, Ordering::Relaxed);
+    if call < MAX_RESULT_LOGS {
+        logging::info(format_args!(
+            "stage=xmem_free site={site} address=0x{address:x} attributes=0x{attributes:x} known={known} reserved={reserved}"
+        ));
+    }
+}
+
+/// One live allocation, keyed by the pointer handed to the title.
+#[derive(Debug, Clone, Copy)]
+struct Allocation {
+    base: usize,
+    len: usize,
+    /// True when this entry was admitted through the reservation watchdog only.
+    reserved: bool,
+}
+
+fn allocations() -> &'static Mutex<HashMap<usize, Allocation>> {
+    static ALLOCATIONS: OnceLock<Mutex<HashMap<usize, Allocation>>> = OnceLock::new();
+    ALLOCATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn round_len(size: usize) -> Option<usize> {
+    size.max(1).checked_next_multiple_of(PAGE)
+}
+
+/// Asks the UMA watchdog about a new allocation or reservation.
+///
+/// `Ok` proceeds; `TrimCaches` logs the trim boundary and still proceeds;
+/// `AbortClean` logs the abort boundary and refuses without crashing.
+fn process_commit_mb() -> Option<u64> {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: queries our own process pseudo-handle into a correctly sized structure owned by this frame.
+    let ok = unsafe { K32GetProcessMemoryInfo(current_process(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.PagefileUsage as u64 / (1024 * 1024))
+}
+
+fn admit(len: usize, site: &'static str, kind: u32, flags: u64, reserve_only: bool) -> bool {
+    let decision = if reserve_only {
+        check_global_reservation(len)
+    } else {
+        check_global_allocation(len, None)
+    };
+    if len >= LARGE_LOG_BYTES {
+        let requested_2m = kind & PAGES_2M != 0;
+        let requested_64k = kind & PAGES_64K == PAGES_64K;
+        logging::info(format_args!(
+            "stage=xmem_request site={site} bytes={len} kind={kind:#x} flags={flags:#x} decision={decision:?} reserve_only={reserve_only} p2m={requested_2m} p64k={requested_64k}"
+        ));
+    }
+    match decision {
+        MemoryDecision::Ok => true,
+        MemoryDecision::TrimCaches => {
+            let pf = crate::memory::pagefile_info().ok();
+            logging::warn(format_args!(
+                "stage=boundary name=memory_watchdog_trim boundary=memory_watchdog_trim bytes={len} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
+                pf.map(|p| p.commit_used_mb),
+                pf.map(|p| p.commit_headroom_mb),
+                pf.map(|p| p.commit_limit_mb),
+                process_commit_mb()
+            ));
+            true
+        }
+        MemoryDecision::AbortClean => {
+            let pf = crate::memory::pagefile_info().ok();
+            logging::warn(format_args!(
+                "stage=boundary name=memory_watchdog_abort boundary=memory_watchdog_abort bytes={len} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
+                pf.map(|p| p.commit_used_mb),
+                pf.map(|p| p.commit_headroom_mb),
+                pf.map(|p| p.commit_limit_mb),
+                process_commit_mb()
+            ));
+            false
+        }
+    }
+}
+
+/// Tracks a fresh block, or accepts a commit inside an already tracked reservation.
+fn register_allocation(base: usize, len: usize, reserved: bool) -> bool {
+    let mut map = allocations().lock().unwrap_or_else(|e| e.into_inner());
+    if map.contains_key(&base) {
+        return false;
+    }
+    if map
+        .values()
+        .any(|a| base >= a.base && base < a.base.saturating_add(a.len))
+    {
+        return true;
+    }
+    map.insert(
+        base,
+        Allocation {
+            base,
+            len,
+            reserved,
+        },
+    );
+    true
+}
+
+fn xmem_alloc(
+    size: usize,
+    site: &'static str,
+    attributes: u64,
+    counter: &AtomicU64,
+) -> *mut c_void {
+    let kind = MEM_COMMIT | MEM_RESERVE;
+    let log_result = |base_out: usize, error: u32| {
+        let call = counter.fetch_add(1, Ordering::Relaxed);
+        if call < MAX_RESULT_LOGS && (size >= ALLOC_LARGE_BYTES || call < ALLOC_FIRST_CALLS) {
+            logging::info(format_args!(
+                "stage=xmem_result site={site} size={size} attributes=0x{attributes:x} base_out=0x{base_out:x} err={error}"
+            ));
+        }
+    };
+    let Some(len) = round_len(size) else {
+        logging::warn(format_args!(
+            "xmem: allocation size overflow site={site} size={size}"
+        ));
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        log_alloc_null(site, kind, size, ERROR_NOT_ENOUGH_MEMORY);
+        log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    };
+    if !admit(len, site, kind, attributes, false) {
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        log_alloc_null(site, kind, len, ERROR_NOT_ENOUGH_MEMORY);
+        log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    }
+    // SAFETY: a null base lets the OS pick fresh pages; `len` is a nonzero 64 KiB multiple committed and reserved read-write for the title.
+    let base = unsafe { VirtualAlloc(null(), len, kind, PAGE_READWRITE) };
+    if base.is_null() {
+        let error = host::get_last_error();
+        log_alloc_null(site, kind, len, error);
+        log_result(0, error);
+        host::set_last_error(error);
+        return null_mut();
+    }
+    if !register_allocation(base as usize, len, false) {
+        // SAFETY: `base` was just allocated above and is not tracked in the live registry; releasing it avoids a leak.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        log_alloc_null(site, kind, len, ERROR_NOT_ENOUGH_MEMORY);
+        log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    }
+    logging::debug(format_args!(
+        "xmem: allocated site={site} base={:#x} bytes={len} kind={kind:#x} flags={attributes:#x}",
+        base as usize
+    ));
+    log_result(base as usize, 0);
+    base
+}
+
+fn xmem_free(address: *mut c_void, attributes: u64, site: &'static str, counter: &AtomicU64) {
+    if address.is_null() {
+        log_free_result(site, 0, attributes, false, false, counter);
+        return;
+    }
+    let key = address as usize;
+    let removed = {
+        let mut map = allocations().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key)
+    };
+    let Some(allocation) = removed else {
+        log_free_result(site, key, attributes, false, false, counter);
+        logging::warn(format_args!(
+            "xmem: ignoring free of unknown block ptr={key:#x}"
+        ));
+        return;
+    };
+    log_free_result(site, key, attributes, true, allocation.reserved, counter);
+    if allocation.reserved {
+        release_global_reservation(allocation.len);
+    }
+    // SAFETY: the registry entry is removed exactly once and records a block created by VirtualAlloc at `allocation.base`; MEM_RELEASE with size 0 frees the whole reservation.
+    let ok = unsafe { VirtualFree(allocation.base as *mut c_void, 0, MEM_RELEASE) };
+    if ok == 0 {
+        let error = host::get_last_error();
+        logging::warn(format_args!(
+            "xmem: VirtualFree failed base={:#x} bytes={} reserved={} error={error}",
+            allocation.base, allocation.len, allocation.reserved
+        ));
+    } else {
+        logging::debug(format_args!(
+            "xmem: freed base={:#x} bytes={} reserved={}",
+            allocation.base, allocation.len, allocation.reserved
+        ));
+    }
+}
+
+type AllocRoutine = unsafe extern "system" fn(usize, u64) -> *mut c_void;
+type FreeRoutine = unsafe extern "system" fn(*mut c_void, u64);
+
+/// Reads the title's exported `__XMemAllocationHooks__` table: routine
+/// pointers for `XMemAlloc` and `XMemFree` (at `at`, or zero when absent).
+fn read_allocation_hooks(at: usize) -> [usize; 2] {
+    if at == 0 {
+        return [0; 2];
+    }
+    // SAFETY: `at` is the export address reported by the loader for
+    // `__XMemAllocationHooks__`, which is two routine pointers in the title
+    // image; `at == 0` is handled above.
+    unsafe { (at as *const [usize; 2]).read() }
+}
+
+/// The allocation and free routines the title exports as
+/// `__XMemAllocationHooks__`. `XMemAlloc`/`XMemFree` call them (the `Default`
+/// exports do not), matching the console runtime.
+fn allocation_hooks() -> [usize; 2] {
+    let Some(base) = super::runtime::main_image() else {
+        return [0; 2];
+    };
+    type HooksCache = OnceLock<Mutex<Option<(usize, [usize; 2])>>>;
+    static CACHE: HooksCache = OnceLock::new();
+    let mut cached = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_base, hooks)) = *cached {
+        if cached_base == base {
+            return hooks;
+        }
+    }
+    let at = host::host_get_proc_address(
+        base as *mut c_void,
+        c"__XMemAllocationHooks__".as_ptr().cast(),
+    )
+    .map_or(0, |f| f as *const () as usize);
+    let hooks = read_allocation_hooks(at);
+    logging::info(format_args!(
+        "stage=xmem_allocation_hooks found={} alloc=0x{:x} free=0x{:x}",
+        u8::from(at != 0),
+        hooks[0],
+        hooks[1]
+    ));
+    *cached = Some((base, hooks));
+    hooks
+}
+
+/// The title's general allocator: its `__XMemAllocationHooks__` routine when
+/// exported, otherwise our default host allocator. `XMemAllocDefault` never
+/// calls the title hooks.
+pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+    let [hook, _] = allocation_hooks();
+    if hook != 0 {
+        // SAFETY: the export table stores a routine of this signature.
+        let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
+        // SAFETY: the title's own allocator routine receives its original
+        // arguments and is called while the title is mapped.
+        return unsafe { alloc(size, attributes) };
+    }
+    xmem_alloc(size, "XMemAlloc", attributes, &XMEM_ALLOC_RESULT_LOGS)
+}
+
+/// See [`XMemAlloc`].
+pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+    let [_, hook] = allocation_hooks();
+    if hook != 0 {
+        // SAFETY: the export table stores a routine of this signature.
+        let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
+        // SAFETY: the title's own free routine receives the original
+        // pointer/attributes and is called while the title is mapped.
+        unsafe { free(address, attributes) };
+        return;
+    }
+    xmem_free(address, attributes, "XMemFree", &XMEM_FREE_RESULT_LOGS);
+}
+
+/// The system allocator behind [`XMemAlloc`].
+pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    xmem_alloc(
+        size,
+        "XMemAllocDefault",
+        attributes,
+        &XMEM_ALLOC_DEFAULT_RESULT_LOGS,
+    )
+}
+
+/// Frees what [`XMemAllocDefault`] returned; unknown pointers are ignored.
+pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+    xmem_free(
+        address,
+        attributes,
+        "XMemFreeDefault",
+        &XMEM_FREE_DEFAULT_RESULT_LOGS,
+    );
+}
+
+/// A retail console has no tools memory.
+pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
+    0
+}
+
+/// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the same),
+/// then the XMem flags and tag.
+#[repr(C)]
+pub struct BasicInformation {
+    pub host: MEMORY_BASIC_INFORMATION,
+    pub flags: u64,
+    pub tag_code: u32,
+    pub tag: [u8; 4],
+}
+
+/// Console allocation flag bit selecting 32-bit (low 4 GiB) addresses; the
+/// other address-bit field (flags bits 12..14) selects 47..40 bits.
+const ADDRESS_32BIT: u64 = 4;
+
+/// Address range (inclusive low, inclusive high) the console's XMem flags
+/// allow, matching `refs/vodka` `larp-hle/src/modules/xmem.rs::address_range`.
+fn address_range(flags: u64) -> (usize, usize) {
+    let bits = match (flags & ADDRESS_32BIT, (flags >> 12) & 7) {
+        (0, 0) => 40,
+        (0, field) => 47 - field,
+        _ => return (0, u32::MAX as usize),
+    };
+    (1usize << 32, (1usize << bits) - 1)
+}
+
+/// `VirtualAlloc2` resolved dynamically from kernelbase/kernel32 (placeholders
+/// and other extended allocation types are not exposed by `VirtualAlloc`).
+/// When `requirements` is `Some((lowest, highest, alignment))` the host is
+/// asked to place the allocation inside that console address range.
+fn host_virtual_alloc2(
+    base: *const c_void,
+    size: usize,
+    allocation_type: u32,
+    protect: u32,
+    requirements: Option<(usize, usize, usize)>,
+) -> *mut c_void {
+    type PfnVirtualAlloc2 = unsafe extern "system" fn(
+        HANDLE,
+        *const c_void,
+        usize,
+        u32,
+        u32,
+        *const windows_sys::Win32::System::Memory::MEM_EXTENDED_PARAMETER,
+        u32,
+    ) -> *mut c_void;
+    static ADDRESS: OnceLock<Option<usize>> = OnceLock::new();
+    let address = *ADDRESS.get_or_init(|| {
+        host::host_function("kernelbase.dll", "VirtualAlloc2")
+            .or_else(|| host::host_function("kernel32.dll", "VirtualAlloc2"))
+    });
+    let Some(address) = address else {
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    };
+    // SAFETY: `address` is `VirtualAlloc2` resolved from System32 and the
+    // argument layout matches the documented six-parameter signature plus the
+    // optional extended-parameter count.
+    let func: PfnVirtualAlloc2 = unsafe { std::mem::transmute(address) };
+    let mut req = windows_sys::Win32::System::Memory::MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: null_mut(),
+        HighestEndingAddress: null_mut(),
+        Alignment: 0,
+    };
+    let mut param =
+        windows_sys::Win32::System::Memory::MEM_EXTENDED_PARAMETER::default();
+    let (param_ptr, param_count) = match requirements {
+        Some((lowest, highest, alignment)) => {
+            req.LowestStartingAddress = lowest as *mut c_void;
+            req.HighestEndingAddress = highest as *mut c_void;
+            req.Alignment = alignment;
+            param.Anonymous1._bitfield =
+                windows_sys::Win32::System::Memory::MemExtendedParameterAddressRequirements as u64;
+            param.Anonymous2.Pointer = (&raw mut req).cast();
+            (&raw const param, 1)
+        }
+        None => (null(), 0),
+    };
+    // SAFETY: forwards validated arguments to the OS allocator; `req`/`param`
+    // stay alive across the call.
+    unsafe {
+        func(
+            -1isize as HANDLE,
+            base,
+            size,
+            allocation_type,
+            protect,
+            param_ptr,
+            param_count,
+        )
+    }
+}
+
+/// `(base, size, allocation kind, flags, protection)` translated to the host.
+pub extern "system" fn XMemVirtualAlloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    let base_in = base as usize;
+    let requested_64k = kind & PAGES_64K == PAGES_64K;
+    let requested_protect = protect & HOST_PROTECTION;
+    let placeholder_kind = kind & MEM_RESERVE_PLACEHOLDER != 0;
+    let replace_placeholder = kind & MEM_REPLACE_PLACEHOLDER != 0;
+    let mut alloc_kind = kind
+        & (MEM_COMMIT | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER);
+    let reserve_only = alloc_kind & MEM_COMMIT == 0;
+    let host_protect = if reserve_only {
+        if requested_protect == 0 || requested_64k || placeholder_kind {
+            PAGE_NOACCESS
+        } else {
+            requested_protect
+        }
+    } else {
+        match requested_protect {
+            0 => PAGE_READWRITE,
+            p => p,
+        }
+    };
+    if placeholder_kind && reserve_only {
+        alloc_kind = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    } else if reserve_only {
+        alloc_kind = MEM_RESERVE;
+    }
+    let log_result = |base_out: usize, error: u32| {
+        let call = VIRTUAL_ALLOC_RESULT_LOGS.fetch_add(1, Ordering::Relaxed);
+        if call < MAX_RESULT_LOGS {
+            logging::info(format_args!(
+                "stage=xmem_result site=XMemVirtualAlloc base_in=0x{base_in:x} size={size} kind=0x{kind:x} flags=0x{flags:x} masked_kind=0x{alloc_kind:x} protect=0x{protect:x} host_protect=0x{host_protect:x} base_out=0x{base_out:x} err={error} reserve_only={reserve_only} requested_64k={requested_64k}"
+            ));
+        }
+    };
+    // 64 KiB page reservations with MEM_REPLACE_PLACEHOLDER operate on a
+    // placeholder the title already split: it stays a placeholder and the
+    // physical pages are mapped later by XMemMapPhysicalPages.
+    if requested_64k && kind & MEM_COMMIT == 0 && replace_placeholder && !base.is_null() {
+        log_result(base as usize, 0);
+        return base;
+    }
+    if size == 0 {
+        log_alloc_null("XMemVirtualAlloc", kind, 0, ERROR_NOT_ENOUGH_MEMORY);
+        log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    }
+    let Some(len) = round_len(size) else {
+        log_alloc_null("XMemVirtualAlloc", kind, size, ERROR_NOT_ENOUGH_MEMORY);
+        log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    };
+    if !admit(len, "XMemVirtualAlloc", kind, flags, reserve_only) {
+        log_alloc_null("XMemVirtualAlloc", kind, len, ERROR_NOT_ENOUGH_MEMORY);
+        log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+        host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return null_mut();
+    }
+    let needs_virtual_alloc2 = alloc_kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) != 0;
+    if base.is_null() {
+        // SAFETY: a null base lets the OS choose fresh pages and the allocation type/protection are masked to host-safe bits.
+        let at = if needs_virtual_alloc2 || size >= 64 * 1024 * 1024 {
+            let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+                2 * 1024 * 1024
+            } else {
+                0
+            };
+            let (lowest, highest) = address_range(flags);
+            host_virtual_alloc2(
+                null(),
+                len,
+                alloc_kind,
+                host_protect,
+                Some((lowest, highest, alignment)),
+            )
+        } else {
+            // Small allocations also stay within the console's address range.
+            let (lowest, highest) = address_range(flags);
+            let at = host_virtual_alloc2(
+                null(),
+                len,
+                alloc_kind,
+                host_protect,
+                Some((lowest, highest, 0)),
+            );
+            if at.is_null() {
+                unsafe { VirtualAlloc(null(), len, alloc_kind, host_protect) }
+            } else {
+                at
+            }
+        };
+        if at.is_null() {
+            let error = host::get_last_error();
+            if reserve_only {
+                release_global_reservation(len);
+            }
+            log_alloc_null("XMemVirtualAlloc", kind, len, error);
+            log_result(0, error);
+            host::set_last_error(error);
+            return null_mut();
+        }
+        if !register_allocation(at as usize, len, reserve_only) {
+            // SAFETY: the just-allocated block is untracked and would otherwise leak.
+            unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+            if reserve_only {
+                release_global_reservation(len);
+            }
+            log_alloc_null("XMemVirtualAlloc", kind, len, ERROR_NOT_ENOUGH_MEMORY);
+            log_result(0, ERROR_NOT_ENOUGH_MEMORY);
+            host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return null_mut();
+        }
+        if size == 1_228_931_072 {
+            LARGE_POOL_BASE.store(at as usize, Ordering::Relaxed);
+        }
+        log_result(at as usize, 0);
+        return at;
+    }
+    // A non-null base is assumed to be a reserved placeholder we commit or reserve in place.
+    // SAFETY: `base` is supplied by the title, and VirtualAlloc validates address availability rather than dereferencing it.
+    let at = if needs_virtual_alloc2 {
+        host_virtual_alloc2(base, len, alloc_kind, host_protect, None)
+    } else {
+        unsafe { VirtualAlloc(base as *const c_void, len, alloc_kind, host_protect) }
+    };
+    if at.is_null() {
+        let error = host::get_last_error();
+        if reserve_only {
+            release_global_reservation(len);
+        }
+        log_alloc_null("XMemVirtualAlloc", kind, len, error);
+        log_result(0, error);
+        host::set_last_error(error);
+        return null_mut();
+    }
+    let tracked = register_allocation(at as usize, len, reserve_only);
+    if !tracked && reserve_only {
+        release_global_reservation(len);
+    }
+    log_result(at as usize, 0);
+    at
+}
+
+/// Queries the host mapping and reports committed pages as graphics memory.
+pub extern "system" fn XMemVirtualQuery(
+    process: HANDLE,
+    address: *const c_void,
+    out: *mut BasicInformation,
+) -> BOOL {
+    if out.is_null() || address.is_null() {
+        return 0;
+    }
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: `out` is checked non-null and the title provides room for the whole structure; VirtualQueryEx writes at most `size` bytes.
+    let written = unsafe {
+        VirtualQueryEx(
+            process,
+            address,
+            out.cast::<MEMORY_BASIC_INFORMATION>(),
+            size,
+        )
+    };
+    if written == 0 {
+        return 0;
+    }
+    // SAFETY: VirtualQueryEx succeeded and initialized the leading MEMORY_BASIC_INFORMATION of `out`.
+    unsafe {
+        let info = &mut *out;
+        info.flags = if info.host.State == MEM_COMMIT {
+            GRAPHICS_FLAGS
+        } else {
+            0
+        };
+        info.tag_code = 0;
+        info.tag = [0; 4];
+    }
+    1
+}
+
+/// Physical page numbers handed out by [`XMemAllocatePhysicalPages`].
+static NEXT_PAGE: AtomicUsize = AtomicUsize::new(FRAMES_PER_PAGE);
+static PHYS_ALLOC_LOG: AtomicU64 = AtomicU64::new(0);
+static PHYS_FREE_LOG: AtomicU64 = AtomicU64::new(0);
+static PHYS_MAP_LOG: AtomicU64 = AtomicU64::new(0);
+static PHYS_SCATTER_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// Simplified physical-page allocation: returns synthetic page numbers.
+pub extern "system" fn XMemAllocatePhysicalPages(
+    _flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> BOOL {
+    let n = if count.is_null() || pages.is_null() {
+        0
+    } else {
+        // SAFETY: `count` is checked non-null and the title passes the count in/out slot.
+        unsafe { *count }
+    };
+    log_physical(
+        "XMemAllocatePhysicalPages",
+        n,
+        pages as usize,
+        &PHYS_ALLOC_LOG,
+    );
+    if count.is_null() || pages.is_null() {
+        return 0;
+    }
+    if n == 0 || n.checked_mul(PAGE).is_none() {
+        return 0;
+    }
+    let mut next = NEXT_PAGE.fetch_add(n * FRAMES_PER_PAGE, Ordering::Relaxed);
+    for index in 0..n {
+        // SAFETY: the title provides room for `n` page numbers in `pages`.
+        unsafe { pages.add(index).write(next) };
+        next = next.wrapping_add(FRAMES_PER_PAGE);
+    }
+    1
+}
+
+/// Releases page numbers from [`XMemAllocatePhysicalPages`] (no host state).
+pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+    log_physical("XMemFreePhysicalPages", n, pages as usize, &PHYS_FREE_LOG);
+    if pages.is_null() {
+        return 0;
+    }
+    1
+}
+
+/// Maps physical pages at `address`; commits read-write pages there if needed.
+pub extern "system" fn XMemMapPhysicalPages(
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> *mut c_void {
+    log_physical("XMemMapPhysicalPages", n, address as usize, &PHYS_MAP_LOG);
+    if address.is_null() {
+        return null_mut();
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries the current process address space into an owned sized structure; `address` is only a query key.
+    let queried = unsafe {
+        VirtualQuery(
+            address as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    let committed = queried != 0 && (info.State & MEM_COMMIT) != 0;
+    if committed || pages.is_null() {
+        return address;
+    }
+    let Some(bytes) = n.max(1).checked_mul(PAGE) else {
+        return null_mut();
+    };
+    let requested = address as *const c_void;
+    // Placeholder-backed reservation: isolate [address, address + bytes) with
+    // MEM_PRESERVE_PLACEHOLDER, then replace that placeholder with normal
+    // reserved+committed read/write pages so the CPU can access it.
+    let _ = unsafe {
+        VirtualFree(
+            address,
+            bytes,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        )
+    };
+    let replaced = host_virtual_alloc2(
+        requested,
+        bytes,
+        MEM_COMMIT | MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+        PAGE_READWRITE,
+        None,
+    );
+    if !replaced.is_null() {
+        let _ = register_allocation(replaced as usize, bytes, false);
+        return address;
+    }
+    // SAFETY: `requested` is supplied by the title, and VirtualAlloc validates it instead of dereferencing; only MEM_COMMIT is requested here.
+    let first = unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT, PAGE_READWRITE) };
+    let mut at = first;
+    if at.is_null() {
+        // SAFETY: same fixed-address request, reserving and committing when the range is still free.
+        at = unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    }
+    if at.is_null() {
+        return null_mut();
+    }
+    let _ = register_allocation(at as usize, bytes, false);
+    address
+}
+
+/// Scatters physical pages: commits each page address so the title can access
+/// the mapped memory. Runs of contiguous mapped pages go through
+/// [`XMemMapPhysicalPages`]; null `pages` or a zero page number is treated as
+/// unmapped/no-op.
+pub extern "system" fn XMemMapPhysicalPagesScatter(
+    addresses: *const *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> BOOL {
+    log_physical(
+        "XMemMapPhysicalPagesScatter",
+        n,
+        addresses as usize,
+        &PHYS_SCATTER_LOG,
+    );
+    if addresses.is_null() || n == 0 {
+        return 0;
+    }
+    // SAFETY: the title passes `n` readable addresses and, when non-null, `n`
+    // readable page numbers.
+    let addrs = unsafe { std::slice::from_raw_parts(addresses, n) };
+    let page_at = |i: usize| -> usize {
+        if pages.is_null() {
+            0
+        } else {
+            // SAFETY: `i < n` and pages was provided for n entries.
+            unsafe { *pages.add(i) }
+        }
+    };
+    let mut i = 0usize;
+    while i < n {
+        if page_at(i) == 0 {
+            i += 1;
+            continue;
+        }
+        let base = addrs[i] as usize;
+        if base == 0 {
+            return 0;
+        }
+        let mut run = 1usize;
+        while i + run < n
+            && page_at(i + run) != 0
+            && addrs[i + run] as usize == base + run * PAGE
+        {
+            run += 1;
+        }
+        let mapped = XMemMapPhysicalPages(
+            addrs[i],
+            run,
+            if pages.is_null() {
+                std::ptr::null()
+            } else {
+                // SAFETY: `i < n`; run stays within n.
+                unsafe { pages.add(i) }
+            },
+        );
+        if mapped.is_null() {
+            // Retry page by page in case a mixed placeholder region failed as
+            // one range.
+            for k in 0..run {
+                let one = XMemMapPhysicalPages(addrs[i + k], 1, unsafe { pages.add(i + k) });
+                if one.is_null() {
+                    return 0;
+                }
+            }
+        }
+        i += run;
+    }
+    1
+}
+
+/// Working-set statistics structure shared with the title.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkingSet {
+    pub title_limit: usize,
+    pub title_used: usize,
+    pub tools_limit: usize,
+    pub tools_used: usize,
+    pub stack_used: u32,
+    pub physical_pages: u32,
+    pub gpu_optimal_limit: usize,
+    pub gpu_optimal_used: usize,
+    pub tools_gpu_optimal_limit: usize,
+    pub tools_gpu_optimal_used: usize,
+    pub kernel_pool_used: u32,
+    pub kernel_pool_limit: u32,
+}
+
+/// Returns this process's pseudo-handle.
+fn current_process() -> HANDLE {
+    // SAFETY: GetCurrentProcess takes no pointers and just returns the calling process pseudo-handle.
+    unsafe { GetCurrentProcess() }
+}
+
+/// Fills the title's budget and the process's commit usage.
+pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+    if out.is_null() {
+        return 0;
+    }
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: queries our own process pseudo-handle into a correctly sized structure owned by this frame.
+    unsafe { K32GetProcessMemoryInfo(current_process(), &mut counters, counters.cb) };
+    let limit_bytes = (DEFAULT_UMA_LIMIT_MIB as usize).saturating_mul(1024 * 1024);
+    let stats = WorkingSet {
+        title_limit: limit_bytes,
+        title_used: counters.PagefileUsage,
+        gpu_optimal_limit: limit_bytes,
+        ..Default::default()
+    };
+    // SAFETY: `out` is checked non-null and the title provides room for the whole WorkingSet.
+    unsafe { out.write(stats) };
+    1
+}
+
+/// Memory transfers are not supported; zero-sized transfers succeed.
+pub extern "system" fn XMemTransferMemory(_kind: u32, size: usize) -> BOOL {
+    i32::from(size == 0)
+}
+
+macro_rules! export {
+    ($f:ident) => {
+        HleExport {
+            name: stringify!($f),
+            address: $f as *const () as usize,
+        }
+    };
+}
+
+pub(super) fn module() -> HleModule {
+    HleModule {
+        name: "xmem",
+        dlls: &["xmem.dll"],
+        exports: vec![
+            export!(XMemAlloc),
+            export!(XMemFree),
+            export!(XMemAllocDefault),
+            export!(XMemFreeDefault),
+            export!(XMemIsToolsMemAvailable),
+            export!(XMemAllocatePhysicalPages),
+            export!(XMemFreePhysicalPages),
+            export!(XMemMapPhysicalPages),
+            export!(XMemMapPhysicalPagesScatter),
+            export!(XMemVirtualAlloc),
+            export!(XMemVirtualQuery),
+            export!(XMemGetWorkingSetStatistics),
+            export!(XMemTransferMemory),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_tracked(ptr: *mut c_void) -> bool {
+        allocations()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(ptr as usize))
+    }
+
+    #[test]
+    fn allocation_hook_table_reads_two_routine_pointers_and_handles_absent_export() {
+        let table = [0x1234usize, 0x5678usize];
+        assert_eq!(
+            read_allocation_hooks(table.as_ptr() as usize),
+            [0x1234, 0x5678]
+        );
+        assert_eq!(read_allocation_hooks(0), [0, 0]);
+    }
+
+    #[test]
+    fn allocate_free_roundtrip_and_double_free_is_ignored() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let ptr = XMemAlloc(1, 0);
+        assert!(!ptr.is_null());
+        assert_eq!(ptr as usize % PAGE, 0);
+        assert!(is_tracked(ptr));
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+        // A second free of the same (now stale) address must be ignored safely.
+        XMemFree(ptr, 0);
+
+        let default = XMemAllocDefault(0, 0);
+        assert!(!default.is_null());
+        assert_eq!(default as usize % PAGE, 0);
+        XMemFreeDefault(default, 0);
+        assert!(!is_tracked(default));
+    }
+
+    #[test]
+    fn virtual_alloc_query_and_free() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let ptr = XMemVirtualAlloc(null_mut(), 4096, MEM_RESERVE | MEM_COMMIT, 0, 0);
+        assert!(!ptr.is_null());
+        assert!(is_tracked(ptr));
+
+        let mut info = BasicInformation {
+            host: MEMORY_BASIC_INFORMATION::default(),
+            flags: 0,
+            tag_code: 1,
+            tag: [1; 4],
+        };
+        let ok = XMemVirtualQuery(current_process(), ptr as *const c_void, &mut info);
+        assert_eq!(ok, 1);
+        assert_eq!(info.host.State & MEM_COMMIT, MEM_COMMIT);
+        assert_eq!(info.flags, GRAPHICS_FLAGS);
+        assert_eq!(info.tag_code, 0);
+        assert_eq!(info.tag, [0; 4]);
+
+        assert!(XMemVirtualAlloc(null_mut(), 0, MEM_COMMIT, 0, 0).is_null());
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+    }
+
+    #[test]
+    fn reserve_only_virtual_alloc_is_tracked_and_freeable() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let len = 64 << 20;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        assert_eq!(ptr as usize % PAGE, 0);
+        {
+            let map = allocations().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.get(&(ptr as usize)).expect("reservation is tracked");
+            assert!(entry.reserved);
+            assert!(entry.len >= len);
+        }
+
+        let mut info = BasicInformation {
+            host: MEMORY_BASIC_INFORMATION::default(),
+            flags: 9,
+            tag_code: 1,
+            tag: [1; 4],
+        };
+        let ok = XMemVirtualQuery(current_process(), ptr as *const c_void, &mut info);
+        assert_eq!(ok, 1);
+        assert_eq!(info.host.State & MEM_RESERVE, MEM_RESERVE);
+        assert_eq!(info.host.State & MEM_COMMIT, 0);
+        assert_eq!(info.flags, 0);
+
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+        XMemFree(ptr, 0);
+    }
+
+    #[test]
+    fn console_64k_commit_request_is_committed_and_writable() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let len = 2 << 20;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_COMMIT | PAGES_64K, 0, 0);
+        assert!(!ptr.is_null());
+        {
+            let map = allocations().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .get(&(ptr as usize))
+                .expect("committed 64K allocation is tracked");
+            assert!(!entry.reserved);
+        }
+        let mut info = BasicInformation {
+            host: MEMORY_BASIC_INFORMATION::default(),
+            flags: 9,
+            tag_code: 1,
+            tag: [1; 4],
+        };
+        let ok = XMemVirtualQuery(current_process(), ptr as *const c_void, &mut info);
+        assert_eq!(ok, 1);
+        assert_eq!(info.host.State & MEM_COMMIT, MEM_COMMIT);
+        assert_eq!(info.flags, GRAPHICS_FLAGS);
+        // SAFETY: the allocation is tracked, live, and committed read-write for `len` bytes, so base+0x10 is valid to write and read back.
+        unsafe {
+            *ptr.cast::<u8>().add(0x10) = 0x5a;
+            assert_eq!(*ptr.cast::<u8>().add(0x10), 0x5a);
+        }
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+    }
+
+    #[test]
+    fn console_64k_reserve_only_is_page_noaccess() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let len = 2 << 20;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE | PAGES_64K, 0, 0);
+        assert!(!ptr.is_null());
+        {
+            let map = allocations().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .get(&(ptr as usize))
+                .expect("reserve-only 64K placeholder is tracked");
+            assert!(entry.reserved);
+        }
+        let mut info = BasicInformation {
+            host: MEMORY_BASIC_INFORMATION::default(),
+            flags: 9,
+            tag_code: 1,
+            tag: [1; 4],
+        };
+        let ok = XMemVirtualQuery(current_process(), ptr as *const c_void, &mut info);
+        assert_eq!(ok, 1);
+        assert_eq!(info.host.State & MEM_RESERVE, MEM_RESERVE);
+        assert_eq!(info.host.State & MEM_COMMIT, 0);
+        // Reserved-only pages report Protect 0 from VirtualQuery until committed;
+        // the allocation itself was requested with PAGE_NOACCESS.
+        assert_eq!(info.host.Protect, 0);
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+    }
+
+    #[test]
+    fn physical_pages_and_working_set_stubs_are_safe() {
+        assert_eq!(XMemIsToolsMemAvailable(), 0);
+        assert_eq!(XMemTransferMemory(0, 0), 1);
+        assert_eq!(XMemTransferMemory(0, 4096), 0);
+
+        let mut count = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
+        assert_ne!(pages[0], 0);
+        assert_eq!(pages[0] % FRAMES_PER_PAGE, 0);
+        assert_eq!(pages[1], pages[0] + FRAMES_PER_PAGE);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(0, std::ptr::null()), 0);
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, std::ptr::null_mut(), pages.as_mut_ptr()),
+            0
+        );
+
+        let mut ws = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0, &mut ws), 1);
+        assert_eq!(
+            ws.title_limit,
+            (DEFAULT_UMA_LIMIT_MIB as usize) * 1024 * 1024
+        );
+        assert!(ws.title_used > 0);
+        assert_eq!(XMemGetWorkingSetStatistics(0, std::ptr::null_mut()), 0);
+
+        assert!(XMemMapPhysicalPages(null_mut(), 1, std::ptr::null()).is_null());
+        let addrs = [null_mut::<c_void>()];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addrs.as_ptr(), addrs.len(), std::ptr::null()),
+            1
+        );
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(std::ptr::null(), 0, std::ptr::null()),
+            0
+        );
+    }
+}

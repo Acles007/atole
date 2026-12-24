@@ -1149,6 +1149,113 @@ pub fn lower_ps_if_needed(ps_bytes: &[u8], native16_supported: bool) -> Option<V
     dxc.assemble_and_validate(&lowered).ok()
 }
 
+static SANITIZED_PS_CACHE: OnceLock<std::sync::RwLock<HashMap<u64, Arc<[u8]>>>> = OnceLock::new();
+static SANITIZED_PS_WARNED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn sanitized_ps_cache() -> &'static std::sync::RwLock<HashMap<u64, Arc<[u8]>>> {
+    SANITIZED_PS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn sanitized_ps_warned() -> &'static Mutex<HashSet<u64>> {
+    SANITIZED_PS_WARNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn warn_ps_bary_once(key: u64, msg: &str) {
+    let newly = sanitized_ps_warned()
+        .lock()
+        .map(|mut g| g.insert(key))
+        .unwrap_or(true);
+    if newly {
+        eprintln!("{msg}");
+        if capture_enabled() {
+            capture_log("warn", msg);
+        }
+    }
+}
+
+/// Sanitizes a pixel shader that declares `SV_Barycentrics` when the device
+/// does not support barycentrics (Pascal/GTX 1060): strips unused barycentric
+/// input declarations via `mh_dxil::sanitize_ps_barycentrics_ll` and reassembles
+/// with DXC. Successful sanitized DXBC bytes are cached globally per
+/// `fast_hash64(ps_bytes)`. `Used` shaders and failures are never negatively
+/// cached (a later call retries); warnings are logged once per hash.
+pub fn sanitize_ps_barycentrics_bytes(ps_bytes: &[u8]) -> Option<Arc<[u8]>> {
+    if ps_bytes.is_empty() {
+        return None;
+    }
+    let key = mh_abi::hash::fast_hash64(ps_bytes);
+    if let Ok(g) = sanitized_ps_cache().read() {
+        if let Some(v) = g.get(&key) {
+            return Some(Arc::clone(v));
+        }
+    }
+    let ll = match disassemble_dxbc_to_ll(ps_bytes) {
+        Ok(ll) => ll,
+        Err(e) => {
+            warn_ps_bary_once(
+                key,
+                &format!("emu: PS barycentrics: disassemble fallo key={key:016x}: {e}"),
+            );
+            return None;
+        }
+    };
+    match mh_dxil::sanitize_ps_barycentrics_ll(&ll) {
+        Ok(mh_dxil::PsBarycentricsSanitize::Sanitized(san_ll)) => {
+            let Some(dxc) = global_dxc() else {
+                warn_ps_bary_once(
+                    key,
+                    &format!("emu: PS barycentrics: dxcompiler no disponible key={key:016x}"),
+                );
+                return None;
+            };
+            match dxc.assemble_and_validate(&san_ll) {
+                Ok(bytes) => {
+                    let arc: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                    if let Ok(mut g) = sanitized_ps_cache().write() {
+                        g.insert(key, Arc::clone(&arc));
+                    }
+                    if capture_enabled() {
+                        capture_log(
+                            "info",
+                            &format!(
+                                "emu: PS barycentrics sanitized key={key:016x} len={}",
+                                arc.len()
+                            ),
+                        );
+                    }
+                    Some(arc)
+                }
+                Err(e) => {
+                    warn_ps_bary_once(
+                        key,
+                        &format!(
+                            "emu: PS barycentrics: assemble_and_validate fallo key={key:016x}: {e}"
+                        ),
+                    );
+                    None
+                }
+            }
+        }
+        Ok(mh_dxil::PsBarycentricsSanitize::Used) => {
+            warn_ps_bary_once(
+                key,
+                &format!(
+                    "emu: PS usa SV_Barycentrics y el device no lo soporta; PS original key={key:016x}"
+                ),
+            );
+            None
+        }
+        Ok(mh_dxil::PsBarycentricsSanitize::NotBarycentric) => None,
+        Err(e) => {
+            warn_ps_bary_once(
+                key,
+                &format!("emu: PS barycentrics sanitize fallo key={key:016x}: {e}"),
+            );
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Translated DXIL bundle cache (`<cacheRoot>/v11/<layout16>/`)
 // ---------------------------------------------------------------------------

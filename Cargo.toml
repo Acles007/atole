@@ -7,6 +7,11 @@ members = [
     "crates/atole-mh/crates/mh-dxil",
     "crates/atole-mh/crates/mh-d3d12-raw",
     "crates/atole-amd-fallback",
+    "crates/atole-blake3",
+    "crates/atole-zlib",
+    "crates/atole-tracy",
+    "crates/atole-shader",
+    "crates/atole-shader-replace",
     "crates/atole-cli",
 ]
 
@@ -14,4 +19,3 @@ members = [
 version = "0.1.0-alpha.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-authors = ["Acles007"]

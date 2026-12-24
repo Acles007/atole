@@ -1,0 +1,1810 @@
+//! In-process bridge between `atole-core` D3D12 host hooks and `atole-mh`.
+//!
+//! Host hooks installed on the real PC `ID3D12Device` / command-list COM
+//! objects forward into the in-process `atole-mh` v0.10.9 emulation engine
+//! without an external `d3d12.dll` proxy. Every original (unhooked) device
+//! method is captured once in [`DeviceSlots`] so bridge callbacks never
+//! re-enter a patched vtable slot.
+//!
+//! Call sequencing mirrors `refs/mesh-hybrid-rs/crates/mh-proxy/src/hooks.rs`:
+//! - device slot 16 (`CreateRootSignature`): forward original, retry once
+//!   with `build_host_root_signature_blob` on failure, create auxiliary
+//!   `space 999` variants and register with `register_root_signature_ext`.
+//! - device slot 41 (`CreateCommandSignature`): detect `DISPATCH_MESH`
+//!   argument descriptors and retry with a `DISPATCH` stand-in on failure.
+//! - device slot 47 (`CreatePipelineState` stream): route streams containing
+//!   an `MS` subobject through `handle_create_mesh_pipeline_state`.
+//! - command-list lifecycle, `DispatchMesh`, `ExecuteIndirect` and
+//!   `ExecuteCommandLists` wrappers plus the lazy restore/deferral helpers.
+
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use core::ffi::c_void;
+use core::mem::size_of;
+use core::ptr;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
+
+use atole_mh::{EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome};
+use mh_d3d12_raw::guids::{IID_ID3D12_DEVICE, IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE};
+use mh_d3d12_raw::loader::RealD3D12;
+use mh_d3d12_raw::types::{
+    DxgiSampleDesc, D3D12CommandSignatureDesc, D3D12ComputePipelineStateDesc, D3D12Feature,
+    D3D12FeatureDataD3D12Options4, D3D12HeapFlags, D3D12HeapProperties, D3D12HeapType,
+    D3D12IndirectArgumentDesc, D3D12PipelineStateStreamDesc, D3D12ResourceBarrier,
+    D3D12ResourceDesc, D3D12ResourceFlags, D3D12ResourceStates, DXGI_FORMAT_UNKNOWN,
+    D3D12_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, E_FAIL, E_INVALIDARG,
+    E_NOTIMPL, E_OUTOFMEMORY,
+};
+use mh_d3d12_raw::vtables::{
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device2,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandListVtbl, ID3D12GraphicsCommandList6,
+    ID3D12Resource, ID3D12RootSignature, IUnknown, IUnknownVtbl,
+};
+use windows_sys::core::{GUID, HRESULT};
+
+use crate::logging;
+
+// ---------------------------------------------------------------------------
+// Raw (unhooked) PC device method signatures stored in `DeviceSlots`
+// ---------------------------------------------------------------------------
+type FnCreateRootSignatureRaw = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    *const c_void,
+    usize,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnCreateCommandSignatureRaw = unsafe extern "system" fn(
+    *mut c_void,
+    *const D3D12CommandSignatureDesc,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnCreatePipelineStateRaw = unsafe extern "system" fn(
+    *mut c_void,
+    *const D3D12PipelineStateStreamDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnCreateCommittedResourceRaw = unsafe extern "system" fn(
+    *mut c_void,
+    *const D3D12HeapProperties,
+    D3D12HeapFlags,
+    *const D3D12ResourceDesc,
+    D3D12ResourceStates,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnCreateComputePsoRaw = unsafe extern "system" fn(
+    *mut c_void,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnCheckFeatureSupport = unsafe extern "system" fn(
+    *mut c_void,
+    D3D12Feature,
+    *mut c_void,
+    u32,
+) -> HRESULT;
+type FnResourceBarrier = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    u32,
+    *const D3D12ResourceBarrier,
+);
+
+// ---------------------------------------------------------------------------
+// Public device registry
+// ---------------------------------------------------------------------------
+
+/// Stores original unhooked code addresses captured from the real PC device
+/// vtable before any hook is installed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeviceSlots {
+    /// PC slot 10 (`ID3D12Device::CreateGraphicsPipelineState`).
+    pub create_graphics_pso: usize,
+    /// PC slot 11 (`ID3D12Device::CreateComputePipelineState`).
+    pub create_compute_pso: usize,
+    /// PC slot 16 (`ID3D12Device::CreateRootSignature`).
+    pub create_root_signature: usize,
+    /// PC slot 27 (`ID3D12Device::CreateCommittedResource`).
+    pub create_committed_resource: usize,
+    /// PC slot 29 (`ID3D12Device::CreatePlacedResource`).
+    pub create_placed_resource: usize,
+    /// PC slot 41 (`ID3D12Device::CreateCommandSignature`).
+    pub create_command_signature: usize,
+    /// PC slot 13 (`ID3D12Device::CheckFeatureSupport`), used for the
+    /// `D3D12_FEATURE_D3D12_OPTIONS4` native16 probe.
+    pub check_feature_support: usize,
+    /// PC slot 47 (`ID3D12Device2::CreatePipelineState` stream). Added by the
+    /// bridge: used by `EmuDeviceOps::create_gfx_pso` and for forwarding
+    /// non-mesh pipeline-state streams unchanged.
+    pub create_pipeline_state: usize,
+    /// PC slot 12 (`ID3D12Device::CreateCommandList`). Captured by the host
+    /// device layer for console list creation/reference; not used by the
+    /// bridge callbacks directly.
+    pub create_command_list: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RegisteredDevice {
+    slots: DeviceSlots,
+    ops: EmuDeviceOps,
+}
+
+fn devices() -> &'static RwLock<HashMap<usize, RegisteredDevice>> {
+    static DEVICES: OnceLock<RwLock<HashMap<usize, RegisteredDevice>>> = OnceLock::new();
+    DEVICES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn list_devices() -> &'static RwLock<HashMap<usize, usize>> {
+    static LISTS: OnceLock<RwLock<HashMap<usize, usize>>> = OnceLock::new();
+    LISTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn slots_for(dev: *mut c_void) -> Option<DeviceSlots> {
+    if dev.is_null() {
+        return None;
+    }
+    let g = devices().read().ok()?;
+    g.get(&(dev as usize)).map(|r| r.slots)
+}
+
+#[inline]
+unsafe fn fn_from_addr<T: Copy>(addr: usize) -> Option<T> {
+    if addr == 0 {
+        return None;
+    }
+    debug_assert_eq!(size_of::<T>(), size_of::<usize>());
+    // SAFETY: Caller guarantees `addr` is a valid function pointer for `T`;
+    // every COM method pointer has the size of `usize` on this target.
+    Some(unsafe { core::mem::transmute_copy::<usize, T>(&addr) })
+}
+
+/// Releases one owning COM reference through `IUnknown::Release`.
+unsafe fn release_raw(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` is a live COM object whose first word is its vtable.
+    let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
+    if !vtbl.is_null() {
+        // SAFETY: `vtbl` starts with `IUnknownVtbl`; Release is slot 2.
+        unsafe { ((*vtbl).release)(ptr as *mut IUnknown) };
+    }
+}
+
+/// One-time API registration for `atole-mh` root signature helpers (call at
+/// host init once the real `d3d12.dll` exports have been resolved).
+pub fn init_api(real: &RealD3D12) {
+    atole_mh::set_root_sig_api(
+        real.serialize_versioned_root_signature,
+        real.create_versioned_rs_deserializer,
+    );
+    logging::info(format_args!(
+        "stage=mesh_bridge_api_init serialize={} deserialize={}",
+        u8::from(real.serialize_versioned_root_signature.is_some()),
+        u8::from(real.create_versioned_rs_deserializer.is_some())
+    ));
+}
+
+/// `D3D12_FEATURE_D3D12_OPTIONS4` per Windows SDK 10.0.26100. The ported
+/// `mh-d3d12-raw` constant says 18 (`D3D12_OPTIONS2`), so query the SDK value
+/// with the matching 12-byte `D3D12FeatureDataD3D12Options4` struct.
+const FEATURE_D3D12_OPTIONS4: u32 = 23;
+
+fn probe_native16(dev: *mut c_void, slots: &DeviceSlots) -> bool {
+    // SAFETY: `slots.check_feature_support` is a captured PC device slot
+    // address (or zero, handled by `fn_from_addr`).
+    let Some(check) = (unsafe { fn_from_addr::<FnCheckFeatureSupport>(slots.check_feature_support) })
+    else {
+        return false;
+    };
+    let mut o4 = D3D12FeatureDataD3D12Options4::default();
+    // SAFETY: `dev` is a live `ID3D12Device*` and `o4` is a writable
+    // `D3D12_FEATURE_DATA_D3D12_OPTIONS4` buffer of the stated size.
+    let hr = unsafe {
+        check(
+            dev,
+            FEATURE_D3D12_OPTIONS4,
+            &mut o4 as *mut D3D12FeatureDataD3D12Options4 as *mut c_void,
+            size_of::<D3D12FeatureDataD3D12Options4>() as u32,
+        )
+    };
+    hr >= 0 && o4.native_16bit_shader_ops_supported != 0
+}
+
+fn ops_from_slots(slots: &DeviceSlots) -> EmuDeviceOps {
+    EmuDeviceOps {
+        create_compute_pso: if slots.create_compute_pso != 0 {
+            Some(emu_create_compute_pso)
+        } else {
+            None
+        },
+        create_gfx_pso: if slots.create_pipeline_state != 0 {
+            Some(emu_create_gfx_pso)
+        } else {
+            None
+        },
+        create_buffer: if slots.create_committed_resource != 0 {
+            Some(emu_create_buffer)
+        } else {
+            None
+        },
+        create_root_signature: if slots.create_root_signature != 0 {
+            Some(emu_create_root_signature)
+        } else {
+            None
+        },
+        create_command_signature: if slots.create_command_signature != 0 {
+            Some(emu_create_command_signature)
+        } else {
+            None
+        },
+    }
+}
+
+/// Registers a real PC device: stores its original slots and emulation ops,
+/// initializes `atole-mh` per-device caches and probes OPTIONS4 native16.
+///
+/// # Safety
+/// `dev` must be a live `ID3D12Device*`; every non-zero address in `slots`
+/// must be the original (unhooked) PC method implementation for that device.
+pub unsafe fn register_device(dev: *mut c_void, slots: DeviceSlots) {
+    if dev.is_null() {
+        return;
+    }
+    let ops = ops_from_slots(&slots);
+    if let Ok(mut g) = devices().write() {
+        g.insert(dev as usize, RegisteredDevice { slots, ops });
+    }
+    // SAFETY: Caller guarantees `dev` is a live `ID3D12Device*`.
+    unsafe { atole_mh::on_device_created(dev as *mut ID3D12Device) };
+    let native16 = probe_native16(dev, &slots);
+    atole_mh::set_device_native16(dev as *mut ID3D12Device, native16);
+    logging::info(format_args!(
+        "stage=mesh_bridge_device_register dev=0x{:x} native16={} create_root_sig=0x{:x} create_cmd_sig=0x{:x} create_pso_stream=0x{:x} create_committed=0x{:x} check_features=0x{:x}",
+        dev as usize,
+        u8::from(native16),
+        slots.create_root_signature,
+        slots.create_command_signature,
+        slots.create_pipeline_state,
+        slots.create_committed_resource,
+        slots.check_feature_support
+    ));
+}
+
+/// Unregisters a device and clears all per-device bridge and `atole-mh` state.
+///
+/// # Safety
+/// `dev` must be the same live pointer (or stale key) previously passed to
+/// [`register_device`]; it is only used as a map key.
+pub unsafe fn unregister_device(dev: *mut c_void) {
+    if dev.is_null() {
+        return;
+    }
+    let key = dev as usize;
+    if let Ok(mut g) = devices().write() {
+        g.remove(&key);
+    }
+    if let Ok(mut l) = list_devices().write() {
+        l.retain(|_, &mut v| v != key);
+    }
+    atole_mh::on_device_destroyed(dev);
+}
+
+/// Returns the [`EmuDeviceOps`] callbacks for a registered device. Unregistered
+/// devices receive an all-`None` table (fail-closed).
+pub fn device_ops_for(dev: *mut c_void) -> EmuDeviceOps {
+    if dev.is_null() {
+        return EmuDeviceOps::default();
+    }
+    devices()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(dev as usize)).map(|r| r.ops))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// EmuDeviceOps callbacks (forward to captured original PC slots)
+// ---------------------------------------------------------------------------
+
+// SAFETY: `dev` is a live `ID3D12Device*`; `desc`/`riid`/`out` obey the
+// D3D12 `CreateComputePipelineState` contract; the slot is unhooked.
+unsafe extern "system" fn emu_create_compute_pso(
+    dev: *mut ID3D12Device,
+    desc: *const D3D12ComputePipelineStateDesc,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev as *mut c_void) else {
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot is the original `CreateComputePipelineState` code.
+    let Some(orig) = (unsafe { fn_from_addr::<FnCreateComputePsoRaw>(slots.create_compute_pso) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forward exact caller arguments to the unhooked original.
+    unsafe { orig(dev as *mut c_void, desc as *const c_void, riid, out) }
+}
+
+// SAFETY: `dev` is a live `ID3D12Device2*`; `desc`/`riid`/`out` obey the
+// D3D12 `CreatePipelineState` contract; the slot is unhooked.
+unsafe extern "system" fn emu_create_gfx_pso(
+    dev: *mut ID3D12Device2,
+    desc: *const D3D12PipelineStateStreamDesc,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev as *mut c_void) else {
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot 47 is the original `CreatePipelineState` code.
+    let Some(orig) = (unsafe { fn_from_addr::<FnCreatePipelineStateRaw>(slots.create_pipeline_state) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forward exact caller arguments to the unhooked original.
+    unsafe { orig(dev as *mut c_void, desc, riid, out) }
+}
+
+// SAFETY: `dev` is a live `ID3D12Device*`; the arguments follow the
+// `FnCreateBuffer` contract; the slot is unhooked.
+unsafe extern "system" fn emu_create_buffer(
+    dev: *mut ID3D12Device,
+    heap_type: D3D12HeapType,
+    size: u64,
+    flags: D3D12ResourceFlags,
+    initial_state: D3D12ResourceStates,
+    out: *mut *mut ID3D12Resource,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev as *mut c_void) else {
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot 27 is the original `CreateCommittedResource` code.
+    let Some(orig) =
+        (unsafe { fn_from_addr::<FnCreateCommittedResourceRaw>(slots.create_committed_resource) })
+    else {
+        return E_FAIL;
+    };
+    let hp = D3D12HeapProperties {
+        typ: heap_type,
+        ..Default::default()
+    };
+    let rd = D3D12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 64 * 1024,
+        width: size,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_UNKNOWN,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags,
+    };
+    // SAFETY: `hp` and `rd` are initialized stack structs alive across the
+    // synchronous call; forwards to the unhooked original slot.
+    unsafe {
+        orig(
+            dev as *mut c_void,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &rd,
+            initial_state,
+            ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            out as *mut *mut c_void,
+        )
+    }
+}
+
+// SAFETY: `dev` is a live `ID3D12Device*`; `blob`/`blob_len`/`riid`/`out`
+// obey the `CreateRootSignature` contract; the slot is unhooked.
+unsafe extern "system" fn emu_create_root_signature(
+    dev: *mut ID3D12Device,
+    node_mask: u32,
+    blob: *const c_void,
+    blob_len: usize,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev as *mut c_void) else {
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot 16 is the original `CreateRootSignature` code.
+    let Some(orig) = (unsafe { fn_from_addr::<FnCreateRootSignatureRaw>(slots.create_root_signature) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forward exact caller arguments to the unhooked original.
+    unsafe { orig(dev as *mut c_void, node_mask, blob, blob_len, riid, out) }
+}
+
+// SAFETY: `dev` is a live `ID3D12Device*`; `desc`/`root_sig`/`riid`/`out`
+// obey the `CreateCommandSignature` contract; the slot is unhooked.
+unsafe extern "system" fn emu_create_command_signature(
+    dev: *mut ID3D12Device,
+    desc: *const D3D12CommandSignatureDesc,
+    root_sig: *mut ID3D12RootSignature,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev as *mut c_void) else {
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot 41 is the original `CreateCommandSignature` code.
+    let Some(orig) =
+        (unsafe { fn_from_addr::<FnCreateCommandSignatureRaw>(slots.create_command_signature) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forward exact caller arguments to the unhooked original.
+    unsafe { orig(dev as *mut c_void, desc, root_sig as *mut c_void, riid, out) }
+}
+
+// ---------------------------------------------------------------------------
+// Root signature hook
+// ---------------------------------------------------------------------------
+
+/// PC device slot 16 hook: forwards `CreateRootSignature`, retries with
+/// `build_host_root_signature_blob` on failure, creates the auxiliary
+/// `space 999` gfx/compute variants and registers everything with
+/// `atole-mh`.
+///
+/// # Safety
+/// `dev` must be a live `ID3D12Device*`; `blob`, `blob_len`, `riid` and `out`
+/// must follow the D3D12 `CreateRootSignature` contract.
+pub unsafe fn handle_create_root_signature(
+    dev: *mut c_void,
+    node_mask: u32,
+    blob: *const c_void,
+    blob_len: usize,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev) else {
+        return E_FAIL;
+    };
+    // SAFETY: `dev` is a live device and slot 16 is the unhooked original.
+    let Some(orig) = (unsafe { fn_from_addr::<FnCreateRootSignatureRaw>(slots.create_root_signature) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Caller guarantees the `CreateRootSignature` pointer contract;
+    // `orig` is the unhooked original slot 16 implementation.
+    let orig_hr = unsafe { orig(dev, node_mask, blob, blob_len, riid, out) };
+    let slice: &[u8] = if !blob.is_null() && blob_len > 0 {
+        // SAFETY: Caller guarantees `blob` is readable for `blob_len` bytes.
+        unsafe { core::slice::from_raw_parts(blob as *const u8, blob_len) }
+    } else {
+        &[]
+    };
+
+    let mut hr = orig_hr;
+    let mut rs_host: *mut c_void = ptr::null_mut();
+    let mut host_retry = false;
+    if orig_hr >= 0 {
+        if !out.is_null() {
+            // SAFETY: Original succeeded and `out` is a writable output cell.
+            rs_host = unsafe { *out };
+        }
+        if rs_host.is_null() {
+            return hr;
+        }
+    } else {
+        if slice.is_empty() {
+            return orig_hr;
+        }
+        let Some(host_blob) = atole_mh::build_host_root_signature_blob(slice) else {
+            return orig_hr;
+        };
+        if host_blob.is_empty() {
+            return orig_hr;
+        }
+        // SAFETY: `host_blob` is alive across the synchronous call and `orig`
+        // is the unhooked original; exact caller args except the blob.
+        let retry_hr = unsafe {
+            orig(
+                dev,
+                node_mask,
+                host_blob.as_ptr() as *const c_void,
+                host_blob.len(),
+                riid,
+                out,
+            )
+        };
+        if retry_hr < 0 || out.is_null() {
+            return orig_hr;
+        }
+        // SAFETY: Retry succeeded and `out` is a non-null output cell.
+        rs_host = unsafe { *out };
+        if rs_host.is_null() {
+            return orig_hr;
+        }
+        hr = retry_hr;
+        host_retry = true;
+    }
+
+    let Some(rw) = atole_mh::build_root_signature_variants(slice, false) else {
+        logging::info(format_args!(
+            "stage=mesh_root_sig registered=0 node_mask={} hr=0x{:08x} cause=no_variants host_retry={}",
+            node_mask,
+            hr as u32,
+            u8::from(host_retry)
+        ));
+        return hr;
+    };
+    let plan = aux_variant_plan(&rw);
+    let mut gfx_aux: *mut c_void = ptr::null_mut();
+    let mut compute_aux: *mut c_void = ptr::null_mut();
+    if plan.gfx {
+        // SAFETY: `orig` is the unhooked original and the rw blobs are alive.
+        gfx_aux = unsafe { create_aux_root_signature(orig, dev, node_mask, &rw.gfx_blob) };
+        if plan.compute {
+            // SAFETY: Same as above for the compute variant blob.
+            compute_aux = unsafe { create_aux_root_signature(orig, dev, node_mask, &rw.compute_blob) };
+        }
+    }
+    // SAFETY: `rs_host` is a live root signature returned by the original or
+    // retry; `slice` is the original game blob; aux pointers own one reference
+    // each (or are null) and ownership transfers to the registry.
+    unsafe {
+        atole_mh::register_root_signature_ext(
+            rs_host as *mut ID3D12RootSignature,
+            node_mask,
+            slice,
+            &rw,
+            gfx_aux as *mut ID3D12RootSignature,
+            compute_aux as *mut ID3D12RootSignature,
+        );
+    }
+    ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed);
+    logging::info(format_args!(
+        "stage=mesh_root_sig registered=1 node_mask={} params={} gfx_aux={} compute_aux={} host_retry={} hr=0x{:08x}",
+        node_mask,
+        rw.num_params,
+        u8::from(!gfx_aux.is_null()),
+        u8::from(!compute_aux.is_null()),
+        u8::from(host_retry),
+        hr as u32
+    ));
+    hr
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AuxVariantPlan {
+    gfx: bool,
+    compute: bool,
+}
+
+fn aux_variant_plan(rw: &atole_mh::RootSigRewrite) -> AuxVariantPlan {
+    if rw.rewrite_gfx && !rw.gfx_blob.is_empty() {
+        AuxVariantPlan {
+            gfx: true,
+            compute: !rw.compute_blob.is_empty(),
+        }
+    } else {
+        AuxVariantPlan::default()
+    }
+}
+
+// SAFETY: `orig` is the unhooked slot 16 implementation and `blob` is readable.
+unsafe fn create_aux_root_signature(
+    orig: FnCreateRootSignatureRaw,
+    dev: *mut c_void,
+    node_mask: u32,
+    blob: &[u8],
+) -> *mut c_void {
+    let mut aux: *mut c_void = ptr::null_mut();
+    // SAFETY: `blob` is alive across the call; aux must use the root
+    // signature IID, never the caller's `riid`.
+    let hr = unsafe {
+        orig(
+            dev,
+            node_mask,
+            blob.as_ptr() as *const c_void,
+            blob.len(),
+            &IID_ID3D12_ROOT_SIGNATURE,
+            &mut aux,
+        )
+    };
+    if hr < 0 || aux.is_null() {
+        if !aux.is_null() {
+            // SAFETY: Failed creation still returned an owning COM reference.
+            unsafe { release_raw(aux) };
+        }
+        return ptr::null_mut();
+    }
+    if aux.is_null() {
+        return ptr::null_mut();
+    }
+    aux
+}
+
+// ---------------------------------------------------------------------------
+// Command signature hook
+// ---------------------------------------------------------------------------
+
+// SAFETY: Caller guarantees `desc` is readable for `num_argument_descs` <= 64
+// entries when non-null.
+unsafe fn desc_has_dispatch_mesh(desc: *const D3D12CommandSignatureDesc) -> bool {
+    if desc.is_null() {
+        return false;
+    }
+    // SAFETY: Caller passes a readable `D3D12CommandSignatureDesc*`.
+    let d = unsafe { &*desc };
+    if d.p_argument_descs.is_null()
+        || d.num_argument_descs == 0
+        || d.num_argument_descs > atole_mh::scratch::MAX_COMMAND_SIGNATURE_ARGS
+    {
+        return false;
+    }
+    // SAFETY: `num_argument_descs` is bounded to 1..=64 and the array is
+    // readable per the CreateCommandSignature contract.
+    let args = unsafe { core::slice::from_raw_parts(d.p_argument_descs, d.num_argument_descs as usize) };
+    args.iter()
+        .any(|a| a.typ == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+}
+
+/// PC device slot 41 hook: detects `DISPATCH_MESH` argument descriptors,
+/// forwards the original `CreateCommandSignature`, retries with
+/// `DISPATCH_MESH` rewritten to `DISPATCH` on failure (stand-in key), and
+/// registers the signature with `atole-mh`.
+///
+/// # Safety
+/// `dev` must be a live `ID3D12Device*`; `desc`, `root_sig`, `riid` and `out`
+/// must follow the D3D12 `CreateCommandSignature` contract.
+pub unsafe fn handle_create_command_signature(
+    dev: *mut c_void,
+    desc: *const D3D12CommandSignatureDesc,
+    root_sig: *mut c_void,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(slots) = slots_for(dev) else {
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot 41 is the original `CreateCommandSignature` code.
+    let Some(orig) =
+        (unsafe { fn_from_addr::<FnCreateCommandSignatureRaw>(slots.create_command_signature) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Caller guarantees `desc` validity per the COM contract.
+    let has_mesh = unsafe { desc_has_dispatch_mesh(desc) };
+    let trace = std::env::var_os("ATOLE_TRACE_MESH_HOOKS").is_some_and(|v| v != "0" && !v.is_empty());
+    // Console-only "single dispatch" argument type (105) has the same 12-byte
+    // record as a plain DISPATCH (three group counts) and is not a PC type.
+    const CONSOLE_INDIRECT_DISPATCH_SINGLE: u32 = 105;
+    let mut call_desc = unsafe { desc.as_ref() }.copied();
+    let mut normalized: Vec<D3D12IndirectArgumentDesc> = Vec::new();
+    if let Some(d) = call_desc.as_mut() {
+        if !d.p_argument_descs.is_null()
+            && d.num_argument_descs > 0
+            && d.num_argument_descs <= atole_mh::scratch::MAX_COMMAND_SIGNATURE_ARGS
+        {
+            // SAFETY: bounded count and readable array per the COM contract.
+            let args = unsafe {
+                core::slice::from_raw_parts(d.p_argument_descs, d.num_argument_descs as usize)
+            };
+            if args
+                .iter()
+                .any(|a| a.typ == CONSOLE_INDIRECT_DISPATCH_SINGLE)
+            {
+                normalized.extend(args.iter().copied().map(|mut a| {
+                    if a.typ == CONSOLE_INDIRECT_DISPATCH_SINGLE {
+                        a.typ = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                    }
+                    a
+                }));
+                d.p_argument_descs = normalized.as_ptr();
+            }
+        }
+    }
+    let call_ptr = call_desc
+        .as_ref()
+        .map_or(desc, std::ptr::from_ref);
+    if has_mesh || trace {
+        let words = call_desc.as_ref().map(|d| {
+            let first = if d.p_argument_descs.is_null() || d.num_argument_descs == 0 {
+                None
+            } else {
+                // SAFETY: each PC indirect argument description is 16 bytes
+                // (type + union); log its four raw dwords.
+                Some(unsafe { (d.p_argument_descs as *const [u32; 4]).read() })
+            };
+            (d.byte_stride, d.num_argument_descs, d.node_mask, first)
+        });
+        logging::info(format_args!(
+            "stage=command_signature_call has_mesh={has_mesh} desc={words:?}"
+        ));
+    }
+    // SAFETY: Forward sanitized/exact caller arguments to the unhooked original.
+    let mut hr = unsafe { orig(dev, call_ptr, root_sig, riid, out) };
+    if has_mesh && hr < 0 {
+        // Mirror mh-proxy v0.10.9: the runtime may reject `DISPATCH_MESH` on
+        // GPUs without mesh shaders. Retry with the same stride/layout/root
+        // signature but `DISPATCH_MESH` replaced by `DISPATCH` (stand-in key).
+        if let Some(d) = call_desc.as_ref() {
+            let count = d.num_argument_descs as usize;
+            // SAFETY: `num_argument_descs` entries are readable per contract.
+            let args = unsafe { core::slice::from_raw_parts(d.p_argument_descs, count) };
+            let mut standin: Vec<D3D12IndirectArgumentDesc> = args.to_vec();
+            for a in &mut standin {
+                if a.typ == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH {
+                    a.typ = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                }
+            }
+            let d2 = D3D12CommandSignatureDesc {
+                p_argument_descs: standin.as_ptr(),
+                ..*d
+            };
+            // SAFETY: `standin`/`d2` stay alive across the synchronous call.
+            let hr2 = unsafe { orig(dev, &d2, root_sig, riid, out) };
+            logging::warn(format_args!(
+                "stage=mesh_command_signature_retry hr=0x{:08x} retry_hr=0x{:08x}",
+                hr as u32, hr2 as u32
+            ));
+            if hr2 >= 0 {
+                hr = hr2;
+            }
+        }
+    }
+    let succeeded = hr >= 0;
+    if !succeeded || trace {
+        logging::info(format_args!(
+            "stage=command_signature_result hr=0x{:08x} has_mesh={has_mesh} out=0x{:x}",
+            hr as u32,
+            if out.is_null() { 0 } else { (unsafe { *out }) as usize }
+        ));
+    }
+    let sig: *mut c_void = if succeeded && !out.is_null() {
+        // SAFETY: Succeeded and `out` is a non-null writable output cell.
+        unsafe { *out }
+    } else {
+        ptr::null_mut()
+    };
+    let mesh_registered = has_mesh && succeeded;
+    // SAFETY: `sig` is null or the successfully created signature; `call_ptr`
+    // (the console-normalized description) and `root_sig` obey the contract.
+    unsafe {
+        atole_mh::register_command_signature(sig, call_ptr, root_sig, mesh_registered);
+    }
+    if mesh_registered && !sig.is_null() {
+        COMMAND_SIGNATURES_REGISTERED.fetch_add(1, Ordering::Relaxed);
+    }
+    if has_mesh {
+        logging::info(format_args!(
+            "stage=mesh_command_signature mesh=1 registered={} hr=0x{:08x} sig=0x{:x}",
+            u8::from(mesh_registered && !sig.is_null()),
+            hr as u32,
+            sig as usize
+        ));
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline state hook
+// ---------------------------------------------------------------------------
+
+fn stream_view_has_ms(sv: &atole_mh::StreamView) -> bool {
+    sv.ok && sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS).is_some()
+}
+
+/// Console stream subobject size table (`refs/vodka/crates/larp-gpu/src/pipeline.rs`
+/// `subobject`): identical to PC for kinds 0..=22, with amplification/mesh at
+/// console kinds 23/24 (PC 24/25).
+fn console_subobj_size(kind: u32) -> usize {
+    match kind {
+        0 => 16,
+        1..=6 => 24,
+        7 | 15 => 40,
+        8 => 336,
+        9 | 13 | 14 | 16 | 18 | 20 => 8,
+        10 => 48,
+        11 => 56,
+        12 | 19 => 24,
+        17 => 16,
+        21 => 64,
+        22 => 32,
+        23 | 24 => 24,
+        _ => 0,
+    }
+}
+
+fn describe_console_stream(desc: *const D3D12PipelineStateStreamDesc) -> String {
+    let Some(d) = (unsafe { desc.as_ref() }) else {
+        return "desc=null".to_owned();
+    };
+    if d.p_pipeline_state_subobject_stream.is_null() || d.size_in_bytes == 0 {
+        return format!("size=0x{:x} stream=null", d.size_in_bytes);
+    }
+    let base = d.p_pipeline_state_subobject_stream as *const u8;
+    let mut off = 0usize;
+    let mut parts = Vec::new();
+    while off + 4 <= d.size_in_bytes && parts.len() < 64 {
+        let kind = unsafe { base.add(off).cast::<u32>().read_unaligned() };
+        let size = console_subobj_size(kind);
+        if size == 0 || off + size > d.size_in_bytes {
+            parts.push(format!("{kind}?@0x{off:x}"));
+            break;
+        }
+        if matches!(kind, 1..=6 | 23 | 24) && size >= 24 {
+            let ptr = unsafe { base.add(off + 8).cast::<*const u8>().read_unaligned() };
+            let len = unsafe { base.add(off + 16).cast::<usize>().read_unaligned() };
+            parts.push(format!("{kind}(0x{size:x},bc={len}@0x{:x})", ptr as usize));
+        } else {
+            parts.push(format!("{kind}(0x{size:x})"));
+        }
+        off += size;
+    }
+    format!("size=0x{:x} off=0x{off:x} items=[{}]", d.size_in_bytes, parts.join(","))
+}
+
+fn hr_cause(hr: HRESULT) -> &'static str {
+    if hr >= 0 {
+        "ok"
+    } else if hr == E_INVALIDARG {
+        "invalidarg"
+    } else if hr == E_OUTOFMEMORY {
+        "outofmemory"
+    } else if hr == E_NOTIMPL {
+        "notimpl"
+    } else if hr == E_FAIL {
+        "fail"
+    } else {
+        "hresult"
+    }
+}
+
+/// PC device slot 47 (and console slot 86) hook: parses the pipeline-state
+/// stream, routes `MS` subobject streams to
+/// `atole_mh::handle_create_mesh_pipeline_state` and forwards everything else
+/// to the original PC `CreatePipelineState`.
+///
+/// # Safety
+/// `dev` must be a live `ID3D12Device2*`; `desc`, `riid` and `out` must
+/// follow the D3D12 `CreatePipelineState` contract.
+pub unsafe fn handle_create_pipeline_state(
+    dev: *mut c_void,
+    desc: *const D3D12PipelineStateStreamDesc,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if dev.is_null() {
+        return E_INVALIDARG;
+    }
+    let trace = std::env::var_os("ATOLE_TRACE_MESH_HOOKS").is_some_and(|v| v != "0" && !v.is_empty());
+    if trace {
+        logging::info(format_args!(
+            "stage=pso_stream_in {}",
+            describe_console_stream(desc)
+        ));
+    }
+    // SAFETY: Caller guarantees `desc` is readable when non-null; `parse`
+    // handles a null or malformed stream by returning `ok == false`.
+    let sv = unsafe { atole_mh::StreamView::parse(desc) };
+    if stream_view_has_ms(&sv) {
+        let ops = device_ops_for(dev);
+        // SAFETY: `dev` is a live device, `sv` keeps the caller stream alive,
+        // and `ops` holds unhooked originals for the registered device.
+        let hr = unsafe {
+            atole_mh::handle_create_mesh_pipeline_state(
+                dev as *mut ID3D12Device2,
+                &sv,
+                riid,
+                out,
+                &ops,
+            )
+        };
+        if hr >= 0 {
+            MESH_PSO_CREATED.fetch_add(1, Ordering::Relaxed);
+            logging::info(format_args!(
+                "stage=mesh_pso_created hr=0x{:08x} cause={} subobjects={}",
+                hr as u32,
+                hr_cause(hr),
+                sv.describe_subobjects()
+            ));
+        } else {
+            MESH_PSO_FAILED.fetch_add(1, Ordering::Relaxed);
+            logging::warn(format_args!(
+                "stage=mesh_pso_failed hr=0x{:08x} cause={} subobjects={}",
+                hr as u32,
+                hr_cause(hr),
+                sv.describe_subobjects()
+            ));
+        }
+        return hr;
+    }
+    let Some(slots) = slots_for(dev) else {
+        logging::warn(format_args!(
+            "stage=mesh_pso_forward_unavailable dev=0x{:x} reason=unregistered",
+            dev as usize
+        ));
+        return E_FAIL;
+    };
+    // SAFETY: Stored slot 47 is the original `CreatePipelineState` code.
+    let Some(orig) = (unsafe { fn_from_addr::<FnCreatePipelineStateRaw>(slots.create_pipeline_state) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Non-mesh stream forwarded unchanged to the unhooked original.
+    let hr = unsafe { orig(dev, desc, riid, out) };
+    let trace = std::env::var_os("ATOLE_TRACE_MESH_HOOKS").is_some_and(|v| v != "0" && !v.is_empty());
+    if hr < 0 || trace {
+        logging::warn(format_args!(
+            "stage=mesh_pso_stream_forward hr=0x{:08x} stream_ok={} subobjects={}",
+            hr as u32,
+            sv.ok,
+            sv.describe_subobjects()
+        ));
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Command-list lifecycle
+// ---------------------------------------------------------------------------
+
+/// Command-list `Reset` lifecycle event (`identity` is the real PC list ptr).
+///
+/// # Safety
+/// `pc_list` must be a live PC `ID3D12GraphicsCommandList*` (or null).
+pub unsafe fn on_cl_reset(pc_list: *mut c_void, initial_pso: usize) {
+    if pc_list.is_null() {
+        return;
+    }
+    atole_mh::on_cl_reset(pc_list);
+    atole_mh::track::on_cmd_reset(pc_list as usize, initial_pso);
+}
+
+/// Command-list `Close` lifecycle event (state reset without touching upload
+/// slot reservations).
+///
+/// # Safety
+/// `pc_list` must be a live PC `ID3D12GraphicsCommandList*` (or null).
+pub unsafe fn on_cl_close(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    atole_mh::track::on_cmd_close(pc_list as usize);
+}
+
+/// Command-list `ClearState` lifecycle event.
+///
+/// # Safety
+/// `pc_list` must be a live PC `ID3D12GraphicsCommandList*` (or null).
+pub unsafe fn on_cl_clear_state(pc_list: *mut c_void, initial_pso: usize) {
+    if pc_list.is_null() {
+        return;
+    }
+    atole_mh::track::on_cmd_clear_state(pc_list as usize, initial_pso);
+}
+
+/// Command-list `Release`-to-zero lifecycle event: final cleanup, removal
+/// from the tracking maps and list→device mapping removal.
+///
+/// # Safety
+/// `pc_list` must have been a live PC `ID3D12GraphicsCommandList*` that is
+/// now destroyed (only used as an identity key).
+pub unsafe fn on_cl_destroyed(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    atole_mh::on_cl_destroyed(pc_list);
+    unregister_list_device(pc_list);
+    crate::d3d12_host::forget_list_root_context(pc_list);
+}
+
+// ---------------------------------------------------------------------------
+// DispatchMesh / ExecuteIndirect / ExecuteCommandLists
+// ---------------------------------------------------------------------------
+
+/// Emulates `DispatchMesh` on the real PC list. Returns `true` when the mesh
+/// dispatch was emulated.
+///
+/// # Safety
+/// `pc_list` must be a live PC `ID3D12GraphicsCommandList*`.
+pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32) -> bool {
+    if pc_list.is_null() {
+        DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds its unhooked
+    // originals for the duration of the synchronous emulation call.
+    let emulated = unsafe {
+        atole_mh::handle_dispatch_mesh(
+            pc_list as *mut ID3D12GraphicsCommandList6,
+            x,
+            y,
+            z,
+            &ops,
+        )
+    };
+    if emulated {
+        DISPATCH_EMULATED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    emulated
+}
+
+/// Emulates `ExecuteIndirect` when the command signature contains
+/// `DISPATCH_MESH`.
+///
+/// # Safety
+/// All COM pointers must be valid per the D3D12 `ExecuteIndirect` contract.
+pub unsafe fn handle_execute_indirect(
+    pc_list: *mut c_void,
+    sig: *mut c_void,
+    max_count: u32,
+    args: *mut c_void,
+    args_off: u64,
+    count_buf: *mut c_void,
+    count_off: u64,
+) -> ExecuteIndirectOutcome {
+    // SAFETY: Caller guarantees all COM pointers are valid per contract; the
+    // closure resolves the command list's unhooked ops lazily.
+    let outcome = unsafe {
+        atole_mh::try_handle_execute_indirect_mesh(
+            pc_list as *mut ID3D12GraphicsCommandList,
+            sig,
+            max_count,
+            args as *mut ID3D12Resource,
+            args_off,
+            count_buf as *mut ID3D12Resource,
+            count_off,
+            || make_cl_ops(pc_list),
+        )
+    };
+    match outcome {
+        ExecuteIndirectOutcome::Emulated => {
+            INDIRECT_EMULATED.fetch_add(1, Ordering::Relaxed);
+        }
+        ExecuteIndirectOutcome::Failed => {
+            INDIRECT_FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+        ExecuteIndirectOutcome::NotMesh => {
+            INDIRECT_NOT_MESH.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    outcome
+}
+
+/// Queue `ExecuteCommandLists` wrapper: forwards through
+/// `atole_mh::handle_execute_command_lists`, using the original PC queue
+/// method pointer for the final GPU submission.
+///
+/// # Safety
+/// `queue` and `lists` must obey the D3D12 `ExecuteCommandLists` contract;
+/// `orig` must be the unhooked original `ExecuteCommandLists` function.
+pub unsafe fn handle_execute_command_lists(
+    queue: *mut c_void,
+    num_lists: u32,
+    lists: *const *mut c_void,
+    orig: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void),
+) {
+    // SAFETY: The `PfnQueueExecuteCommandLists` signature is ABI-identical to
+    // `orig` (only typed `ID3D12CommandQueue`/`ID3D12CommandList` pointers).
+    let typed_orig: atole_mh::PfnQueueExecuteCommandLists = unsafe { core::mem::transmute(orig) };
+    // SAFETY: Caller guarantees queue/list pointers and `typed_orig`.
+    unsafe {
+        atole_mh::handle_execute_command_lists(
+            queue as *mut ID3D12CommandQueue,
+            num_lists,
+            lists as *const *mut ID3D12CommandList,
+            typed_orig,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command-list ops resolution
+// ---------------------------------------------------------------------------
+
+/// Tracks the owning device of a PC command list at creation time so
+/// [`make_cl_ops`] avoids an extra `GetDevice` call.
+pub fn register_list_device(pc_list: *mut c_void, dev: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    if let Ok(mut g) = list_devices().write() {
+        if dev.is_null() {
+            g.remove(&(pc_list as usize));
+        } else {
+            g.insert(pc_list as usize, dev as usize);
+        }
+    }
+}
+
+/// Removes a list→device mapping (safe to call for unknown lists).
+pub fn unregister_list_device(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    if let Ok(mut g) = list_devices().write() {
+        g.remove(&(pc_list as usize));
+    }
+}
+
+fn registered_list_device(pc_list: *mut c_void) -> usize {
+    if pc_list.is_null() {
+        return 0;
+    }
+    list_devices()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(pc_list as usize)).copied())
+        .unwrap_or(0)
+}
+
+fn device_ops_for_list(pc_list: *mut c_void) -> EmuDeviceOps {
+    if pc_list.is_null() {
+        return EmuDeviceOps::default();
+    }
+    let registered = registered_list_device(pc_list);
+    if registered != 0 {
+        return device_ops_for(registered as *mut c_void);
+    }
+    // Fallback: `ID3D12DeviceChild::GetDevice` (vtable slot 7) through the
+    // live PC list vtable.
+    // SAFETY: `pc_list` is a live COM object whose first word is its vtable.
+    let vtbl = unsafe { *(pc_list as *const *const usize) };
+    if vtbl.is_null() {
+        return EmuDeviceOps::default();
+    }
+    // SAFETY: `vtbl` points to an `ID3D12GraphicsCommandList` vtable.
+    let v = unsafe { &*(vtbl as *const ID3D12GraphicsCommandListVtbl) };
+    let mut dev: *mut c_void = ptr::null_mut();
+    // SAFETY: `pc_list` is live and `dev` is a writable out-pointer.
+    let hr = unsafe { (v.base.base.get_device)(pc_list, &IID_ID3D12_DEVICE, &mut dev) };
+    if hr < 0 || dev.is_null() {
+        return EmuDeviceOps::default();
+    }
+    let ops = device_ops_for(dev);
+    // SAFETY: `GetDevice` returned one owning reference to the device.
+    unsafe { release_raw(dev) };
+    ops
+}
+
+/// Builds an [`EmuClOps`] for a real PC command list by reading its live PC
+/// vtable slots and transmuting them to the exact signatures expected by
+/// `atole-mh`. Device callbacks come from `device_ops_for(device of list)`.
+pub fn make_cl_ops(pc_list: *mut c_void) -> EmuClOps {
+    let dops = device_ops_for_list(pc_list);
+    let mut ops = EmuClOps {
+        create_buffer: dops.create_buffer,
+        create_command_signature: dops.create_command_signature,
+        create_compute_pso: dops.create_compute_pso,
+        create_gfx_pso: dops.create_gfx_pso,
+        create_root_signature: dops.create_root_signature,
+        ..Default::default()
+    };
+    if pc_list.is_null() {
+        return ops;
+    }
+    // SAFETY: `pc_list` is a live COM object whose first word is its vtable.
+    let vtbl = unsafe { *(pc_list as *const *const usize) };
+    if vtbl.is_null() {
+        return ops;
+    }
+    // SAFETY: `vtbl` points to a live PC `ID3D12GraphicsCommandList` vtable.
+    let v = unsafe { &*(vtbl as *const ID3D12GraphicsCommandListVtbl) };
+    // Only `resource_barrier` differs in pointee type (`*const c_void` in the
+    // raw vtable vs `*const D3D12ResourceBarrier`); ABI-identical.
+    // SAFETY: Function pointer transmute only changes pointee pointer type.
+    ops.resource_barrier = Some(unsafe {
+        core::mem::transmute::<
+            unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, *const c_void),
+            FnResourceBarrier,
+        >(v.resource_barrier)
+    });
+    ops.set_pipeline_state = Some(v.set_pipeline_state);
+    ops.set_compute_rs = Some(v.set_compute_root_signature);
+    ops.set_graphics_rs = Some(v.set_graphics_root_signature);
+    ops.set_compute_table = Some(v.set_compute_root_descriptor_table);
+    ops.set_graphics_table = Some(v.set_graphics_root_descriptor_table);
+    ops.set_compute_consts = Some(v.set_compute_root_32bit_constants);
+    ops.set_graphics_consts = Some(v.set_graphics_root_32bit_constants);
+    ops.set_compute_cbv = Some(v.set_compute_root_constant_buffer_view);
+    ops.set_graphics_cbv = Some(v.set_graphics_root_constant_buffer_view);
+    ops.set_compute_srv = Some(v.set_compute_root_shader_resource_view);
+    ops.set_graphics_srv = Some(v.set_graphics_root_shader_resource_view);
+    ops.set_compute_uav = Some(v.set_compute_root_unordered_access_view);
+    ops.set_graphics_uav = Some(v.set_graphics_root_unordered_access_view);
+    ops.ia_set_index_buffer = Some(v.ia_set_index_buffer);
+    ops.ia_set_primitive_topology = Some(v.ia_set_primitive_topology);
+    ops.dispatch = Some(v.dispatch);
+    ops.draw_indexed_instanced = Some(v.draw_indexed_instanced);
+    ops.draw_instanced = Some(v.draw_instanced);
+    ops.execute_indirect = Some(v.execute_indirect);
+    ops.copy_buffer_region = Some(v.copy_buffer_region);
+    ops.end_query = Some(v.end_query);
+    ops.resolve_query_data = Some(v.resolve_query_data);
+    ops
+}
+
+// ---------------------------------------------------------------------------
+// Stage deferral / restore helpers (mh-proxy v0.10.9 semantics)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Title virtual-address backing registry (console CreateResourceAtAddress)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct TitleVaBacking {
+    host_gpu_va: u64,
+    size: u64,
+}
+
+fn title_va_map() -> &'static std::sync::RwLock<std::collections::BTreeMap<u64, TitleVaBacking>> {
+    static M: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::BTreeMap<u64, TitleVaBacking>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
+}
+
+/// Records that `resource` backs the title virtual range starting at
+/// `title_va` with `size` bytes. Used to translate title GPU addresses in
+/// root views to the host resource's GPU virtual address.
+/// # Safety
+/// `resource` must be a live `ID3D12Resource*`; it is retained by the caller.
+pub unsafe fn register_title_va_backing(
+    title_va: u64,
+    size: u64,
+    resource: *mut c_void,
+    _desc: &mh_d3d12_raw::types::D3D12ResourceDesc,
+) {
+    if title_va == 0 || resource.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `resource` is a live ID3D12Resource.
+    let gpu_va = unsafe {
+        let vtbl = *(resource as *const *const usize);
+        let get_va: unsafe extern "system" fn(*mut c_void) -> u64 =
+            std::mem::transmute(*vtbl.add(11));
+        get_va(resource)
+    };
+    if let Ok(mut map) = title_va_map().write() {
+        map.insert(
+            title_va,
+            TitleVaBacking {
+                host_gpu_va: gpu_va,
+                size,
+            },
+        );
+    }
+}
+
+/// Translates a title GPU virtual address to the host resource GPU VA when a
+/// matching `CreateResourceAtAddress` backing was registered.
+pub fn translate_title_va(va: u64) -> Option<u64> {
+    if va == 0 {
+        return None;
+    }
+    let map = title_va_map().read().ok()?;
+    let (&base, entry) = map.range(..=va).next_back()?;
+    let offset = va.checked_sub(base)?;
+    if offset < entry.size && entry.host_gpu_va != 0 {
+        Some(entry.host_gpu_va.saturating_add(offset))
+    } else {
+        None
+    }
+}
+
+pub fn title_va_backing_count() -> usize {
+    title_va_map().read().map_or(0, |m| m.len())
+}
+
+/// Per-stage emulation ownership flags `(graphics_dirty, compute_dirty)`.
+pub fn cl_stage_flags(pc_list: *mut c_void) -> (bool, bool) {
+    atole_mh::cl_stage_emu_flags(pc_list)
+}
+
+/// Flushes deferred Barrier Fusion dispatches when any are queued.
+pub fn flush_pending_if_any(pc_list: *mut c_void) {
+    if pc_list.is_null() || !atole_mh::track::any_pending_dispatches() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked
+    // originals for the synchronous flush.
+    unsafe {
+        atole_mh::flush_pending_dispatches(pc_list as *mut ID3D12GraphicsCommandList, &ops);
+    }
+}
+
+/// Flushes pending dispatches and restores host state when emulation is active.
+pub fn flush_emu_state_if_active(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked
+    // originals for the synchronous restore.
+    unsafe {
+        atole_mh::flush_emu_state_if_active(pc_list as *mut ID3D12GraphicsCommandList, &ops);
+    }
+}
+
+/// Restores the selected host stage(s) (`graphics`, `compute`) when emulation
+/// left either stage dirty. Mirrors `restore_host_state_if_emu_active`.
+pub fn restore_host_state_if_active(pc_list: *mut c_void, graphics: bool, compute: bool) {
+    if pc_list.is_null() || !atole_mh::track::any_emu_active() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    let cl = pc_list as *mut ID3D12GraphicsCommandList;
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked
+    // originals; each helper only restores its own stage when dirty.
+    unsafe {
+        if compute {
+            atole_mh::restore_host_compute_state_if_dirty(cl, &ops);
+        }
+        if graphics {
+            atole_mh::restore_host_graphics_state_if_dirty(cl, &ops);
+        }
+    }
+}
+
+/// Restores the host compute state when emulation left compute dirty.
+pub fn restore_host_compute_if_dirty(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked originals.
+    unsafe {
+        atole_mh::restore_host_compute_state_if_dirty(
+            pc_list as *mut ID3D12GraphicsCommandList,
+            &ops,
+        );
+    }
+}
+
+/// Restores the host graphics state when emulation left graphics dirty.
+pub fn restore_host_graphics_if_dirty(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked originals.
+    unsafe {
+        atole_mh::restore_host_graphics_state_if_dirty(
+            pc_list as *mut ID3D12GraphicsCommandList,
+            &ops,
+        );
+    }
+}
+
+/// Prepares the command list before a host `SetGraphicsRootSignature`.
+pub fn prepare_new_graphics_root_signature(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked originals.
+    unsafe {
+        atole_mh::prepare_new_graphics_root_signature(
+            pc_list as *mut ID3D12GraphicsCommandList,
+            &ops,
+        );
+    }
+}
+
+/// Prepares the command list before a host `SetComputeRootSignature`.
+pub fn prepare_new_compute_root_signature(pc_list: *mut c_void) {
+    if pc_list.is_null() {
+        return;
+    }
+    let ops = make_cl_ops(pc_list);
+    // SAFETY: `pc_list` is a live command list and `ops` holds unhooked originals.
+    unsafe {
+        atole_mh::prepare_new_compute_root_signature(
+            pc_list as *mut ID3D12GraphicsCommandList,
+            &ops,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics counters
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshBridgeStats {
+    pub mesh_pso_created: u64,
+    pub mesh_pso_failed: u64,
+    pub dispatch_emulated: u64,
+    pub dispatch_skipped: u64,
+    pub indirect_emulated: u64,
+    pub indirect_failed: u64,
+    pub indirect_not_mesh: u64,
+    /// Root signatures registered through
+    /// `register_root_signature_ext` (aux variants created or not).
+    pub root_sigs_registered: u64,
+    /// Successfully created `DISPATCH_MESH` command signatures registered
+    /// with `atole-mh` (stand-in or native).
+    pub command_signatures_registered: u64,
+}
+
+static MESH_PSO_CREATED: AtomicU64 = AtomicU64::new(0);
+static MESH_PSO_FAILED: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_EMULATED: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_EMULATED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_FAILED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_NOT_MESH: AtomicU64 = AtomicU64::new(0);
+static ROOT_SIGS_REGISTERED: AtomicU64 = AtomicU64::new(0);
+static COMMAND_SIGNATURES_REGISTERED: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the bridge diagnostics counters.
+pub fn stats() -> MeshBridgeStats {
+    MeshBridgeStats {
+        mesh_pso_created: MESH_PSO_CREATED.load(Ordering::Relaxed),
+        mesh_pso_failed: MESH_PSO_FAILED.load(Ordering::Relaxed),
+        dispatch_emulated: DISPATCH_EMULATED.load(Ordering::Relaxed),
+        dispatch_skipped: DISPATCH_SKIPPED.load(Ordering::Relaxed),
+        indirect_emulated: INDIRECT_EMULATED.load(Ordering::Relaxed),
+        indirect_failed: INDIRECT_FAILED.load(Ordering::Relaxed),
+        indirect_not_mesh: INDIRECT_NOT_MESH.load(Ordering::Relaxed),
+        root_sigs_registered: ROOT_SIGS_REGISTERED.load(Ordering::Relaxed),
+        command_signatures_registered: COMMAND_SIGNATURES_REGISTERED.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mh_d3d12_raw::types::{
+        D3D12IndirectArgIncrementingConstant, D3D12ShaderBytecode,
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+    };
+
+    fn arg(typ: u32) -> D3D12IndirectArgumentDesc {
+        D3D12IndirectArgumentDesc {
+            typ,
+            data: mh_d3d12_raw::types::D3D12IndirectArgumentDescUnion {
+                incrementing_constant: D3D12IndirectArgIncrementingConstant::default(),
+            },
+        }
+    }
+
+    fn sig_desc(args: &[D3D12IndirectArgumentDesc]) -> D3D12CommandSignatureDesc {
+        D3D12CommandSignatureDesc {
+            byte_stride: 16,
+            num_argument_descs: args.len() as u32,
+            p_argument_descs: args.as_ptr(),
+            node_mask: 0,
+        }
+    }
+
+    #[test]
+    fn device_slots_default_is_zeroed() {
+        let s = DeviceSlots::default();
+        assert_eq!(s.create_graphics_pso, 0);
+        assert_eq!(s.create_compute_pso, 0);
+        assert_eq!(s.create_root_signature, 0);
+        assert_eq!(s.create_committed_resource, 0);
+        assert_eq!(s.create_placed_resource, 0);
+        assert_eq!(s.create_command_signature, 0);
+        assert_eq!(s.check_feature_support, 0);
+        assert_eq!(s.create_pipeline_state, 0);
+        assert_eq!(s.create_command_list, 0);
+    }
+
+    #[test]
+    fn command_signature_mesh_detection_uses_verified_constant() {
+        assert_eq!(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 10);
+        assert_eq!(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 2);
+
+        let mesh_args = [
+            arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW),
+            arg(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH),
+        ];
+        let mesh_desc = sig_desc(&mesh_args);
+        assert!(unsafe { desc_has_dispatch_mesh(&mesh_desc) });
+
+        let non_mesh_args = [
+            arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW),
+            arg(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+        ];
+        let non_mesh_desc = sig_desc(&non_mesh_args);
+        assert!(!unsafe { desc_has_dispatch_mesh(&non_mesh_desc) });
+
+        // Invalid / null inputs fail closed without reading memory.
+        assert!(!unsafe { desc_has_dispatch_mesh(ptr::null()) });
+        let null_args = D3D12CommandSignatureDesc {
+            p_argument_descs: ptr::null(),
+            num_argument_descs: 1,
+            ..mesh_desc
+        };
+        assert!(!unsafe { desc_has_dispatch_mesh(&null_args) });
+        let zero_args = D3D12CommandSignatureDesc {
+            num_argument_descs: 0,
+            ..mesh_desc
+        };
+        assert!(!unsafe { desc_has_dispatch_mesh(&zero_args) });
+        let too_many = D3D12CommandSignatureDesc {
+            num_argument_descs: atole_mh::scratch::MAX_COMMAND_SIGNATURE_ARGS + 1,
+            ..mesh_desc
+        };
+        assert!(!unsafe { desc_has_dispatch_mesh(&too_many) });
+    }
+
+    #[test]
+    fn stream_ms_detection_matches_subobject_presence() {
+        let fake_ms = [0x11u8; 16];
+        let mut with_ms = atole_mh::AlignedStreamBuf::new();
+        with_ms.append_subobj(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            ptr::null_mut::<ID3D12RootSignature>(),
+        );
+        with_ms.append_subobj(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+            D3D12ShaderBytecode {
+                p_shader_bytecode: fake_ms.as_ptr() as *const c_void,
+                bytecode_length: fake_ms.len(),
+            },
+        );
+        let desc = with_ms.as_mut_stream_desc();
+        let sv = unsafe { atole_mh::StreamView::parse(&desc) };
+        assert!(stream_view_has_ms(&sv));
+
+        let mut without_ms = atole_mh::AlignedStreamBuf::new();
+        without_ms.append_subobj(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            ptr::null_mut::<ID3D12RootSignature>(),
+        );
+        let desc2 = without_ms.as_mut_stream_desc();
+        let sv2 = unsafe { atole_mh::StreamView::parse(&desc2) };
+        assert!(sv2.ok);
+        assert!(!stream_view_has_ms(&sv2));
+
+        // Null / malformed descriptors yield `ok == false` and no MS.
+        assert!(!stream_view_has_ms(&unsafe {
+            atole_mh::StreamView::parse(ptr::null())
+        }));
+    }
+
+    #[test]
+    fn aux_variant_plan_follows_rewrite_gfx_and_blob_presence() {
+        let mut rw = atole_mh::RootSigRewrite::default();
+        assert_eq!(aux_variant_plan(&rw), AuxVariantPlan::default());
+        rw.gfx_blob = vec![1, 2, 3];
+        assert_eq!(aux_variant_plan(&rw), AuxVariantPlan::default());
+        rw.rewrite_gfx = true;
+        assert_eq!(
+            aux_variant_plan(&rw),
+            AuxVariantPlan {
+                gfx: true,
+                compute: false
+            }
+        );
+        rw.compute_blob = vec![4, 5];
+        assert_eq!(
+            aux_variant_plan(&rw),
+            AuxVariantPlan {
+                gfx: true,
+                compute: true
+            }
+        );
+    }
+
+    #[test]
+    fn hr_cause_maps_known_codes() {
+        assert_eq!(hr_cause(0), "ok");
+        assert_eq!(hr_cause(E_INVALIDARG), "invalidarg");
+        assert_eq!(hr_cause(E_OUTOFMEMORY), "outofmemory");
+        assert_eq!(hr_cause(E_NOTIMPL), "notimpl");
+        assert_eq!(hr_cause(E_FAIL), "fail");
+        assert_eq!(hr_cause(0x8000_4003u32 as i32), "hresult");
+    }
+
+    #[test]
+    fn options4_probe_reads_native16_and_tolerates_failure() {
+        // SAFETY: Test callback receives the exact buffer/size requested by
+        // `probe_native16`; it never dereferences `_dev`.
+        unsafe extern "system" fn fake_ok(
+            _dev: *mut c_void,
+            feature: D3D12Feature,
+            data: *mut c_void,
+            size: u32,
+        ) -> HRESULT {
+            assert_eq!(feature, FEATURE_D3D12_OPTIONS4);
+            assert_eq!(size as usize, size_of::<D3D12FeatureDataD3D12Options4>());
+            // SAFETY: `probe_native16` passes a writable Options4 struct.
+            unsafe {
+                *(data as *mut D3D12FeatureDataD3D12Options4) =
+                    D3D12FeatureDataD3D12Options4 {
+                        native_16bit_shader_ops_supported: 1,
+                        ..Default::default()
+                    };
+            }
+            0
+        }
+        // SAFETY: Same contract; returns a failure HRESULT without writing.
+        unsafe extern "system" fn fake_fail(
+            _dev: *mut c_void,
+            _feature: D3D12Feature,
+            _data: *mut c_void,
+            _size: u32,
+        ) -> HRESULT {
+            E_FAIL
+        }
+
+        let slots_ok = DeviceSlots {
+            check_feature_support: fake_ok as *const () as usize,
+            ..Default::default()
+        };
+        assert!(probe_native16(0x1234usize as *mut c_void, &slots_ok));
+
+        let slots_fail = DeviceSlots {
+            check_feature_support: fake_fail as *const () as usize,
+            ..Default::default()
+        };
+        assert!(!probe_native16(0x1234usize as *mut c_void, &slots_fail));
+
+        // Missing slot and null slot both report unsupported.
+        assert!(!probe_native16(
+            0x1234usize as *mut c_void,
+            &DeviceSlots::default()
+        ));
+    }
+
+    #[test]
+    fn unregistered_device_and_null_inputs_fail_closed() {
+        let dev = 0x00DE_0001usize as *mut c_void;
+        let ops = device_ops_for(dev);
+        assert!(ops.create_compute_pso.is_none());
+        assert!(ops.create_gfx_pso.is_none());
+        assert!(ops.create_buffer.is_none());
+        assert!(ops.create_root_signature.is_none());
+        assert!(ops.create_command_signature.is_none());
+
+        let mut out = ptr::null_mut();
+        // SAFETY: Unregistered device slots are never dereferenced.
+        assert_eq!(
+            unsafe {
+                handle_create_root_signature(dev, 0, ptr::null(), 0, ptr::null(), &mut out)
+            },
+            E_FAIL
+        );
+        // SAFETY: Unregistered device slots are never dereferenced.
+        assert_eq!(
+            unsafe {
+                handle_create_command_signature(
+                    dev,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut out,
+                )
+            },
+            E_FAIL
+        );
+        // Null stream parses as invalid and forwarding finds no slots.
+        // SAFETY: `desc` is null (handled by `StreamView::parse`).
+        assert_eq!(
+            unsafe { handle_create_pipeline_state(dev, ptr::null(), ptr::null(), &mut out) },
+            E_FAIL
+        );
+        // SAFETY: Null device is rejected before any dereference.
+        assert_eq!(
+            unsafe { handle_create_pipeline_state(ptr::null_mut(), ptr::null(), ptr::null(), &mut out) },
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn make_cl_ops_and_stage_helpers_handle_null_and_null_vtable() {
+        let ops = make_cl_ops(ptr::null_mut());
+        assert!(ops.resource_barrier.is_none());
+        assert!(ops.set_pipeline_state.is_none());
+        assert!(ops.execute_indirect.is_none());
+        assert!(ops.create_buffer.is_none());
+        assert!(ops.create_root_signature.is_none());
+
+        // Fake COM object whose first word (vtable) is null: no dereference of
+        // a real vtable happens, all ops stay empty.
+        let fake = [0usize; 1];
+        let ops = make_cl_ops(fake.as_ptr() as *mut c_void);
+        assert!(ops.resource_barrier.is_none());
+        assert!(ops.create_root_signature.is_none());
+
+        assert_eq!(cl_stage_flags(ptr::null_mut()), (false, false));
+        // All helpers are no-ops on null lists.
+        flush_pending_if_any(ptr::null_mut());
+        flush_emu_state_if_active(ptr::null_mut());
+        restore_host_state_if_active(ptr::null_mut(), true, true);
+        restore_host_compute_if_dirty(ptr::null_mut());
+        restore_host_graphics_if_dirty(ptr::null_mut());
+        prepare_new_graphics_root_signature(ptr::null_mut());
+        prepare_new_compute_root_signature(ptr::null_mut());
+    }
+
+    #[test]
+    fn list_device_mapping_round_trips() {
+        let list = 0x00A7_0010usize as *mut c_void;
+        let dev = 0x00A7_0020usize as *mut c_void;
+        assert_eq!(registered_list_device(list), 0);
+        register_list_device(list, dev);
+        assert_eq!(registered_list_device(list), dev as usize);
+        // Unregistering an unknown list is a no-op.
+        unregister_list_device(0x00A7_0099usize as *mut c_void);
+        unregister_list_device(list);
+        assert_eq!(registered_list_device(list), 0);
+        // Null dev clears an existing mapping.
+        register_list_device(list, dev);
+        register_list_device(list, ptr::null_mut());
+        assert_eq!(registered_list_device(list), 0);
+    }
+
+    #[test]
+    fn dispatch_and_indirect_null_calls_update_counters() {
+        let before = stats();
+        // SAFETY: Null list is handled fail-closed.
+        assert!(!unsafe { handle_dispatch_mesh(ptr::null_mut(), 1, 1, 1) });
+        let after_dispatch = stats();
+        assert_eq!(
+            after_dispatch.dispatch_skipped,
+            before.dispatch_skipped.saturating_add(1)
+        );
+
+        // SAFETY: Null signature/list are handled by the registry lookup.
+        let outcome = unsafe {
+            handle_execute_indirect(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(outcome, ExecuteIndirectOutcome::NotMesh);
+        let after_indirect = stats();
+        assert_eq!(
+            after_indirect.indirect_not_mesh,
+            after_dispatch.indirect_not_mesh.saturating_add(1)
+        );
+    }
+
+    /// v0.10.9 stage deferral contract: a Tier-0 Indexed TopologyCache HIT marks
+    /// only graphics dirty (`compute_state_dirty=false`), so compute host state
+    /// is never restored and `SetGraphicsRoot*`/`DispatchMesh` do not ping-pong
+    /// the host graphics root signature.
+    #[test]
+    fn tier0_cache_hit_marks_graphics_only_dirty() {
+        let cl = 0xC105_F00Dusize as *mut c_void;
+        atole_mh::track::on_cmd_reset(cl as usize, 0);
+        assert_eq!(cl_stage_flags(cl), (false, false));
+        atole_mh::mark_emu_graphics_dirty(cl as usize);
+        assert_eq!(
+            cl_stage_flags(cl),
+            (true, false),
+            "graphics-only dirty; compute_state_dirty must stay false"
+        );
+        atole_mh::mark_emu_compute_dirty(cl as usize);
+        assert_eq!(cl_stage_flags(cl), (true, true));
+        atole_mh::track::on_cmd_destroyed(cl as usize);
+        assert_eq!(cl_stage_flags(cl), (false, false));
+    }
+}

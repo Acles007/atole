@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mh_d3d12_raw::types::{
     D3D12IndexBufferView, D3D12PrimitiveTopology, D3D12ResourceStates, D3D12VertexBufferView,
-    D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 };
 
 use crate::logic::{ScratchSlotAlloc, UploadSlotRef};
@@ -18,6 +19,16 @@ use crate::topo_cache::TopologyCacheKey;
 
 pub const MAX_ROOT_PARAMS: usize = 64;
 pub const MAX_CONST_DWORDS: usize = 1024;
+
+/// Scratch resource "read" state shared by every emulated sequence start/end:
+/// `INDEX_BUFFER | NON_PIXEL_SHADER_RESOURCE | INDIRECT_ARGUMENT | COPY_SOURCE`.
+pub const EMU_SCRATCH_READ: D3D12ResourceStates = D3D12_RESOURCE_STATE_INDEX_BUFFER
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+    | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+/// Sentinel for `ClState::emu_scratch_fast_slot` (no fast slot owned yet).
+pub const SCRATCH_NO_SLOT: u32 = u32::MAX;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RootArg {
@@ -73,6 +84,12 @@ pub struct PendingDispatch {
     pub off_va: u64,
     pub gfx_param_map: Arc<[i32]>,
     pub compute_param_map: Arc<[i32]>,
+    /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` params converted
+    /// to root CBVs in the GFX variant.
+    pub gfx_cbv_shrink: Arc<[(u32, u32)]>,
+    /// GFX root param index -> CBV VA for shrunk params bound from `Consts`
+    /// (upload-ring slots owned by this item until its fence completes).
+    pub shrink_cb_vas: Vec<(u32, u64)>,
     pub is_line: bool,
     pub compacted: bool,
     pub index_only: bool,
@@ -112,8 +129,21 @@ pub struct ClState {
     /// `ID3D12DeviceChild::GetDevice` and `dev_map()` locking.
     pub emu_device_slot: usize,
     pub emu_upload_slots: Vec<UploadSlotRef>,
-    pub emu_scratch_state_after: D3D12ResourceStates,
-    pub emu_scratch_recorded: bool,
+    /// Per-CL scratch resource state (physical resource single-state tracking):
+    /// every emulated sequence starts and ends at [`EMU_SCRATCH_READ`].
+    pub emu_scratch_state: D3D12ResourceStates,
+    /// Fast/compacted scratch slot owned by this CL (`SCRATCH_NO_SLOT` = none).
+    pub emu_scratch_fast_slot: u32,
+    /// Fallback base offsets owned by this CL (indexed by pending batch item).
+    pub emu_scratch_fallback_bases: Vec<u64>,
+    /// `true` when this CL holds the exclusive AS scratch reservation (base 0).
+    pub emu_scratch_as_owned: bool,
+    /// Per-recording scratch generation/epoch. Incremented on reset/destroy
+    /// cleanup (`emu_upload_reset`) and `on_cmd_reset` so new recordings never
+    /// reuse or extend owners from an earlier (possibly still in-flight)
+    /// recording of the same Command List (`ClState.id` is stable across
+    /// Reset). `Close`/`ClearState` keep the generation (same submission).
+    pub emu_scratch_gen: u64,
     pub emu_norm_state_after: D3D12ResourceStates,
     pub emu_draw_rec_state_after: D3D12ResourceStates,
     pub emu_touched_norm: bool,
@@ -143,6 +173,15 @@ pub struct ClState {
     pub emu_bound_gfx_rs: usize,
     pub emu_bound_args_ver: u64,
     pub emu_bound_scratch_va: u64,
+    /// Last root args emitted to the emulated GFX/Compute root signatures
+    /// (delta-binding cache; cleared when the root signature changes).
+    pub emu_bound_gfx_args: Vec<RootArg>,
+    pub emu_bound_cmp_args: Vec<RootArg>,
+    /// Cached `'static Mutex<EmuPso>` pointer for the current PSO + global
+    /// registration generation (hot-path lookup cache).
+    pub emu_pso_key: usize,
+    pub emu_pso_cell: usize,
+    pub emu_pso_gen: u64,
 
     // Deferred Barrier Fusion batch queue (Hito 5A Fase 2)
     pub pending_dispatches: Vec<PendingDispatch>,
@@ -202,8 +241,11 @@ impl ClState {
             emu_device: 0,
             emu_device_slot: 0,
             emu_upload_slots: Vec::new(),
-            emu_scratch_state_after: D3D12_RESOURCE_STATE_COMMON,
-            emu_scratch_recorded: false,
+            emu_scratch_state: EMU_SCRATCH_READ,
+            emu_scratch_fast_slot: SCRATCH_NO_SLOT,
+            emu_scratch_fallback_bases: Vec::new(),
+            emu_scratch_as_owned: false,
+            emu_scratch_gen: 1,
             emu_norm_state_after: D3D12_RESOURCE_STATE_COMMON,
             emu_draw_rec_state_after: D3D12_RESOURCE_STATE_COMMON,
             emu_touched_norm: false,
@@ -222,6 +264,11 @@ impl ClState {
             emu_bound_gfx_rs: 0,
             emu_bound_args_ver: 0,
             emu_bound_scratch_va: 0,
+            emu_bound_gfx_args: Vec::new(),
+            emu_bound_cmp_args: Vec::new(),
+            emu_pso_key: 0,
+            emu_pso_cell: 0,
+            emu_pso_gen: 0,
             pending_dispatches: Vec::new(),
             pending_allocs: Vec::new(),
             pending_last_state_ver: 0,
@@ -275,6 +322,8 @@ impl ClState {
         self.emu_bound_gfx_rs = 0;
         self.emu_bound_args_ver = 0;
         self.emu_bound_scratch_va = 0;
+        self.emu_bound_gfx_args.clear();
+        self.emu_bound_cmp_args.clear();
     }
 
     pub fn clear_pending_dispatches(&mut self) {
@@ -340,14 +389,18 @@ impl ClState {
         self.compute_state_dirty = false;
         self.graphics_state_dirty = false;
         self.enhanced_barriers_seen = false;
+        self.emu_scratch_state = EMU_SCRATCH_READ;
         self.bump();
     }
 
     pub fn emu_upload_reset(&mut self) {
         self.emu_device = 0;
         self.emu_upload_slots.clear();
-        self.emu_scratch_recorded = false;
-        self.emu_scratch_state_after = D3D12_RESOURCE_STATE_COMMON;
+        self.emu_scratch_state = EMU_SCRATCH_READ;
+        self.emu_scratch_fast_slot = SCRATCH_NO_SLOT;
+        self.emu_scratch_fallback_bases.clear();
+        self.emu_scratch_as_owned = false;
+        self.emu_scratch_gen = self.emu_scratch_gen.wrapping_add(1).max(1);
         self.emu_norm_state_after = D3D12_RESOURCE_STATE_COMMON;
         self.emu_draw_rec_state_after = D3D12_RESOURCE_STATE_COMMON;
         self.emu_touched_norm = false;
@@ -386,13 +439,10 @@ pub fn set_has_pending_dispatches(s: &mut ClState, has: bool) {
 }
 
 pub fn set_emu_active(s: &mut ClState, active: bool) {
-    if active {
-        // Safety net: any time emulation becomes active it may have changed both
-        // compute and graphics driver state, so mark both dirty. Explicit
-        // per-mutation flags refine this at each call site.
-        s.compute_state_dirty = true;
-        s.graphics_state_dirty = true;
-    }
+    // Per-stage dirty flags (`compute_state_dirty` / `graphics_state_dirty`)
+    // are owned by the explicit mutation sites: activating emulation alone
+    // must not mark untouched stages dirty (e.g. a TopologyCache HIT only
+    // touches graphics state and must never dirty compute).
     if s.emu_active == active {
         return;
     }
@@ -413,34 +463,78 @@ fn cl_map() -> &'static ClMap {
     MAP.get_or_init(|| Box::leak(Box::new(RwLock::new(HashMap::new()))))
 }
 
+/// Bumped whenever a CL entry is removed so thread-local lookup caches do not
+/// serve a stale Arc for a recycled address.
+static CL_MAP_GEN: AtomicU64 = AtomicU64::new(1);
+
+type ClTlsEntry = (usize, u64, Arc<Mutex<ClState>>);
+
+std::thread_local! {
+    static LAST_CL: std::cell::RefCell<Option<ClTlsEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn cl_cache_get(cl: usize) -> Option<Arc<Mutex<ClState>>> {
+    let gen = CL_MAP_GEN.load(Ordering::Acquire);
+    LAST_CL.with(|c| {
+        let b = c.borrow();
+        match &*b {
+            Some((addr, g, st)) if *addr == cl && *g == gen => Some(Arc::clone(st)),
+            _ => None,
+        }
+    })
+}
+
+fn cl_cache_put(cl: usize, st: &Arc<Mutex<ClState>>) {
+    let gen = CL_MAP_GEN.load(Ordering::Acquire);
+    LAST_CL.with(|c| {
+        *c.borrow_mut() = Some((cl, gen, Arc::clone(st)));
+    });
+}
+
 pub fn get_cl_state(cl: usize) -> Option<Arc<Mutex<ClState>>> {
     if cl == 0 {
         return None;
     }
+    if let Some(st) = cl_cache_get(cl) {
+        return Some(st);
+    }
     if let Ok(g) = cl_map().read() {
         if let Some(st) = g.get(&cl) {
+            cl_cache_put(cl, st);
             return Some(Arc::clone(st));
         }
     }
     let mut g = cl_map().write().ok()?;
-    Some(Arc::clone(
+    let st = Arc::clone(
         g.entry(cl)
             .or_insert_with(|| Arc::new(Mutex::new(ClState::new()))),
-    ))
+    );
+    cl_cache_put(cl, &st);
+    Some(st)
 }
 
 pub fn find_cl_state(cl: usize) -> Option<Arc<Mutex<ClState>>> {
     if cl == 0 {
         return None;
     }
+    if let Some(st) = cl_cache_get(cl) {
+        return Some(st);
+    }
     let g = cl_map().read().ok()?;
-    g.get(&cl).cloned()
+    let st = g.get(&cl)?;
+    cl_cache_put(cl, st);
+    Some(Arc::clone(st))
 }
 
 pub fn on_cmd_destroyed(cl: usize) {
     if cl == 0 {
         return;
     }
+    CL_MAP_GEN.fetch_add(1, Ordering::AcqRel);
+    LAST_CL.with(|c| {
+        *c.borrow_mut() = None;
+    });
     if let Ok(mut g) = cl_map().write() {
         g.remove(&cl);
     }
@@ -472,7 +566,10 @@ fn with_cl<F: FnOnce(&mut ClState)>(cl: usize, f: F) {
 }
 
 pub fn on_cmd_reset(cl: usize, pso: usize) {
-    with_cl(cl, |s| s.full_reset(pso));
+    with_cl(cl, |s| {
+        s.full_reset(pso);
+        s.emu_scratch_gen = s.emu_scratch_gen.wrapping_add(1).max(1);
+    });
 }
 
 pub fn on_cmd_clear_state(cl: usize, pso: usize) {
@@ -515,11 +612,13 @@ pub fn on_cmd_set_root_signature(cl: usize, graphics: bool, rs: usize) {
             s.emu_bound_gfx_rs = 0;
             s.emu_bound_args_ver = 0;
             s.emu_bound_off_valid = false;
+            s.emu_bound_gfx_args.clear();
         } else {
             s.cmp.reset(rs);
             s.compute_state_dirty = false;
             s.emu_bound_compute_rs = 0;
             s.emu_bound_off_valid = false;
+            s.emu_bound_cmp_args.clear();
         }
         if !s.graphics_state_dirty && !s.compute_state_dirty {
             set_emu_active(s, false);
@@ -827,6 +926,28 @@ mod tests {
     }
 
     #[test]
+    fn scratch_generation_bumps_on_reset_and_upload_reset_only() {
+        let cl = 0xC105_E003usize;
+        on_cmd_reset(cl, 0);
+        let arc = get_cl_state(cl).expect("cl state");
+        let g0 = arc.lock().unwrap().emu_scratch_gen;
+        // Close and ClearState stay within the same recording/submission.
+        on_cmd_close(cl);
+        assert_eq!(arc.lock().unwrap().emu_scratch_gen, g0);
+        on_cmd_clear_state(cl, 0);
+        assert_eq!(arc.lock().unwrap().emu_scratch_gen, g0);
+        // Reset bumps the generation so re-recording never reuses old owners.
+        on_cmd_reset(cl, 0);
+        let g1 = arc.lock().unwrap().emu_scratch_gen;
+        assert_ne!(g1, g0);
+        // Upload reset (CL reset/destroy cleanup path) also bumps it.
+        arc.lock().unwrap().emu_upload_reset();
+        let g2 = arc.lock().unwrap().emu_scratch_gen;
+        assert_ne!(g2, g1);
+        on_cmd_destroyed(cl);
+    }
+
+    #[test]
     fn on_cmd_set_root_signature_clears_emu_bindings_like_cpp() {
         let cl = 0xC105_E002usize;
         on_cmd_reset(cl, 0);
@@ -890,13 +1011,17 @@ mod tests {
             assert!(!s.compute_state_dirty);
             assert!(!s.graphics_state_dirty);
         }
-        // Safety net: activating emulation marks both stages dirty.
+        // v0.10.9: set_emu_active alone no longer marks stage flags; explicit
+        // marks own each stage.
         {
             let mut s = arc.lock().unwrap();
             set_emu_active(&mut s, true);
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(s.emu_active);
+            s.mark_both_dirty();
             assert!(s.compute_state_dirty);
             assert!(s.graphics_state_dirty);
-            assert!(s.emu_active);
         }
         // Marking helpers set individual flags without creating state for unknown CLs.
         mark_emu_compute_dirty(0);

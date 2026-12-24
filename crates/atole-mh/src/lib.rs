@@ -40,6 +40,14 @@ pub mod scratch {
     pub const AS_PAYLOAD_POOL_OFFSET: u64 = mh_dxil::meta::K_AS_PAYLOAD_POOL_OFFSET as u64;
     pub const AS_MAX_PAYLOAD_BYTES: usize = mh_dxil::meta::K_AS_MAX_PAYLOAD_BYTES as usize;
     pub const MAX_COMMAND_SIGNATURE_ARGS: u32 = 64;
+    /// Total fixed scratch allocation for one ring slot (`K_SCRATCH_TOTAL`).
+    pub const TOTAL_BYTES: u64 = mh_dxil::meta::K_SCRATCH_TOTAL as u64;
+    /// Fast slot stride (2 MiB per additional ring slot).
+    pub const SLOT_STRIDE_BYTES: u64 = 2 << 20;
+    /// Hard maximum number of scratch ring slots (engine tries 32 -> 16 -> 8 -> 1).
+    pub const RING_MAX_SLOTS: u32 = 32;
+    /// Hard ceiling of the lazily grown upload ring (32 blocks x 1 MiB).
+    pub const UPLOAD_RING_MAX_BYTES: u64 = 32 << 20;
 }
 
 pub use cache::{
@@ -48,14 +56,15 @@ pub use cache::{
     trace_roots_line, write_capture_line,
 };
 pub use engine::{
-    cl_emu_active, flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
-    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
-    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
-    on_cl_reset, on_device_created, on_device_destroyed, prepare_new_compute_root_signature,
-    prepare_new_graphics_root_signature, register_command_signature,
-    restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
-    set_device_native16, try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps,
-    ExecuteIndirectOutcome, PfnQueueExecuteCommandLists,
+    cl_emu_active, cl_emu_compute_active, cl_emu_graphics_active, cl_stage_emu_flags,
+    debug_scratch_ranges, debug_upload_slots, flush_emu_state_if_active, flush_pending_dispatches, get_device_native16, handle_create_mesh_pipeline_state, handle_dispatch_mesh,
+    handle_execute_command_lists, handle_execute_indirect_mesh, is_emu_pso,
+    is_mesh_command_signature, on_cl_destroyed, on_cl_reset, on_device_created,
+    on_device_destroyed, prepare_new_compute_root_signature, prepare_new_graphics_root_signature,
+    register_command_signature, restore_host_compute_state_if_dirty,
+    restore_host_graphics_state_if_dirty, set_barrier_fusion_override, set_device_native16,
+    try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
+    PfnQueueExecuteCommandLists, ScratchDebugRange,
 };
 pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 pub use root_sig::{
@@ -66,7 +75,8 @@ pub use root_sig::{
 pub use stream::{AlignedStreamBuf, StreamView};
 pub use topo_cache::{
     notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
-    register_tracked_buffer, topo_cache_enabled, topo_cache_budget_bytes, unregister_tracked_buffer,
+    register_tracked_buffer, set_topo_cache_enabled_override, topo_cache_enabled,
+    unregister_tracked_buffer,
 };
 pub use policy::{
     select_dispatch_mode, topology_cache_budget_bytes, topology_cache_enabled, DispatchHint,

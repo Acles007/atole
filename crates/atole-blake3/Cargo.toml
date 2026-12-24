@@ -1,0 +1,11 @@
+[package]
+name = "atole-blake3"
+description = "Pure-Rust BLAKE3 implementation (local substitute for the blake3 crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "blake3"
+
+[dependencies]

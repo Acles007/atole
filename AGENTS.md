@@ -72,3 +72,8 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-run.ps1 -Mode smoke
 Follow `.github/pull_request_template.md`. Lead with the problem and concrete verification evidence.
 Credit upstream repositories (`VODKA`, `vodka-rdna`, `pascalvodka`, `LARP-no-rtx-fix`, `victory-rx580`, `XboxCompatLayer`, `mesh-hybrid-rs`) in `UPSTREAM.md` and commit messages.
 End every PR and Release note with an explicit **AI Disclosure** section.
+
+## 7. Mandatory `mesh-hybrid` Freshness Check (Every Session)
+
+At the start of every session, run `powershell -ExecutionPolicy Bypass -File scripts/check-mesh-sync.ps1` (see `.agents/skills/sync-mesh-hybrid/SKILL.md`).
+Always compare the local `mesh-hybrid-rs` and `mesh-hybrid` checkouts declared in `AGENTS.local.md` against `refs/` and `UPSTREAM.md` before designing or editing `crates/atole-mh`. Report whether a newer version/hotfix exists and whether any delta must be ported first. Never write local paths into tracked files.

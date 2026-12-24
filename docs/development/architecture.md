@@ -34,8 +34,8 @@ Primary target: **AMD Ryzen 7 7730U + Radeon Vega 8 (GCN 5, wave64 native, MeshS
 
 | Crate | Responsibility | Key consumers |
 | :--- | :--- | :--- |
-| `atole-core` | Runtime base ported from `refs/vodka`: config/switches, PE image + loader hooks, Xbox/Win32 HLE, D3D12.X host device/queues/lists, UMA WriteWatch/page-fault sync, Agility SDK `1.620.2` selection | `atole-cli`, `atole-mh`, `atole-amd-fallback` |
-| `atole-mh` | Native embed of `refs/mesh-hybrid-rs/crates/mh-emu` v0.10.8: Tier-0 Indexed routing, VRAM `TopologyCache` with deferred retirement, strict VRAM admission, Root Signature isolation/restore, PSO cache | `atole-core` host list/device hooks, `atole-cli` |
+| `atole-core` | Hito 2 runtime base ported from `refs/vodka` v0.9.2: config/switches/policy/logging, PE parser, loader/import stubs/TLS, minimal HLE (`kernel`, `xmem`, `d3d12x` boundary, `files` virtual drives, `xgameruntime` areas + GameInput/DStorage objects), 32 GiB UMA WriteWatch/VEH watchdog, Agility `1.620.2` host GPU probe, controlled boot probe | `atole-cli`, `atole-mh`, `atole-amd-fallback` |
+| `atole-mh` | Native embed of `refs/mesh-hybrid-rs/crates/mh-emu` v0.10.9: Tier-0 Indexed routing, VRAM `TopologyCache` with deferred retirement, strict VRAM admission, Root Signature isolation/restore, PSO cache | `atole-core` host list/device hooks, `atole-cli` |
 | `atole-amd-fallback` | Vega 8 / GCN 5 guardrails: no-DXR path, `LARP_AMD_GLASS_PREPASS=0`, AMD guarded shaders, `ATOLE_SKIP_SHADOW_MESH=far`, 32 GB UMA memory watchdog | `atole-core`, `atole-mh`, shader replacement layer |
 | `atole-cli` | Headless launcher, smoke runner, diagnostics and runtime verification entry point | Users, `scripts/verify-run.ps1` |
 | `shaders/replace` | Replacement HLSL + sidecars (`.views`, `.interface`, `.cbvs/.srvs/.tsrvs/.tuavs`) | `atole-core` replacement loader, `atole-amd-fallback` |
@@ -43,6 +43,22 @@ Primary target: **AMD Ryzen 7 7730U + Radeon Vega 8 (GCN 5, wave64 native, MeshS
 ## 1. Base Rust Runtime: `refs/vodka` v0.9.2 -> `crates/atole-core`
 
 Source revision: `330ec3044bb28214297d22537148ecd81efd78fd` (GTAHub mirror `git.gtahub.st/skuza/vodka`, tag `v0.9.2`, GPL-3.0).
+
+### 1.1 Hito 2 actual ported layout (`crates/atole-core`)
+
+| Module | Files | Implemented in Hito 2 | Deferred to Hito 3 |
+| :--- | :--- | :--- | :--- |
+| `config` / `switch` / `policy` / `logging` | `src/{config,switch,policy,logging}.rs` | `Config` paths outside repo, `ATOLE_*` + legacy `LARP_*`, policy markers, std logger | — |
+| `pe` | `src/pe/{mod,image,layout}.rs` | Pure PE32+ parser (headers, sections, imports/delay imports, exports, TLS, CodeView) | `implib` COFF `.lib` parser |
+| `loader` | `src/loader/{mod,prepare,resolve,thunks,windows,tls}.rs` | Prepared image, deterministic import binding + reporting stubs, TLS redirect, title DLL recursion, entry thread | detours/hooks/crash diagnostics/diagnostics switches |
+| `hle` | `src/hle/{mod,host,registry,runtime,events,kernel,xmem,d3d12x,stubs,files,xgameruntime,xasync,xuser,xnetworking,xsystem,xgame,xpackage,storage,display}.rs` | Host policy/resolver, kernel/OS shims, simplified XMem, `d3d12x` frontier (`D3D12ConfigureVirtualMemoryX` OK, `D3D12XboxCreateDevice` boundary), virtual drives `G:`/`T:`, xgameruntime areas + minimal GameInput/DStorage COM objects, exception logger | full audio/input/storage/network modules, full DirectStorage scheduler/compression, full GameInput, `lifecycle`, complete `xgameruntime` title id/relaunch, device/queue/list HLE |
+| `memory` | `src/memory.rs` | 32 GiB UMA watchdog (`28_672 MiB`, 85 % trim, clean abort; 256 GiB virtual-reserve cap), `WriteWatchRegion`, `ReadOnlyWatch` VEH fallback, pagefile probe | title-memory copy-back/watch journal integration with GPU resources |
+| `gpu` | `src/gpu.rs` | Dynamic DXGI/D3D12 adapter + Agility `1.620.2` host device probe (`MeshShaderTier`/`RaytracingTier`) | full D3D12.X host device/queues/lists/resources/pipelines + shader translation |
+| `boot` | `src/boot.rs`, `crates/atole-cli/src/main.rs` | `--boot-probe --timeout-secs`, child logs in gitignored `logs/`, sanitized summary, stops cleanly at `D3D12XboxCreateDevice` | shader/pipeline translation frontier (Hito 3) |
+
+Boundary confirmed by local boot probe: PE mapped → 587 imports bound (`hle=60 host=455 title=72 missing=0`) → entry thread → `D3D12ConfigureVirtualMemoryX` → 2×24 GiB virtual reserves + 4 large D3D allocations + 20 MiB commit → `xgameruntime` / GameInput / DStorage staging+file reads → **`D3D12XboxCreateDevice`** (`last_stage=boundary_stop`, child exit 0).
+
+Upstream producer table (full mapping and Hito 3 deferrals):
 
 | Producer in `refs/vodka/` | Data / contract produced | Consumer in `crates/atole-core` | Port notes |
 | :--- | :--- | :--- | :--- |
@@ -108,3 +124,19 @@ Hard ceilings to preserve from `v0.10.8`:
 - **Shadow budget**: `ATOLE_SKIP_SHADOW_MESH=far` default true; far shadow-cascade `DispatchMesh` returns `Skipped` in `atole-mh`.
 - **UMA watchdog**: `memory_watchdog_limit_mb = 28_672` default; `WarningTrimCaches` at 85%, `CriticalAbortAlloc` at/above limit; pagefile check remains operator guidance for the 32 GB UMA host.
 - **Capture-off measurements**: `ATOLE_CAPTURE=0` and `MESH_HYBRID_CAPTURE=0` for scored runs; capture/tracing paths must cost zero when disabled.
+
+## 4. Hito 3 Actual Layout: Shader Translation, Replacements, No-DXR and Host Device
+
+Hito 3 implements the previously deferred producer→consumer paths without new crates.io dependencies:
+
+| Crate / Module | Source of truth | Responsibility |
+| :--- | :--- | :--- |
+| `crates/atole-shader` (lib `larp_shader`) | `refs/vodka` v0.9.2 `crates/larp-shader/src/**` + No-DXR patch from `pascalvodka` / `larp-no-rtx-fix` | Full GFX10→DXIL translation (`gfx10`, `native`, `ir`, `spill`, `structure`, `resource`, `io`, `emit/**`), `HostShader` (PSV0, user data, root bindings, promotions, static samplers), `sites::missed`/`set_host_no_rt`/`soft_rt`, `Lower::synthetic_missed` (no `RayQuery` emission when host has no DXR 1.1). Embedded translation manifest disabled: `manifest() = None`, source-key path only. Feature `host`/`emit::host` not compiled. |
+| `crates/atole-shader-replace` | `refs/vodka` v0.9.2 `larp-gpu/src/{shader_replace,retired_shaders}.rs` + `.miss` forms from `pascalvodka` | Directory loader/validator for `shaders/replace/` (`<hash>.<stage>.dxil`, `.views`, `.interface`, `.cbvs/.srvs/.tsrvs/.tuavs`), PSV0 binding-contract validation, promotion validation, miss-form selection when `no_dxr`, guarded-shader gating (`guarded_replacement_allowed`). `build.rs` compiles all 111 HLSL sources + 5 miss forms with DXC into `OUT_DIR/shader-replace` (no binaries in repo). NVIDIA OD/`rrraw`/sampler-bias/vendor/road paths removed. |
+| `crates/atole-amd-fallback` | Behavior ported from `refs/vodka-rdna` (guarded list/hash), `pascalvodka` (`far_shadow_keep`/`far_shadow_mesh`), `victory-rx580` (wave64), `larp-no-rtx-fix` (soft-RT semantics); `xcl` reference only (no code) | `AmdPolicy`/`from_env`, 13 guarded compute hashes, `ATOLE_AMD_GLASS_PREPASS=0` default (glass hash `cad3ecfdcdcf2a7d`), `ShadowSkip`/`ATOLE_SKIP_SHADOW_MESH=far` typed parser + atlas cell test, `no_dxr_from_tier`, `wave32_retry_allowed` (false on wave64-native hosts), `root_constant_dwords` rounding, FSR/Frame-Generation default OFF, existing 32 GiB UMA watchdog. |
+| `crates/atole-core/src/{d3d12_host,shader_cache,dxil_validation,gpu,lib,boot}.rs`, `hle/d3d12x.rs` | Local integration + adapted root-signature logic from `refs/vodka` `pipeline/host.rs` | `D3D12XboxCreateDevice` creates a real host `ID3D12Device` (Agility `1.620.2`), configures translator host caps (SM/wave/vendor/vertex heap limits/`set_host_no_rt`), loads replacements and `atole_shaders.bin` cache. In-place device vtable patch hooks slots 10/11 (`CreateGraphicsPipelineState`/`CreateComputePipelineState`) to translate stages, apply replacements/miss forms, build multi-stage root signatures and create PSOs; slot 47 (stream/`CreatePipelineState`) is rejected with a clear log (mesh pipeline translation still pending). Root-signature/deserializer exports forward to real `d3d12.dll`. Structured logs (`shaders_summary`, `pso_created`, `pso_failed ... hr=... cause=...`) parse into the boot-probe summary. |
+| `crates/atole-core/src/shader_cache.rs` | Local implementation | Versioned `atole_shaders.bin` (header `ATSHCACHE\0` v1, entries keyed by `(shader_hash, stage, driver_version, agility_version, atole_flags)`, payload `HSH1` serialized `HostShader` + DXIL, BLAKE3 trailer, atomic tmp+rename, corruption-safe miss). Policy documented in `docs/development/shader-cache.md`. |
+| `crates/atole-{blake3,zlib,tracy}` | Local clean-room shims | Replace crates.io `blake3`, `zlib-rs`, `larp-tracy` used by ported upstream code; BLAKE3/zlib tested against official vectors; Tracy macros are no-ops. |
+| `crates/atole-cli` | Local | New `--validate-dxil`: DXC-compiles synthetic SM 6.6/6.7 compute shaders (wave64 + `ResourceDescriptorHeap` + root-constant dword 4/8 dwords, guarded-style, and `LARP_RT_MISS` miss form), creates root signatures/PSOs on a Debug Layer device and asserts `ID3D12InfoQueue` reports 0 errors/E_INVALIDARG. Existing `--smoke`, `--boot-probe`, `--boot-probe-child`, `--timeout-secs`, `--game-dir` retained. |
+
+Key observed host facts on the primary target (`Ryzen 7 7730U` / Vega 8): with Agility `1.620.2` active, `HighestShaderModel = 0x67` (SM 6.7, `supports_sm66 = true`), `WaveLaneCountMin = WaveLaneCountMax = 64` (native wave64), `ResourceBindingTier = 3`, `MeshShaderTier = 0`, `RaytracingTier = 0`. Without Agility active, the OS inbox runtime exposes only SM 6.5 and rejects the SM 6.6 heap-indexed flags, so tests that create D3D12 objects must run through the Agility-enabled `atole-cli` path (`--validate-dxil`) or tolerate that mode.
