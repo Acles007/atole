@@ -1,7 +1,7 @@
 # HANDOFF
 
 - **Última sesión:** 2026-12-24 | Harness: OpenCode | Modelo: `deepseek-v4.1-flash` (sesión auditora independiente)
-- **Rama y commit base:** `feat/hito5-playable-vega8` sobre `main` @ `ece7426`; **HEAD:** `e7e2014` (commit atómico firmado en esta sesión; **sin push**)
+- **Rama y commit base:** `feat/hito5-playable-vega8` sobre `main` @ `ece7426`; **HEAD de código:** `18461f6` (commit atómico firmado; el commit de handoff lo sigue; **sin push**)
 - **Objetivo activo:** **Hito 4** — bring-up del título sobre `atole-core` + `atole-mh` (Tier-0, no-DXR, Vega 8). Se alcanzó un **frame loop headless** con PSOs, root signatures, barriers y `DrawInstanced`, pero **aún no hay `DispatchMesh`, PSOs mesh ni evidencia visual/timing real**.
 - **Chequeo obligatorio `mesh-hybrid`:** `mesh-hybrid-rs` local/`refs/` = `52e6e77` (`v0.10.9`, SYNCED); `mesh-hybrid` local/`refs/` = `ee06a9c` (`v0.10.6`, SYNCED). ABI 11 / MHMI v1 / MHPL v1 / `pso_cache` v2 sin cambios.
 
@@ -47,4 +47,4 @@ Implementar la virtualización mínima de descriptor tables para PSOs nativas: m
 
 | Fecha | Sesión | HEAD | Resultado |
 | :--- | :--- | :--- | :--- |
-| 2026-12-24 | Auditoría independiente OpenCode `deepseek-v4.1-flash` | `e7e2014` | Auditoría completa, correcciones de seguridad/UMA/ABI, verificación PASS y commit atómico firmado (sin push). |
+| 2026-12-24 | Auditoría independiente OpenCode `deepseek-v4.1-flash` | `18461f6` | Auditoría completa, correcciones de seguridad/UMA/ABI, verificación PASS y commit atómico firmado (sin push). |
