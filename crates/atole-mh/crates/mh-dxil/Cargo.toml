@@ -1,0 +1,12 @@
+[package]
+name = "mh-dxil"
+description = "Pure Rust LLVM 3.7 DXIL parser and rewriter for mesh-hybrid (Hito 1)"
+version = "0.10.8"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+mh-abi = { path = "../mh-abi" }
+
+[dev-dependencies]
+mh-d3d12-raw = { path = "../mh-d3d12-raw" }

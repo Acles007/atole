@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/atole-core",
     "crates/atole-mh",
+    "crates/atole-mh/crates/mh-abi",
+    "crates/atole-mh/crates/mh-dxil",
+    "crates/atole-mh/crates/mh-d3d12-raw",
     "crates/atole-amd-fallback",
     "crates/atole-cli",
 ]

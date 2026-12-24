@@ -1,4 +1,7 @@
-//! Core runtime configuration, UMA memory sync abstractions, and feature flags for ATOLE.
+//! Core runtime configuration, Agility SDK selection, and native mesh bridge.
+
+pub mod agility;
+pub mod mesh;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {

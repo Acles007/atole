@@ -1,0 +1,18 @@
+[package]
+name = "mh-d3d12-raw"
+description = "Raw C ABI bindings, COM vtables, GUIDs, and dynamic loader for System32\\d3d12.dll and dxcompiler.dll"
+version = "0.10.8"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

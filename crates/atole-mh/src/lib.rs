@@ -1,60 +1,74 @@
-//! Embedded Tier-0 Mesh Shader emulation bridge (target home for mesh-hybrid-rs `mh-emu`).
+//! Mesh/Amplification Shader emulation engine (`mesh-hybrid-rs`).
 //!
-//! Integrates Tier-0 Indexed routing, VRAM `TopologyCache`, and offline PSO prewarming
-//! directly inside the ATOLE workspace without external `d3d12.dll` proxy indirection.
+//! Production emulation runtime for D3D12 Mesh and Amplification Shaders on
+//! GPUs without native DirectX 12 Ultimate support:
+//! - [`track`]: `ClState` dirty-tracking and lazy restore (`flush_emu_state_if_active`)
+//! - [`stream`]: `D3D12_PIPELINE_STATE_STREAM_DESC` parser and 8-byte-aligned builder
+//! - [`logic`]: pure validation, variant selection, chunking, upload slot tokens,
+//!   and command signature parsing (up to 64 arguments)
+//! - [`cache`]: O(1) RAM caches (`mesh_registry.bin`, `pipeline_lib.bin` MHPL v1,
+//!   `pso_cache.bin` v2, stand-in blobs, RS dedup), capture sidecars, and DXIL bundles
+//! - [`root_sig`]: `space 999` root signature rewriting and canonicalization
+//! - [`engine`]: `handle_create_mesh_pipeline_state`, `handle_dispatch_mesh`,
+//!   `try_handle_execute_indirect_mesh`, `AS + MS`, `LINE`, `FAST_R16`
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeshDispatchMode {
-    /// Fast path: cached topology in VRAM + indexed draw (Tier-0 Indexed)
-    Tier0Indexed,
-    /// Dynamic path: full compute-to-VS fallback when topology is uncached
-    DynamicFallback,
-    /// Culled (e.g. far shadow cascade skipped on iGPU)
-    Skipped,
+pub mod cache;
+pub mod engine;
+pub mod logic;
+pub mod policy;
+pub mod root_sig;
+pub mod standin;
+pub mod stream;
+pub mod topo_cache;
+pub mod track;
+
+/// Emulation scratch space register set (`space 999`).
+pub const EMU_SCRATCH_SPACE: u32 = 999;
+
+/// Converter ABI expected by the emulation engine.
+pub const EMU_CONVERT_ABI: u32 = mh_abi::registry::CONVERT_ABI_CURRENT;
+
+/// `ID3D12GraphicsCommandList6::DispatchMesh` vtable slot index.
+pub const DISPATCH_MESH_SLOT: usize = mh_d3d12_raw::vtables::slots::CL_DISPATCH_MESH;
+
+/// Scratch layout offsets aligned with `mh_dxil::meta`.
+pub mod scratch {
+    pub const DRAW_ARGS_OFFSET: u64 = mh_dxil::meta::K_DRAW_ARGS_OFFSET as u64;
+    pub const TRASH_OFFSET: u64 = mh_dxil::meta::K_TRASH_OFFSET as u64;
+    pub const AS_HEADER_OFFSET: u64 = mh_dxil::meta::K_AS_HEADER_OFFSET as u64;
+    pub const AS_WORKLIST_OFFSET: u64 = mh_dxil::meta::K_AS_WORKLIST_OFFSET as u64;
+    pub const AS_PAYLOAD_POOL_OFFSET: u64 = mh_dxil::meta::K_AS_PAYLOAD_POOL_OFFSET as u64;
+    pub const AS_MAX_PAYLOAD_BYTES: usize = mh_dxil::meta::K_AS_MAX_PAYLOAD_BYTES as usize;
+    pub const MAX_COMMAND_SIGNATURE_ARGS: u32 = 64;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DispatchHint {
-    pub is_far_shadow_cascade: bool,
-    pub topology_cached: bool,
-}
-
-pub fn select_dispatch_mode(hint: DispatchHint, skip_far_shadows: bool) -> MeshDispatchMode {
-    if skip_far_shadows && hint.is_far_shadow_cascade {
-        return MeshDispatchMode::Skipped;
-    }
-    if hint.topology_cached {
-        MeshDispatchMode::Tier0Indexed
-    } else {
-        MeshDispatchMode::DynamicFallback
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_tier0_indexed_when_cached() {
-        let mode = select_dispatch_mode(
-            DispatchHint {
-                is_far_shadow_cascade: false,
-                topology_cached: true,
-            },
-            true,
-        );
-        assert_eq!(mode, MeshDispatchMode::Tier0Indexed);
-    }
-
-    #[test]
-    fn skips_far_shadow_cascades_when_enabled() {
-        let mode = select_dispatch_mode(
-            DispatchHint {
-                is_far_shadow_cascade: true,
-                topology_cached: true,
-            },
-            true,
-        );
-        assert_eq!(mode, MeshDispatchMode::Skipped);
-    }
-}
+pub use cache::{
+    init_paths as init, queue_rs_sidecar, queue_shader_sidecar, trace_cl_rs_event,
+    trace_host_root_param, trace_root_param, trace_roots_enabled, trace_roots_event,
+    trace_roots_line, write_capture_line,
+};
+pub use engine::{
+    cl_emu_active, flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
+    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
+    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
+    on_cl_reset, on_device_created, on_device_destroyed, prepare_new_compute_root_signature,
+    prepare_new_graphics_root_signature, register_command_signature,
+    restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
+    set_device_native16, try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps,
+    ExecuteIndirectOutcome, PfnQueueExecuteCommandLists,
+};
+pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
+pub use root_sig::{
+    build_host_root_signature_blob, build_root_signature_variants,
+    canonicalize_root_signature, register_root_signature, register_root_signature_ext,
+    set_root_sig_api, RootSigRewrite,
+};
+pub use stream::{AlignedStreamBuf, StreamView};
+pub use topo_cache::{
+    notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
+    register_tracked_buffer, topo_cache_enabled, topo_cache_budget_bytes, unregister_tracked_buffer,
+};
+pub use policy::{
+    select_dispatch_mode, topology_cache_budget_bytes, topology_cache_enabled, DispatchHint,
+    MeshDispatchMode,
+};
