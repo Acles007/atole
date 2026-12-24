@@ -1,0 +1,7 @@
+# The build copies these files verbatim. Their bytes are part of SHADER_PACK_SHA256.
+*.views text eol=lf
+*.interface text eol=lf
+*.cbvs text eol=lf
+*.srvs text eol=lf
+*.tsrvs text eol=lf
+*.tuavs text eol=lf
