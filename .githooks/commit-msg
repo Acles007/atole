@@ -1,56 +1,36 @@
 #!/bin/sh
-# ATOLE commit-msg hook:
-# 1) Bloquea fugas de rutas locales privadas o archivos del juego.
-# 2) Exige trazabilidad de IA (estilo VODKA) o declaracion humana explicita.
-
 MSG_FILE="$1"
 MSG_CONTENT=$(cat "$MSG_FILE")
 
-# Permitir commits de merge o revert automaticos
 case "$MSG_CONTENT" in
   "Merge "*|"Revert "*)
     exit 0
     ;;
 esac
 
-# 1. Bloquear fugas de privacidad / rutas locales
-if printf '%s
-' "$MSG_CONTENT" | grep -Eiq '(C:\Users\|C:/Users/|Documentos\|Documents\edgar|AGENTS\.local\.md|game_scarlett_master\.exe)'; then
-  echo "ERROR [atole commit-msg]: Se detecto una ruta local privada o archivo prohibido en el mensaje de commit." >&2
-  echo "Elimina rutas locales y usa 'the game' o 'the title' en prosa publica." >&2
+# 1. Bloquear rutas locales, archivos filtrados o menciones directas al titulo
+if printf '%s\n' "$MSG_CONTENT" | grep -Eiq '(C:\\Users\\|C:/Users/|E:\\|E:/|Documentos\\|Documents\\edgar|AGENTS\.local\.md|CYBERLEEK|GTA6|GTA VI|game_scarlett_master\.exe)'; then
+  echo "ERROR [atole commit-msg]: Ruta privada o referencia prohibida detectada en el commit." >&2
+  echo "Usa 'the game' o 'the title' en prosa publica y nunca incluyas rutas locales." >&2
   exit 1
 fi
 
 # 2. Permitir commit 100% humano explicito
-if printf '%s
-' "$MSG_CONTENT" | grep -Eq '^AI-Disclosure:[[:space:]]*none[[:space:]]*$'; then
+if printf '%s\n' "$MSG_CONTENT" | grep -Eq '^AI-Disclosure:[[:space:]]*none[[:space:]]*$'; then
   exit 0
 fi
 
 # 3. Validar trailers obligatorios de agente (Antigravity / OpenCode)
-HAS_HARNESS=$(printf '%s
-' "$MSG_CONTENT" | grep -Ec '^AI-Harness:[[:space:]]*(Antigravity|OpenCode|ClaudeCode|Other:[A-Za-z0-9._-]+)[[:space:]]*$')
-HAS_MODEL=$(printf '%s
-' "$MSG_CONTENT" | grep -Ec '^AI-Model:[[:space:]]*[A-Za-z0-9._:/-]+[[:space:]]*$')
-HAS_ROLE=$(printf '%s
-' "$MSG_CONTENT" | grep -Ec '^AI-Role:[[:space:]]*(implementation|review|docs|test|refactor)[[:space:]]*$')
+HAS_HARNESS=$(printf '%s\n' "$MSG_CONTENT" | grep -Ec '^AI-Harness:[[:space:]]*(Antigravity|OpenCode|ClaudeCode|Other:[A-Za-z0-9._-]+)[[:space:]]*$')
+HAS_MODEL=$(printf '%s\n' "$MSG_CONTENT" | grep -Ec '^AI-Model:[[:space:]]*[A-Za-z0-9._:/-]+[[:space:]]*$')
+HAS_ROLE=$(printf '%s\n' "$MSG_CONTENT" | grep -Ec '^AI-Role:[[:space:]]*(implementation|review|docs|test|refactor)[[:space:]]*$')
 
 if [ "$HAS_HARNESS" -lt 1 ] || [ "$HAS_MODEL" -lt 1 ] || [ "$HAS_ROLE" -lt 1 ]; then
-  echo "ERROR [atole commit-msg]: Faltan trailers obligatorios de firma de agente." >&2
-  echo "" >&2
-  echo "Agrega al final del commit (con el modelo REAL de esta sesion):" >&2
-  echo "  AI-Harness: Antigravity   (o OpenCode)" >&2
-  echo "  AI-Model: <id-real-del-modelo>" >&2
-  echo "  AI-Role: implementation   (o review | docs | test | refactor)" >&2
-  echo "" >&2
-  echo "Si este commit fue 100% humano sin IA, agrega exactamente:" >&2
-  echo "  AI-Disclosure: none" >&2
+  echo "ERROR [atole commit-msg]: Faltan trailers obligatorios (AI-Harness, AI-Model, AI-Role) o AI-Disclosure: none." >&2
   exit 1
 fi
 
-# 4. Rechazar placeholders sin rellenar
-if printf '%s
-' "$MSG_CONTENT" | grep -Eiq '^AI-Model:[[:space:]]*(<|unknown|todo|tbd|none|model)'; then
+if printf '%s\n' "$MSG_CONTENT" | grep -Eiq '^AI-Model:[[:space:]]*(<|unknown|todo|tbd|none|model)'; then
   echo "ERROR [atole commit-msg]: AI-Model contiene un placeholder invalido. Usa el ID real del modelo." >&2
   exit 1
 fi

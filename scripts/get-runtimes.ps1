@@ -1,8 +1,4 @@
-<#
-.SYNOPSIS
-    Descarga DirectX 12 Agility SDK 1.620.2 oficial desde NuGet en runtime\D3D12    y verifica los hashes SHA-256 de las DLLs extraidas.
-#>
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$AgilityVersion = "1.620.2"
 )
@@ -26,8 +22,7 @@ Invoke-WebRequest -Uri $NupkgUrl -OutFile $ZipPath
 Write-Host "[atole] Extrayendo binarios x64..." -ForegroundColor Cyan
 Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
 
-$BinSource = Join-Path $TempDir "build
-ativeind"
+$BinSource = Join-Path $TempDir "build\native\bin\x64"
 foreach ($dll in @("D3D12Core.dll", "d3d12SDKLayers.dll")) {
     $src = Join-Path $BinSource $dll
     if (Test-Path $src) {
@@ -36,7 +31,7 @@ foreach ($dll in @("D3D12Core.dll", "d3d12SDKLayers.dll")) {
         $hash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash
         Write-Host ("  OK {0} | SHA-256: {1}" -f $dll, $hash) -ForegroundColor Green
     } else {
-        Write-Warning "No se encontro $dll en $BinSource"
+        throw "No se encontro $dll en $BinSource"
     }
 }
 
