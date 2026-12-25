@@ -36,8 +36,8 @@ use mh_d3d12_raw::types::{
     D3D12ResourceDesc, D3D12ResourceFlags, D3D12ResourceStates, DXGI_FORMAT_UNKNOWN,
     D3D12_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, E_FAIL, E_INVALIDARG,
-    E_NOTIMPL, E_OUTOFMEMORY,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
 };
 use mh_d3d12_raw::vtables::{
     ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device2,
@@ -178,6 +178,20 @@ unsafe fn release_raw(ptr: *mut c_void) {
     if !vtbl.is_null() {
         // SAFETY: `vtbl` starts with `IUnknownVtbl`; Release is slot 2.
         unsafe { ((*vtbl).release)(ptr as *mut IUnknown) };
+    }
+}
+
+/// Adds one owning COM reference through `IUnknown::AddRef`.
+// SAFETY: `ptr` is null or a live COM object whose first word is its vtable.
+unsafe fn add_ref_raw(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` is a live COM object whose first word is its vtable.
+    let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
+    if !vtbl.is_null() {
+        // SAFETY: `vtbl` starts with `IUnknownVtbl`; AddRef is slot 1.
+        unsafe { ((*vtbl).add_ref)(ptr as *mut IUnknown) };
     }
 }
 
@@ -805,6 +819,47 @@ fn stream_view_has_ms(sv: &atole_mh::StreamView) -> bool {
     sv.ok && sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS).is_some()
 }
 
+/// Copies a parsed PC pipeline stream when its primitive-topology subobject
+/// carries a console-only value (19 rectangles / 32 quads) so every forwarding
+/// path (mesh and non-mesh) sees a PC topology type. Returns `None` when the
+/// stream is malformed or already PC-valid.
+fn sanitize_stream_topology(desc: *const D3D12PipelineStateStreamDesc) -> Option<Vec<u64>> {
+    if desc.is_null() {
+        return None;
+    }
+    // SAFETY: `desc` is non-null and the bridge contract guarantees its stream
+    // bytes are readable for `size_in_bytes`.
+    let sv = unsafe { atole_mh::StreamView::parse(desc) };
+    if !sv.ok {
+        return None;
+    }
+    let mut changed = false;
+    let mut words: Vec<u64> = Vec::new();
+    for it in &sv.items {
+        // SAFETY: `StreamView` validated `it.ptr..it.ptr+it.size` lies inside
+        // the live caller stream.
+        let raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) };
+        if it.typ == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY {
+            let mut sub = raw.to_vec();
+            if crate::d3d12_host::rewrite_console_topology_subobject(&mut sub) {
+                for chunk in sub.as_chunks::<8>().0 {
+                    words.push(u64::from_le_bytes(*chunk));
+                }
+                changed = true;
+                continue;
+            }
+        }
+        let (chunks, rest) = raw.as_chunks::<8>();
+        if !rest.is_empty() {
+            return None;
+        }
+        for chunk in chunks {
+            words.push(u64::from_le_bytes(*chunk));
+        }
+    }
+    changed.then_some(words)
+}
+
 /// Console stream subobject size table (`refs/vodka/crates/larp-gpu/src/pipeline.rs`
 /// `subobject`): identical to PC for kinds 0..=22, with amplification/mesh at
 /// console kinds 23/24 (PC 24/25).
@@ -888,16 +943,25 @@ pub unsafe fn handle_create_pipeline_state(
     if dev.is_null() {
         return E_INVALIDARG;
     }
+    let sanitized_words = sanitize_stream_topology(desc);
+    let stream_desc = sanitized_words
+        .as_ref()
+        .map(|words| D3D12PipelineStateStreamDesc {
+            size_in_bytes: words.len() * 8,
+            p_pipeline_state_subobject_stream: words.as_ptr() as *mut c_void,
+        });
+    let effective_desc: *const D3D12PipelineStateStreamDesc =
+        stream_desc.as_ref().map_or(desc, std::ptr::from_ref);
     let trace = std::env::var_os("ATOLE_TRACE_MESH_HOOKS").is_some_and(|v| v != "0" && !v.is_empty());
     if trace {
         logging::info(format_args!(
             "stage=pso_stream_in {}",
-            describe_console_stream(desc)
+            describe_console_stream(effective_desc)
         ));
     }
-    // SAFETY: Caller guarantees `desc` is readable when non-null; `parse`
-    // handles a null or malformed stream by returning `ok == false`.
-    let sv = unsafe { atole_mh::StreamView::parse(desc) };
+    // SAFETY: Caller guarantees `effective_desc` is readable when non-null;
+    // `parse` handles a null or malformed stream by returning `ok == false`.
+    let sv = unsafe { atole_mh::StreamView::parse(effective_desc) };
     if stream_view_has_ms(&sv) {
         let ops = device_ops_for(dev);
         // SAFETY: `dev` is a live device, `sv` keeps the caller stream alive,
@@ -943,7 +1007,7 @@ pub unsafe fn handle_create_pipeline_state(
         return E_FAIL;
     };
     // SAFETY: Non-mesh stream forwarded unchanged to the unhooked original.
-    let hr = unsafe { orig(dev, desc, riid, out) };
+    let hr = unsafe { orig(dev, effective_desc, riid, out) };
     let trace = std::env::var_os("ATOLE_TRACE_MESH_HOOKS").is_some_and(|v| v != "0" && !v.is_empty());
     if hr < 0 || trace {
         logging::warn(format_args!(
@@ -1251,6 +1315,29 @@ pub fn make_cl_ops(pc_list: *mut c_void) -> EmuClOps {
 struct TitleVaBacking {
     host_gpu_va: u64,
     size: u64,
+    /// Host PC `ID3D12Resource*` stored as `usize` so the registry stays
+    /// `Send + Sync` for the process-global map.
+    resource: usize,
+    desc: D3D12ResourceDesc,
+}
+
+/// Read-only snapshot of a title virtual-address backing for descriptor
+/// translation. `resource` is the live host PC `ID3D12Resource*` (retained by
+/// the runtime without wrappers for now); `title_va` is the base address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleVaBackingInfo {
+    pub title_va: u64,
+    pub size: u64,
+    pub resource: *mut c_void,
+    pub host_gpu_va: u64,
+    pub dimension: u32,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub layout: u32,
+    pub flags: u32,
 }
 
 fn title_va_map() -> &'static std::sync::RwLock<std::collections::BTreeMap<u64, TitleVaBacking>> {
@@ -1260,16 +1347,71 @@ fn title_va_map() -> &'static std::sync::RwLock<std::collections::BTreeMap<u64, 
     M.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
 }
 
+/// Pure registry insertion shared by `register_title_va_backing` and tests.
+fn insert_title_va_backing_into(
+    map: &mut std::collections::BTreeMap<u64, TitleVaBacking>,
+    title_va: u64,
+    size: u64,
+    resource: *mut c_void,
+    host_gpu_va: u64,
+    desc: &D3D12ResourceDesc,
+) {
+    if title_va == 0 || resource.is_null() {
+        return;
+    }
+    map.insert(
+        title_va,
+        TitleVaBacking {
+            host_gpu_va,
+            size,
+            resource: resource as usize,
+            desc: *desc,
+        },
+    );
+}
+
+/// Pure registry lookup for the backing covering `va`, shared with tests.
+fn title_va_backing_info_from(
+    map: &std::collections::BTreeMap<u64, TitleVaBacking>,
+    va: u64,
+) -> Option<TitleVaBackingInfo> {
+    if va == 0 {
+        return None;
+    }
+    let (&base, entry) = map.range(..=va).next_back()?;
+    let offset = va.checked_sub(base)?;
+    if offset >= entry.size {
+        return None;
+    }
+    Some(TitleVaBackingInfo {
+        title_va: base,
+        size: entry.size,
+        resource: entry.resource as *mut c_void,
+        host_gpu_va: entry.host_gpu_va,
+        dimension: entry.desc.dimension,
+        width: entry.desc.width,
+        height: entry.desc.height,
+        depth_or_array_size: entry.desc.depth_or_array_size,
+        mip_levels: entry.desc.mip_levels,
+        format: entry.desc.format,
+        layout: entry.desc.layout,
+        flags: entry.desc.flags,
+    })
+}
+
 /// Records that `resource` backs the title virtual range starting at
 /// `title_va` with `size` bytes. Used to translate title GPU addresses in
-/// root views to the host resource's GPU virtual address.
+/// root views to the host resource's GPU virtual address and, for descriptor
+/// translation, to recover the host resource and its description even when
+/// `gpu_va == 0` (textures). The registry keeps its own owning COM reference
+/// so later placed-view creation cannot observe a released resource.
 /// # Safety
-/// `resource` must be a live `ID3D12Resource*`; it is retained by the caller.
+/// `resource` must be null or a live `ID3D12Resource*`.
 pub unsafe fn register_title_va_backing(
     title_va: u64,
     size: u64,
     resource: *mut c_void,
-    _desc: &mh_d3d12_raw::types::D3D12ResourceDesc,
+    desc: &mh_d3d12_raw::types::D3D12ResourceDesc,
 ) {
     if title_va == 0 || resource.is_null() {
         return;
@@ -1277,19 +1419,43 @@ pub unsafe fn register_title_va_backing(
     // SAFETY: caller guarantees `resource` is a live ID3D12Resource.
     let gpu_va = unsafe {
         let vtbl = *(resource as *const *const usize);
+        if vtbl.is_null() {
+            return;
+        }
         let get_va: unsafe extern "system" fn(*mut c_void) -> u64 =
             std::mem::transmute(*vtbl.add(11));
         get_va(resource)
     };
-    if let Ok(mut map) = title_va_map().write() {
-        map.insert(
-            title_va,
-            TitleVaBacking {
-                host_gpu_va: gpu_va,
-                size,
-            },
-        );
+    // SAFETY: keeps one owning reference for the registry entry.
+    unsafe { add_ref_raw(resource) };
+    let previous = {
+        let Ok(mut map) = title_va_map().write() else {
+            // SAFETY: undo the reference added above if the lock is poisoned.
+            unsafe { release_raw(resource) };
+            return;
+        };
+        let previous = map.get(&title_va).map(|entry| entry.resource);
+        insert_title_va_backing_into(&mut map, title_va, size, resource, gpu_va, desc);
+        previous
+    };
+    if let Some(old) = previous {
+        // The replaced entry owned one reference from registration; releasing
+        // it also balances the re-registration of the same resource pointer.
+        // SAFETY: `old` was a live resource registered earlier.
+        unsafe { release_raw(old as *mut c_void) };
     }
+}
+
+/// Looks up the host resource backing a title virtual address. The returned
+/// `resource` carries one owning reference that the caller must release (for
+/// example with `IUnknown::Release`) after using it.
+pub fn title_va_backing(va: u64) -> Option<TitleVaBackingInfo> {
+    let map = title_va_map().read().ok()?;
+    let info = title_va_backing_info_from(&map, va)?;
+    // SAFETY: the entry owns a live resource reference while the read lock is
+    // held; add_ref keeps it alive after the lock is released.
+    unsafe { add_ref_raw(info.resource) };
+    Some(info)
 }
 
 /// Translates a title GPU virtual address to the host resource GPU VA when a
@@ -1806,5 +1972,69 @@ mod tests {
         assert_eq!(cl_stage_flags(cl), (true, true));
         atole_mh::track::on_cmd_destroyed(cl as usize);
         assert_eq!(cl_stage_flags(cl), (false, false));
+    }
+
+    #[test]
+    fn title_va_backing_registry_keeps_texture_without_gpu_va() {
+        let mut map = std::collections::BTreeMap::new();
+        let desc = D3D12ResourceDesc {
+            dimension: 3,
+            width: 2048,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 65,
+            layout: 1,
+            flags: 0,
+            ..Default::default()
+        };
+        let resource = 0x1234_5678usize as *mut c_void;
+        insert_title_va_backing_into(&mut map, 0x1_0000_0000, 2048, resource, 0, &desc);
+        let info = title_va_backing_info_from(&map, 0x1_0000_0010).expect("covering backing");
+        assert_eq!(info.title_va, 0x1_0000_0000);
+        assert_eq!(info.resource, resource);
+        assert_eq!(info.host_gpu_va, 0);
+        assert_eq!(info.size, 2048);
+        assert_eq!((info.dimension, info.width, info.height), (3, 2048, 2048));
+        assert_eq!(
+            (info.format, info.mip_levels, info.depth_or_array_size),
+            (65, 1, 1)
+        );
+        assert!(title_va_backing_info_from(&map, 0x1_0000_0000 + 2048).is_none());
+        assert!(title_va_backing_info_from(&map, 0).is_none());
+
+        // Zero base and null resource are rejected; overwriting updates fields.
+        insert_title_va_backing_into(&mut map, 0, 2048, resource, 0, &desc);
+        insert_title_va_backing_into(&mut map, 0x1_0000_0000, 2048, ptr::null_mut(), 0, &desc);
+        assert_eq!(map.len(), 1);
+        let replacement = 0x9abc_usize as *mut c_void;
+        insert_title_va_backing_into(&mut map, 0x1_0000_0000, 4096, replacement, 0, &desc);
+        let updated = title_va_backing_info_from(&map, 0x1_0000_0f00).expect("updated backing");
+        assert_eq!(updated.resource, replacement);
+        assert_eq!(updated.size, 4096);
+    }
+
+    #[test]
+    fn stream_topology_sanitizer_rewrites_console_subobject_14() {
+        let console_word = u64::from_le_bytes([14, 0, 0, 0, 19, 0, 0, 0]);
+        let mut words: Vec<u64> = vec![console_word, 0, 0];
+        let desc = D3D12PipelineStateStreamDesc {
+            size_in_bytes: words.len() * 8,
+            p_pipeline_state_subobject_stream: words.as_mut_ptr().cast(),
+        };
+        let rewritten = sanitize_stream_topology(&desc).expect("rewritten stream");
+        assert_eq!(rewritten.len(), 3);
+        assert_eq!(rewritten[0], u64::from_le_bytes([14, 0, 0, 0, 3, 0, 0, 0]));
+        assert_eq!(rewritten[1], 0);
+        assert_eq!(rewritten[2], 0);
+
+        let pc_word = u64::from_le_bytes([14, 0, 0, 0, 3, 0, 0, 0]);
+        let mut pc_words: Vec<u64> = vec![pc_word, 0, 0];
+        let pc_desc = D3D12PipelineStateStreamDesc {
+            size_in_bytes: pc_words.len() * 8,
+            p_pipeline_state_subobject_stream: pc_words.as_mut_ptr().cast(),
+        };
+        assert!(sanitize_stream_topology(&pc_desc).is_none());
+        assert!(sanitize_stream_topology(ptr::null()).is_none());
     }
 }

@@ -68,7 +68,151 @@ struct HeapRecord {
     title_start: u64,
     title_end: u64,
     pc_cpu_start: u64,
+    pc_gpu_start: u64,
     step: u64,
+    count: u32,
+    kind: u32,
+}
+
+/// Result of translating a title GPU (or misused CPU/placement) descriptor
+/// handle into the real PC heap's shader-visible GPU handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuHandleTranslation {
+    /// PC GPU descriptor handle of the translated slot (`pc_gpu_start +
+    /// base_slot * step`).
+    pub host_gpu: u64,
+    /// Descriptor slot index inside the heap.
+    pub base_slot: u32,
+    /// Heap type: 0 = CBV/SRV/UAV views (32-byte slots), 1 = samplers
+    /// (16-byte slots).
+    pub kind: u32,
+    pub step: u64,
+    pub heap_count: u32,
+    pub pc_cpu_start: u64,
+    pub pc_gpu_start: u64,
+}
+
+fn translate_gpu_in(record: &HeapRecord, handle: u64) -> Option<GpuHandleTranslation> {
+    if handle == 0 || record.step == 0 || record.pc_gpu_start == 0 || record.count == 0 {
+        return None;
+    }
+    let span = record.step.checked_mul(u64::from(record.count))?;
+    let make = |index: u32, host_gpu: u64| {
+        (index < record.count).then_some(GpuHandleTranslation {
+            host_gpu,
+            base_slot: index,
+            kind: record.kind,
+            step: record.step,
+            heap_count: record.count,
+            pc_cpu_start: record.pc_cpu_start,
+            pc_gpu_start: record.pc_gpu_start,
+        })
+    };
+    // 1. Handles already in the real PC heap's GPU descriptor range.
+    if handle >= record.pc_gpu_start && handle < record.pc_gpu_start.saturating_add(span) {
+        let offset = handle - record.pc_gpu_start;
+        if !offset.is_multiple_of(record.step) {
+            return None;
+        }
+        let index = u32::try_from(offset / record.step).ok()?;
+        return make(index, handle);
+    }
+    // 2. Handles in the title's placement address range (the title can use
+    // its own placement address as a GPU handle for the same slots).
+    if handle >= record.title_start && handle < record.title_end {
+        let offset = handle.checked_sub(record.title_start)?;
+        if !offset.is_multiple_of(record.step) {
+            return None;
+        }
+        let index = u32::try_from(offset / record.step).ok()?;
+        let host_gpu = record.pc_gpu_start.checked_add(offset)?;
+        return make(index, host_gpu);
+    }
+    // 3. Handles in the PC heap's CPU range (some paths hand back the CPU
+    // base where a GPU handle is expected).
+    if handle >= record.pc_cpu_start && handle < record.pc_cpu_start.saturating_add(span) {
+        let offset = handle.checked_sub(record.pc_cpu_start)?;
+        if !offset.is_multiple_of(record.step) {
+            return None;
+        }
+        let index = u32::try_from(offset / record.step).ok()?;
+        let host_gpu = record.pc_gpu_start.checked_add(offset)?;
+        return make(index, host_gpu);
+    }
+    None
+}
+
+/// Translates a title GPU descriptor handle into the real PC heap's
+/// shader-visible GPU handle and slot information, covering the PC GPU range,
+/// the title placement range and the PC CPU range.
+pub fn translate_gpu_handle(handle: u64) -> Option<GpuHandleTranslation> {
+    if handle == 0 {
+        return None;
+    }
+    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_ref()?;
+    map.values()
+        .find_map(|record| translate_gpu_in(record, handle))
+}
+
+/// Like [`translate_cpu_handle`], but returns `None` when `handle` does not
+/// belong to any registered heap (so callers can fail closed instead of
+/// writing to an arbitrary title address).
+pub fn translate_cpu_handle_checked(handle: u64) -> Option<u64> {
+    if handle == 0 {
+        return None;
+    }
+    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_ref()?;
+    for record in map.values() {
+        if record.step == 0 {
+            continue;
+        }
+        let span = record.step.saturating_mul(u64::from(record.count.max(1)));
+        if record.title_start != record.pc_cpu_start
+            && handle >= record.title_start
+            && handle < record.title_end
+        {
+            return Some(
+                record
+                    .pc_cpu_start
+                    .wrapping_add(handle - record.title_start),
+            );
+        }
+        if handle >= record.pc_cpu_start && handle < record.pc_cpu_start.saturating_add(span) {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// True when `handle` lies in a live PC descriptor heap's CPU handle range.
+/// Uses the heap's descriptor kind when the recorded increment is unexpected.
+pub fn is_valid_pc_cpu_handle(handle: u64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else {
+        return false;
+    };
+    for record in map.values() {
+        let effective_step = match record.step {
+            16 | 32 => record.step,
+            _ => {
+                if record.kind == 1 {
+                    16
+                } else {
+                    32
+                }
+            }
+        };
+        let span = effective_step.saturating_mul(u64::from(record.count.max(1)));
+        if handle >= record.pc_cpu_start && handle < record.pc_cpu_start.saturating_add(span) {
+            return (handle - record.pc_cpu_start).is_multiple_of(effective_step);
+        }
+    }
+    false
 }
 
 fn registry() -> &'static Mutex<Option<std::collections::HashMap<usize, HeapRecord>>> {
@@ -426,12 +570,48 @@ pub unsafe fn create_descriptor_heap(
             title_start,
             title_end,
             pc_cpu_start,
+            pc_gpu_start: pc_gpu.ptr,
             step,
+            count: d.num_descriptors,
+            kind: d.typ,
         },
     );
     // SAFETY: out writable per contract.
     unsafe { *out = ptr.cast::<c_void>() };
     S_OK
+}
+
+/// Compact text of registered heap ranges for first-time diagnostics (never
+/// includes local paths or private data).
+pub fn describe_heap_ranges() -> String {
+    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else {
+        return "none".to_owned();
+    };
+    let mut out = String::new();
+    for record in map.values().take(4) {
+        if !out.is_empty() {
+            out.push(';');
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "kind={} count={} step={} title=0x{:x}..0x{:x} pc_cpu=0x{:x} pc_gpu=0x{:x}",
+                record.kind,
+                record.count,
+                record.step,
+                record.title_start,
+                record.title_end,
+                record.pc_cpu_start,
+                record.pc_gpu_start
+            ),
+        );
+    }
+    if out.is_empty() {
+        "none".to_owned()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -450,7 +630,10 @@ mod tests {
                 title_start,
                 title_end: title_start + 64 * 32,
                 pc_cpu_start,
+                pc_gpu_start: 0x5000_0000,
                 step: 32,
+                count: 64,
+                kind: 0,
             },
         );
         assert_eq!(translate_cpu_handle(title_start), pc_cpu_start);
@@ -463,9 +646,55 @@ mod tests {
             title_start + 64 * 32
         );
         assert_eq!(translate_cpu_handle(0), 0);
+        assert_eq!(
+            translate_cpu_handle_checked(title_start + 5 * 32),
+            Some(pc_cpu_start + 5 * 32)
+        );
+        assert_eq!(translate_cpu_handle_checked(0x1234), None);
         assert_eq!(resolve_pc_heap(key as *mut c_void) as usize, 0x3000_0000);
+
+        let gpu = translate_gpu_handle(0x5000_0000 + 7 * 32).expect("pc gpu range");
+        assert_eq!(gpu.base_slot, 7);
+        assert_eq!(gpu.kind, 0);
+        assert_eq!(gpu.host_gpu, 0x5000_0000 + 7 * 32);
+        let placed = translate_gpu_handle(title_start + 9 * 32).expect("placement range");
+        assert_eq!(placed.base_slot, 9);
+        assert_eq!(placed.host_gpu, 0x5000_0000 + 9 * 32);
+        let cpu = translate_gpu_handle(pc_cpu_start + 11 * 32).expect("pc cpu range");
+        assert_eq!(cpu.base_slot, 11);
+        assert_eq!(cpu.host_gpu, 0x5000_0000 + 11 * 32);
+        assert!(translate_gpu_handle(0x5000_0000 + 64 * 32).is_none());
+        assert!(translate_gpu_handle(0x1234).is_none());
+
         unregister(key);
         assert_eq!(translate_cpu_handle(title_start), title_start);
+        assert!(translate_gpu_handle(0x5000_0000).is_none());
+    }
+
+    #[test]
+    fn gpu_handle_translation_reports_sampler_heap_kind_and_slot() {
+        let record = HeapRecord {
+            pc_heap: 0x3000_0000,
+            title_start: 0x4000_0000,
+            title_end: 0x4000_0000 + 128 * 16,
+            pc_cpu_start: 0x2200_0000,
+            pc_gpu_start: 0x7000_0000,
+            step: 16,
+            count: 128,
+            kind: 1,
+        };
+        let gpu = translate_gpu_in(&record, 0x7000_0000 + 3 * 16).expect("sampler gpu");
+        assert_eq!((gpu.kind, gpu.base_slot, gpu.step), (1, 3, 16));
+        assert_eq!(gpu.host_gpu, 0x7000_0000 + 3 * 16);
+        let placed = translate_gpu_in(&record, 0x4000_0000 + 5 * 16).expect("sampler placed");
+        assert_eq!(
+            (placed.kind, placed.base_slot, placed.host_gpu),
+            (1, 5, 0x7000_0000 + 5 * 16)
+        );
+        let cpu = translate_gpu_in(&record, 0x2200_0000 + 6 * 16).expect("sampler cpu");
+        assert_eq!((cpu.kind, cpu.base_slot), (1, 6));
+        assert!(translate_gpu_in(&record, 0x7000_0000 + 128 * 16).is_none());
+        assert!(translate_gpu_in(&record, 0x7000_0000 + 3).is_none());
     }
 
     #[test]

@@ -35,10 +35,14 @@ console shader bytes, `stage` code vertex=0/pixel=1/compute=2/mesh=3,
 - every `larp_shader::SWITCHES` environment value (unset vs set);
 - effective `larp_shader::emit::shader_opt()` mask;
 - host wave-32 retry capability (`host_wave32_supported`), encoded only when true so a
-  32-lane-capable host never shares keys with a wave64-native host. The
-  translator version bump to `+wave32cap1` means entries written by the
-  previous `+miss1` build require one safe re-warm (they miss and are
-  retranslated); afterwards wave64-native keys stay stable across hosts;
+  32-lane-capable host never shares keys with a wave64-native host, and
+  `wave32_replacements=refuse` on wave64-only hosts. The translator version
+  bump to `+wave32cap1` means entries written by the previous `+miss1` build
+  require one safe re-warm (they miss and are retranslated); the refusal
+  token (Hito 4A) is part of the digest for every wave64-only host, so older
+  wave64-native entries also miss once and re-translate (those that embedded
+  wave32-only replacements now keep the translator's wave64 path); afterwards
+  wave64-native keys stay stable across hosts;
 - `Replacements::identity()` digest (or `none` when unavailable).
 
 The cache file is `atole_shaders.bin` in the configured cache directory

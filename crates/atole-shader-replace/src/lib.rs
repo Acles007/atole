@@ -93,6 +93,67 @@ pub enum ApplyOutcome {
     NotPresent,
 }
 
+/// Wave lane size a DXIL container's `PSV0` requires from the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaveRequirement {
+    /// `PSV0` is absent or asks for no specific wave size.
+    Unspecified,
+    /// `PSV0` requires 32-lane waves (for example a `[WaveSize(32)]` file).
+    Wave32,
+    /// `PSV0` requires 64-lane waves.
+    Wave64,
+}
+
+/// Reason returned by [`Replacements::apply`] when a wave32-only replacement
+/// is selected on a host that cannot run 32-lane waves.
+pub const WAVE32_UNSUPPORTED_REASON: &str = "wave32-only replacement on a wave64 host";
+
+/// Reads the wave size requirement from a replacement container's `PSV0`
+/// runtime info (`WaveSizeMin`/`WaveSizeMax` at byte offsets 16/20 of the
+/// runtime info payload). Malformed containers report
+/// [`WaveRequirement::Unspecified`] and never panic.
+pub fn replacement_wave_requirement(bytes: &[u8]) -> WaveRequirement {
+    let Ok(container) = Container::parse(bytes) else {
+        return WaveRequirement::Unspecified;
+    };
+    let Some(part) = container.part(FourCC::PSV0) else {
+        return WaveRequirement::Unspecified;
+    };
+    let psv = part.data;
+    let Some(size_bytes) = psv.get(0..4) else {
+        return WaveRequirement::Unspecified;
+    };
+    let info_size = u32::from_le_bytes(size_bytes.try_into().expect("4 bytes")) as usize;
+    // The wave fields occupy bytes 16..24 of the runtime info.
+    if info_size < 24 {
+        return WaveRequirement::Unspecified;
+    }
+    let Some(info_end) = 4usize.checked_add(info_size) else {
+        return WaveRequirement::Unspecified;
+    };
+    if info_end > psv.len() {
+        return WaveRequirement::Unspecified;
+    }
+    let info = &psv[4..info_end];
+    let min = u32::from_le_bytes([info[16], info[17], info[18], info[19]]);
+    let max = u32::from_le_bytes([info[20], info[21], info[22], info[23]]);
+    if min == 32 || max == 32 {
+        WaveRequirement::Wave32
+    } else if min == 64 || max == 64 {
+        WaveRequirement::Wave64
+    } else {
+        WaveRequirement::Unspecified
+    }
+}
+
+/// Whether a replacement whose selected bytes are `bytes` may run on a host
+/// with the given wave32 capability. Wave32-only NVIDIA-semantics
+/// replacements are refused on wave64-only hosts so the translator's own
+/// wave64-compatible translation stays in use.
+fn replacement_allowed_on_host(bytes: &[u8], wave32_supported: bool) -> bool {
+    wave32_supported || replacement_wave_requirement(bytes) != WaveRequirement::Wave32
+}
+
 /// Counters maintained per [`Replacements`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReplaceCounts {
@@ -826,6 +887,10 @@ impl Replacements {
                 Some(m) => (m.path.as_path(), &m.bytes, m.digest_set, &m.bindings, &[], false),
                 None => (file.path.as_path(), &file.bytes, file.digest_set, &file.bindings, &file.views, file.heap),
             };
+        if !replacement_allowed_on_host(bytes, larp_shader::emit::host_wave32_supported()) {
+            self.refused.fetch_add(1, Relaxed);
+            return ApplyOutcome::Refused(WAVE32_UNSUPPORTED_REASON.to_owned());
+        }
         let mut with = match with_views(host, views) {
             Ok(with) => with,
             Err(why) => {
@@ -2213,6 +2278,98 @@ mod tests {
         let reps = empty_replacements(HashMap::from([(key, file)]));
         assert!(reps.without_translation(hash, "compute", &native, &opts).is_none());
         assert_eq!(reps.counts().refused, 1);
+    }
+
+    fn synthetic_psv0_wave(min: u32, max: u32) -> Vec<u8> {
+        let mut psv = Vec::new();
+        psv.extend(48u32.to_le_bytes());
+        let mut info = [0u8; 48];
+        info[16..20].copy_from_slice(&min.to_le_bytes());
+        info[20..24].copy_from_slice(&max.to_le_bytes());
+        psv.extend(info);
+        psv
+    }
+
+    fn synthetic_dxbc_with_psv0(psv: &[u8]) -> Vec<u8> {
+        let part_offset = 0x24usize;
+        let total = part_offset + 8 + psv.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend(b"DXBC");
+        out.extend([0u8; 16]);
+        out.extend(1u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend((total as u32).to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend((part_offset as u32).to_le_bytes());
+        out.extend(b"PSV0");
+        out.extend((psv.len() as u32).to_le_bytes());
+        out.extend(psv);
+        out
+    }
+
+    #[test]
+    fn wave_requirement_reads_psv0_and_refuses_wave32_on_wave64_hosts() {
+        let wave32 = synthetic_dxbc_with_psv0(&synthetic_psv0_wave(32, 32));
+        let wave64 = synthetic_dxbc_with_psv0(&synthetic_psv0_wave(64, 64));
+        let unconstrained = synthetic_dxbc_with_psv0(&synthetic_psv0_wave(0, u32::MAX));
+        assert_eq!(
+            replacement_wave_requirement(&wave32),
+            WaveRequirement::Wave32
+        );
+        assert_eq!(
+            replacement_wave_requirement(&wave64),
+            WaveRequirement::Wave64
+        );
+        assert_eq!(
+            replacement_wave_requirement(&unconstrained),
+            WaveRequirement::Unspecified
+        );
+        for malformed in [
+            Vec::new(),
+            b"DXBC".to_vec(),
+            synthetic_dxbc_with_psv0(&[]),
+            synthetic_dxbc_with_psv0(&[4, 0, 0, 0]),
+            synthetic_dxbc_with_psv0(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(
+                replacement_wave_requirement(&malformed),
+                WaveRequirement::Unspecified
+            );
+        }
+        assert!(!replacement_allowed_on_host(&wave32, false));
+        assert!(replacement_allowed_on_host(&wave32, true));
+        assert!(replacement_allowed_on_host(&unconstrained, false));
+        assert!(replacement_allowed_on_host(&wave64, false));
+
+        // A wave32-only replacement is refused on a wave64-only host and left
+        // untouched so the translator's translation stays in use; a host with
+        // wave32 lanes can apply it.
+        let key = (ReplacementHash(3), "compute");
+        let mut file = test_file(0);
+        file.path = PathBuf::from("0000000000000003.compute.dxil");
+        file.bytes = wave32.clone();
+        let reps = empty_replacements(HashMap::from([(key, file)]));
+        let opts = ApplyOptions::default();
+        let mut host = empty_host();
+        let previous = larp_shader::emit::host_wave32_supported();
+        larp_shader::emit::set_host_wave32_supported(false);
+        assert_eq!(
+            reps.apply("0000000000000003", "compute", &mut host, &opts),
+            ApplyOutcome::Refused(WAVE32_UNSUPPORTED_REASON.to_owned())
+        );
+        assert!(host.dxil.is_empty());
+        assert_eq!(reps.counts().refused, 1);
+        assert_eq!(reps.counts().replaced, 0);
+        larp_shader::emit::set_host_wave32_supported(true);
+        assert_eq!(
+            reps.apply("0000000000000003", "compute", &mut host, &opts),
+            ApplyOutcome::Replaced {
+                path: PathBuf::from("0000000000000003.compute.dxil"),
+                miss: false,
+            }
+        );
+        assert_eq!(host.dxil, wave32);
+        larp_shader::emit::set_host_wave32_supported(previous);
     }
 
     #[test]

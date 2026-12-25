@@ -441,11 +441,13 @@ unsafe extern "system" fn desc(this: *mut c_void, out: *mut QueueDesc) {
     unsafe { out.write(value) };
 }
 
-/// Slot 30 (older) / 32 (newer): headless present is a no-op success.
+/// Slot 30 (older) / 32 (newer): real swap-chain present via
+/// [`crate::presenter`]. The first call is logged once; the trace switch
+/// keeps the original `stage=trace_queue op=present` line.
 unsafe extern "system" fn present(
-    _this: *mut c_void,
-    _planes: u32,
-    _plane_parameters: *const c_void,
+    this: *mut c_void,
+    planes: u32,
+    plane_parameters: *const c_void,
     _parameters: *const c_void,
 ) -> HRESULT {
     static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -463,7 +465,8 @@ unsafe extern "system" fn present(
             }
         });
         logging::info(format_args!(
-            "stage=console_queue_present noop_headless tid={} tls_block=0x{:x} tls_var12a8=0x{:x} vtable=0x{:x}",
+            "stage=console_queue_present real_swapchain tid={} tls_block=0x{:x} tls_var12a8=0x{:x} vtable=0x{:x}",
+            // SAFETY: GetCurrentThreadId has no preconditions.
             unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
             tls.0,
             tls.1,
@@ -473,7 +476,19 @@ unsafe extern "system" fn present(
     if trace_on() {
         logging::info(format_args!("stage=trace_queue op=present"));
     }
-    S_OK
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if this.is_null() {
+            return S_OK;
+        }
+        // SAFETY: `this` is our live boxed ConsoleQueue while the title holds
+        // a reference and calls its Present slot.
+        let object = unsafe { &*(this as *const ConsoleQueue) };
+        crate::presenter::present(object.pc_queue, planes, plane_parameters)
+    }));
+    result.unwrap_or_else(|_| {
+        logging::error(format_args!("stage=console_queue_panic method=present"));
+        S_OK
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +526,17 @@ unsafe fn execute_lists_inner(this: *mut c_void, num: u32, lists: *const *mut c_
     // Map console list pointers to their underlying PC command-list pointers
     // and let the in-process bridge run the submission (atole-mh hot path).
     let mapped = crate::console_list::map_lists_to_pc(lists, num);
+    if trace_on() {
+        // SAFETY: `lists` is non-null with `num > 0` (checked above) and
+        // `map_lists_to_pc` returns exactly `num` entries.
+        let raw = unsafe { std::slice::from_raw_parts(lists, num as usize) };
+        for (i, (&console, &pc)) in raw.iter().zip(mapped.iter()).enumerate().take(4) {
+            logging::info(format_args!(
+                "stage=trace_queue op=execute_list idx={i} console=0x{:x} pc=0x{:x}",
+                console as usize, pc as usize
+            ));
+        }
+    }
     crate::mh_bridge::handle_execute_command_lists(pc_queue, num, mapped.as_ptr(), orig);
 }
 
@@ -949,7 +975,7 @@ unsafe fn release_pc_object(object: *mut c_void) {
 /// submitted work, using one shared PC fence. Called from the console
 /// headless `WaitFrame` so the title can safely reset and reuse its command
 /// lists (the PC debug layer otherwise reports COMMAND_LIST_SYNC).
-pub(crate) fn wait_all_queues_idle() {
+pub(crate) fn wait_all_queues_idle() -> bool {
     static SYNC_FENCE: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
     static SIGNAL_VALUE: AtomicU64 = AtomicU64::new(1);
 
@@ -962,7 +988,7 @@ pub(crate) fn wait_all_queues_idle() {
             .collect()
     });
     if queues.is_empty() {
-        return;
+        return false;
     }
     let mut guard = SYNC_FENCE
         .get_or_init(|| Mutex::new(None))
@@ -973,7 +999,7 @@ pub(crate) fn wait_all_queues_idle() {
         // SAFETY: `first_queue` is a live PC queue held by `queues`; slot 7
         // is ID3D12DeviceChild::GetDevice.
         let Some(get_device_entry) = (unsafe { pc_slot(first_queue, PC_SLOT_GET_DEVICE) }) else {
-            return;
+            return false;
         };
         // SAFETY: PC slot 7 is ID3D12DeviceChild::GetDevice(REFIID, void**).
         let get_device: unsafe extern "system" fn(
@@ -992,14 +1018,14 @@ pub(crate) fn wait_all_queues_idle() {
         } < 0
             || device.is_null()
         {
-            return;
+            return false;
         }
         // SAFETY: `device` is a live device returned by GetDevice; slot 36 is
         // ID3D12Device::CreateFence.
         let Some(create_fence_entry) = (unsafe { pc_slot(device, 36) }) else {
             // GetDevice returned an owning reference; never leak it.
             unsafe { release_pc_object(device) };
-            return;
+            return false;
         };
         // SAFETY: PC device slot 36 is ID3D12Device::CreateFence.
         let create_fence: unsafe extern "system" fn(
@@ -1026,25 +1052,27 @@ pub(crate) fn wait_all_queues_idle() {
         unsafe { release_pc_object(device) };
         if create_hr < 0 || fence_wrapper.is_null() {
             logging::warn(format_args!("stage=queue_idle_fence_failed"));
-            return;
+            return false;
         }
         let pc_fence = unsafe { crate::console_fence::resolve_pc_fence(fence_wrapper) };
         if pc_fence.is_null() {
-            return;
+            return false;
         }
         *guard = Some(pc_fence as usize);
     }
     let fence = guard.expect("sync fence set above") as *mut c_void;
     let Some(get_completed_entry) = (unsafe { pc_slot(fence, 8) }) else {
-        return;
+        return false;
     };
     let get_completed: unsafe extern "system" fn(*mut c_void) -> u64 =
         // SAFETY: ID3D12Fence slot 8 is GetCompletedValue -> UINT64.
         unsafe { std::mem::transmute(get_completed_entry) };
     let mut timed_out = false;
+    let mut all_signaled = true;
     for queue in &queues {
         let pc_queue = queue.as_ptr();
         let Some(signal_entry) = (unsafe { pc_slot(pc_queue, PC_SLOT_SIGNAL) }) else {
+            all_signaled = false;
             continue;
         };
         // SAFETY: PC queue slot 14 is Signal(ID3D12Fence*, UINT64).
@@ -1052,7 +1080,9 @@ pub(crate) fn wait_all_queues_idle() {
             unsafe { std::mem::transmute(signal_entry) };
         let value = SIGNAL_VALUE.fetch_add(1, Ordering::AcqRel);
         // SAFETY: `pc_queue` and `fence` are live COM objects.
-        if unsafe { signal(pc_queue, fence, value) } < 0 {
+        let hr = unsafe { signal(pc_queue, fence, value) };
+        if hr < 0 {
+            all_signaled = false;
             continue;
         }
         let started = Instant::now();
@@ -1072,6 +1102,7 @@ pub(crate) fn wait_all_queues_idle() {
     if timed_out {
         logging::warn(format_args!("stage=queue_idle_wait_timed_out"));
     }
+    all_signaled && !timed_out
 }
 
 /// If `ptr` is a live console queue wrapper, returns its underlying PC queue

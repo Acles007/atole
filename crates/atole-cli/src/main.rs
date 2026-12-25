@@ -6,6 +6,7 @@ use atole_core::agility::{self, AGILITY_SDK_RELEASE, AGILITY_SDK_VERSION};
 use atole_core::boot::{self, BootProbeOptions, BOOT_LOG_ENV};
 use atole_core::gpu::{self, HostGpuProbe};
 use atole_core::mesh::{resolve_game_dir, DispatchHint, MeshBridge};
+use atole_core::presenter::{parse_frame_list, DUMP_FRAME_ENV};
 use atole_core::{amd_policy_summary, gpu_caps_summary, RuntimeConfig};
 
 struct CliArgs {
@@ -15,6 +16,17 @@ struct CliArgs {
     boot_child: bool,
     validate_dxil: bool,
     timeout_secs: u64,
+    dump_frame_on_present: Option<String>,
+}
+
+fn parse_dump_frames_arg(raw: &str) -> Result<String, String> {
+    let frames =
+        parse_frame_list(raw).map_err(|error| format!("--dump-frame-on-present: {error}"))?;
+    Ok(frames
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(","))
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -25,6 +37,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut boot_child = false;
     let mut validate_dxil = false;
     let mut timeout_secs = 20u64;
+    let mut dump_frame_on_present = None;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
         if text == "--smoke" {
@@ -35,6 +48,13 @@ fn parse_args() -> Result<CliArgs, String> {
             boot_child = true;
         } else if text == "--validate-dxil" {
             validate_dxil = true;
+        } else if text == "--dump-frame-on-present" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--dump-frame-on-present requires a frame number".to_owned())?;
+            dump_frame_on_present = Some(parse_dump_frames_arg(&value.to_string_lossy())?);
+        } else if let Some(value) = text.strip_prefix("--dump-frame-on-present=") {
+            dump_frame_on_present = Some(parse_dump_frames_arg(value)?);
         } else if text == "--timeout-secs" {
             let value = args
                 .next()
@@ -60,12 +80,17 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             game_dir = Some(PathBuf::from(value));
         } else if text == "--help" || text == "-h" {
-            println!("Usage: atole-cli [--smoke] [--game-dir <PATH>]");
-            println!("       atole-cli --boot-probe [--timeout-secs <SECS>] [--game-dir <PATH>]");
+            println!(
+                "Usage: atole-cli [--smoke] [--game-dir <PATH>] [--dump-frame-on-present <N>]"
+            );
+            println!("       atole-cli --boot-probe [--timeout-secs <SECS>] [--game-dir <PATH>] [--dump-frame-on-present <N>]");
             println!("       atole-cli --validate-dxil");
             println!("  ATOLE_GAME_DIR may be used instead of --game-dir.");
             println!("  --boot-probe runs a bounded, logged, local smoke boot (logs/ only).");
             println!("  --validate-dxil compiles synthetic HLSL and validates PSOs with D3D12.");
+            println!("  --dump-frame-on-present <N>  diagnostic: comma-separated 1-based present");
+            println!("                              frame(s) saved under captures/ only when");
+            println!("                              ATOLE_CAPTURE=1 (BMP for RGBA8/BGRA8, raw otherwise).");
             std::process::exit(0);
         } else {
             return Err(format!("unknown argument: {text}"));
@@ -78,11 +103,17 @@ fn parse_args() -> Result<CliArgs, String> {
         boot_child,
         validate_dxil,
         timeout_secs,
+        dump_frame_on_present,
     })
 }
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    if let Some(frames) = args.dump_frame_on_present.as_deref() {
+        // Propagates to the boot-probe child (inherited environment) and is
+        // read by the presenter; gated on ATOLE_CAPTURE=1 there.
+        std::env::set_var(DUMP_FRAME_ENV, frames);
+    }
     // Keep the Agility data exports linked into the executable for the D3D12 loader.
     let _sdk_exports = (&agility::D3D12SDKVersion, &agility::D3D12SDKPath);
 
@@ -199,6 +230,15 @@ mod tests {
             highest_shader_model: 0x65,
             supports_sm66: false,
             device_created: true,
+        }
+    }
+
+    #[test]
+    fn dump_frame_arg_parses_commas_and_rejects_non_positive_or_invalid() {
+        assert_eq!(parse_dump_frames_arg("10, 2,10").unwrap(), "2,10");
+        assert_eq!(parse_dump_frames_arg("7").unwrap(), "7");
+        for bad in ["", "0", "-1", "1,0", "1,abc", "1,,2"] {
+            assert!(parse_dump_frames_arg(bad).is_err(), "{bad:?}");
         }
     }
 

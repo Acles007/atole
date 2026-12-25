@@ -1,105 +1,84 @@
-# Hito 4 Report — mesh-hybrid hot path on Tier-0 / no-DXR
+# Hito 4 Report — mesh-hybrid hot path on Tier-0 / no-DXR (Hito 4A update)
 
-- **Branch:** `feat/hito5-playable-vega8` (Hito 2–4 changes in one working tree; audited and committed as one atomic signed handoff commit, see `HANDOFF.md`)
-- **Base:** `main` @ `ece7426` (Hito 2 + Hito 3 + Hito 4 in the same pending commit)
+- **Branch:** `feat/hito4a-swapchain-descriptors` (Hito 4A + audit fixes in one atomic signed commit on top of `da6c357`; no push)
+- **Base:** `main` @ `ece7426`; audited Hito 2–4 commit `18461f6` + handoff doc `da6c357`
 - **Target:** AMD Vega 8 (GCN 5, wave64, MeshShader Tier-0, no hardware DXR, 32 GiB UMA), Windows 10, Agility SDK `1.620.2`
 - **Date:** 2026-12-24
+- **Previous baseline:** `18461f6` brought up the in-process `atole-core` + `atole-mh` bridge (Hito 4 `mesh-hybrid-rs v0.10.9` backport), reaching a headless draw loop with a deferred descriptor-table stub and no visual output.
 
-## Objective
+## Objective (Hito 4A)
 
-Backport `mesh-hybrid-rs v0.10.9` into `crates/atole-mh`, wire `atole-core` in-process (no external `d3d12.dll` proxy) to `atole-mh` for mesh PSOs / `DispatchMesh` / `ExecuteIndirect`, then verify on the target title and record performance/visual evidence.
+Continue Hito 4 bring-up: replace the headless present with a real DXGI swap chain, virtualize descriptor tables and placed views for native PSOs so draws keep their bindings, eliminate `MAP_INVALIDHEAP`, reduce/eliminate failed PSOs, and verify on the Vega 8 target with separate capture-off and capture passes.
 
-## What was implemented
+## What was implemented in this session
 
-### 1. Upstream v0.10.9 backport (`crates/atole-mh`)
+### 1. Real DXGI swap chain and presenter (`crates/atole-core/src/presenter.rs`, new)
 
-- Ported the full `v0.10.9` delta into `mh-dxil` and `mh-emu` (`ps_sanitize.rs`, `convert_ms.rs`, `dxbc.rs`, `lib.rs`, `cache.rs`, `engine.rs`, `logic.rs`, `root_sig.rs`, `topo_cache.rs`, `track.rs`).
-- Kept the local `policy.rs` facade.
-- Added local regression tests for scratch-ring reuse across 32 draws with variable counts and for disjoint per-command-list scratch windows.
-- `mesh-hybrid` C++ proxy was not copied; binary contracts remain ABI 11 / MHMI v1 / MHPL v1 / `pso_cache` v2.
+- Console queue `Present` slot now lazily creates a real `IDXGISwapChain` (preferring `IDXGISwapChain3`) for the title HWND (or a fallback top-level window of this process): 3 buffers, 3840×2160, format 28 (`R8G8B8A8_UNORM`), `tearing=false`, sync interval 0.
+- Copies the console presented plane into the current PC back buffer on a dedicated PC command list/fence, then calls `IDXGISwapChain::Present`; errors are logged once and never terminate the title.
+- `--dump-frame-on-present N[,N…]` + `ATOLE_CAPTURE=1` diagnostic: readback copy into a READBACK buffer, 24-bit BMP under `captures/` for RGBA8/BGRA8 (raw otherwise) with `nonblack_pct`/`mean` stats. `captures/` is gitignored.
+- DXGI/D3D12 are reached only through the dynamic `dxgi.dll` loader and the host COM objects; no static imports.
 
-### 2. Direct in-process bridge (`atole-core`)
+### 2. Minimal descriptor-table virtualization for native PSOs
 
-- Added `mh_bridge.rs`, `console_list.rs`, `console_queue.rs`, `console_heap.rs` and wired them into `d3d12_host.rs`.
-- No external DLL proxy: all `atole-shader`/`atole-mh` calls are direct Rust calls from the host device/queue/list objects.
-- Preserved `#![forbid(unsafe_code)]` in `mh-abi`/`mh-dxil`; no forbidden static imports.
-- Kept the UMA plan in `mesh.rs`: 32 scratch-ring slots (339 MiB), 32 MiB upload ring, 64 MiB `TopologyCache`, 435 MiB total (<512 MiB cap).
-- Kept deferred `TopologyCache` retirement (`last_used_fence` / `topo_fence`) and graphics-only dirty tracking on Tier-0 cache hits.
+- Console observer slots 70/71 (`CreatePlacedShaderResourceView`/`UnorderedAccessView`) and 61 (`CreateSamplerX`) are now materialized into host shader-visible view/sampler allocations, including placed-buffer shadow buffers refreshed from title memory.
+- Internal host resources are created on first use (`native_internal_resources_ready`): shader-visible view heap (4096 slots), sampler heap (1024 slots), 8 MiB table-list arena and a 16 MiB zero buffer, plus the synthesized root signature plan.
+- `SetGraphicsRootDescriptorTable`/`SetComputeRootDescriptorTable` for native PSOs are translated to the host root signature (`native_root_table` trace since the Hito 4 deferral; `console_root_table_deferred` no longer occurs). Root UAVs below slot 64 (declared as one-view descriptor tables in the synthesized root signature) bind a valid null one-view UAV descriptor table instead of calling `Set*RootUnorderedAccessView`.
+- Added a BLAKE3-keyed synthesized root-signature blob cache, placement-heap validation using the real increment/bytes, zero-element buffer SRV/UAV null-view fallbacks, and `WriteToSubresource` uploads without conflicting `Map`/`Unmap`.
+- Fixed the PC `D3D12_SHADER_RESOURCE_VIEW_DESC` layout for the internal table-list raw-buffer SRV (8-byte-union padding; `NumElements` in word 6), which previously caused `DXGI_ERROR_INVALID_CALL` device removal on initialization.
 
-### 3. Console D3D12/ABI bring-up fixes (needed to reach resource creation)
+### 4. Independent audit fixes (same commit)
 
-- Extended the private device vtable to all 160 console slots with a fail-closed logging stub for unknown hooks.
-- Added console hooks/handling for:
-  - `GetResourceAllocationInfo` (console `(out, this, visible_node_mask, count, descs)` ABI → PC `(this, sret, count, 0, descs)`, console resource flags masked).
-  - `CreateCommittedResource3` (slot 127; sanitized resource flags, console heap flags masked, enhanced-barrier layout mapped to legacy initial state).
-  - `CreateCommittedResourceX` (slot 76; sanitized flags).
-  - `CreateResourceAtAddress` (slot 133; host-backed committed resource + title-VA backing registry).
-  - Console descriptor heap wrapper (return-by-value CPU/GPU descriptor handles, placement-address CPU base, placement→PC CPU handle translation on view/copy methods).
-  - Console queues (38-slot wrapper) and command lists (160-slot console COM object with newer/older layout tables).
-  - Console-only slots 61 (`CreateSamplerX`), 62 (`CreateComputePipelineStateX`), 70/71 (`CreatePlacedShaderResourceView`/`UAV`) with logged fallbacks (not yet translated to host views).
-- Extended XMem placeholder handling (`MEM_RESERVE_PLACEHOLDER` / `MEM_REPLACE_PLACEHOLDER`, `XMemMapPhysicalPages` split/commit).
-- Thread TLS notifications for title threads (`loader/threads.rs`): `DLL_THREAD_ATTACH`/`DETACH` callbacks run for every title image on new threads (fixes the saved-RIP crash in a worker thread TLS object).
-- Audio bring-up HLE for `acphal.dll`/`xapu`: real `SHAPE_CONTEXTS` allocation (350 XMA contexts observed), mapped 32-bit APU addresses, `AcpHalCreate` channel vtable with connect/submit/disconnect/pop-message semantics and APU heap idempotency.
-- Console command recording for native draws:
-  - enhanced-barrier groups are translated to legacy transitions/UAV barriers (the host advertises no enhanced barriers);
-  - root/vertex/index title GPU VAs are translated to host resource GPU VAs, with CBV shadow buffers for non-256-aligned title addresses;
-  - native PSOs announce their host-combined root signature and a per-PSO mapping from title root descriptor/constant parameters to the host parameters; `SetGraphicsRootSignature`, root constants and root CBV/SRV/UAV calls are remapped accordingly;
-  - descriptor CPU handles are translated for `OMSetRenderTargets` and clear-view calls; heap GPU-start queries are skipped on non-shader-visible heaps;
-  - descriptor-table bindings are deferred for native PSOs (fail-closed log) until list-buffer/promoted-table virtualization is implemented.
-- Headless frame pacing (`WaitFrame` with non-zero timeout) waits for all wrapped host queues to drain through a shared PC fence, so command lists can be reset/reused without debug-layer `COMMAND_LIST_SYNC` errors.
-- Host shader cache key now encodes host wave-32 retry capability (`host_wave32_supported`) only when true; wave64-native keys (target Vega 8) stay byte-identical. `larp_shader::emit::EffectiveSettings` also carries the flag.
+- Mapped-texture shadows: full 64-bit span validation (no 32-bit truncation), per-texture cap plus a 256 MiB aggregate budget, shared cached patched resource vtable per original vtable (no per-resource `Box::leak`) with a `Release` hook freeing shadow/state.
+- Resource creation: `CreatePlacedResource` forwards to the original device unchanged (keeps placement/alias semantics); upload/UMA heap conversion now applies only to flag-free buffers/textures created in `COMMON`/`GENERIC_READ`; fallback textures wrap `Map` only for UMA conversions (`used_kind == "uma"`).
+- Internal resources: COM guards release on all failure paths; descriptor-heap placement tail read range-checked; zero buffer sized to 16 MiB (translator slot reads address up to 16 MiB from it); `WriteToSubresource` PC return ABI fixed to `void`; `CreateSamplerX` CPU destination validated; aligned 8-byte view-desc stack wrappers for the 40-byte PC descriptor structs.
+- Concurrency/lifetime: placed-buffer shadow refresh serialized; command arenas reset only when `wait_all_queues_idle()` confirms all wrapped queues idle; title-VA backing registry AddRefs on insert and returns an owning reference with an explicit release path; presenter fallback window can be spawned at most once (atomic guard).
 
-## Verification observed
+### 3. Topology, wave-size and shader-cache handling
+
+- Console pipeline topology types `19`/`32` (and unknown console-only values) map to triangle (`3`) for graphics PSOs; console IA topologies `6`/`17`/`18`/`19`/`20` map to triangle list (`4`), with command-list topology tracking mirroring the upstream `TopologyCache` consumer.
+- `atole-shader-replace` reads the `PSV0` wave requirement and refuses wave32-only replacements on wave64-only hosts, keeping the translator's wave64 translation; refusal is logged once (`replace_refused_wave32`).
+- Host shader-cache digest adds `wave32_replacements=refuse` for wave64-only hosts (and keeps `host_wave32_supported=true` only when supported). The translator version remains `atole-shader-v0.9.2+miss1+wave32cap1`; existing wave64-native entries miss once and re-translate safely (see `docs/development/shader-cache.md`).
+
+## Verification observed (final tree, Vega 8, Agility `1.620.2`)
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | **PASS** — 827 passed, 0 failed, 9 ignored (40 suites) |
+| `cargo build --release --workspace` | **PASS** |
+| `cargo test --workspace` | **PASS** — 848 passed, 0 failed, 9 ignored (40 suites) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** |
-| `scripts/check-mesh-sync.ps1` | **PASS** — `mesh-hybrid-rs` `v0.10.9` (SYNCED), `mesh-hybrid` `v0.10.6` (SYNCED), ABI 11 |
-| Real-title boot probe (`ATOLE_CAPTURE=0`, `MESH_HYBRID_CAPTURE=0`, `ATOLE_TRACE_MESH_HOOKS=1`) | **Runs a headless frame loop without fatal crash** — 100 s probe: 50,962 PSOs created, 30 presents, 29 `DrawInstanced`, 147 translated legacy barriers, 4 failed PSOs; no `DeviceRemoved`, no `0x87d`, no `DispatchMesh` yet |
-| `cargo build --release --workspace`, `scripts/verify-run.ps1` smoke/bench | `verify-run.ps1 -Mode smoke` PASS; release build not re-run in the auditor session |
-| `atole-cli --validate-dxil` (Hito 3 evidence, unchanged) | **PASS** |
+| `scripts/verify-run.ps1 -Mode smoke` | **PASS** (`ATOLE_CAPTURE=0`, Agility `1.620.2`, `wave_lanes=64..64`, `highest_shader_model=0x67`, `no_dxr=true`, `wave64_native=true`) |
+| `scripts/check-mesh-sync.ps1` | `mesh-hybrid` `v0.10.7` @ `ab75d3e` SYNCED (registered in `UPSTREAM.md`); `mesh-hybrid-rs` `refs/`/ported `v0.10.9` @ `52e6e77` — the local checkout reports newer `v0.10.10` @ `8e6ee29` (visual regression / ExecuteIndirect scratch / DEVICE_HUNG fixes), delta **not yet ported**; `refs/` untouched |
+| `cargo fmt --all -- --check` | Workspace baseline is not rustfmt-clean (≈2,284 pre-existing hunks in ~110 files); new/edited lines of this diff were formatted selectively, and the new `presenter.rs` passes `rustfmt --check` (`mh_bridge.rs` keeps pre-existing import order intentionally) |
+| **Audit re-verify probe (final tree)** — capture-off, no debug layer, no trace hooks, 120 s, warm cache (3,291 entries, 102,267 hits) | Real swap chain created (`3840×2160`, format 28, 3 buffers, `swapchain3=true`, `tearing=false`); 1 present `hr=0` at +6.8 s; 0 `MAP_INVALIDHEAP`, 0 `console_root_table_deferred`, `native_internal_resources_ready`; `queue_idle_wait_timed_out` at +12.6 s; 5 compute PSOs fail translation (`hr=0x80070057`, `GFX10_code_at_…:_a_descriptor_read_only_as_data_is_not_supported`, no usable replacement on this Vega 8 config); `memory_watchdog_abort` at +60.8 s (system commit ~28,998 MiB / limit 32,211 MiB); child exited `0x80000003` at 70.3 s (`timed_out=false`); 78 shaders translated, 0 replaced, 0 guarded | 
+| **Pass A** — capture-off, no debug layer, no trace hooks, 120 s (audit baseline, pre-fix binary) | Real swap chain created (`3840×2160`, format 28, 3 buffers, `swapchain3=true`, `tearing=false`); 1 present `hr=0`; 51,691 PSOs (50,470 graphics + 1,221 compute); 0 failed PSOs at the point reached, 0 `root_sig_failed`, 0 `MAP_INVALIDHEAP`, 0 `console_root_table_deferred`, 0 zero-element view fallbacks; `native_internal_resources_ready`; after ~12.9 s `queue_idle_wait_timed_out`; at ~68.8 s `memory_watchdog_abort` (commit used 28,867 MiB / limit 32,211 MiB, process commit 16,886 MiB); child exited `0x80000003` at 80.6 s (`timed_out=false`); 2 shaders translated, 102,166 cache hits |
+| **Trace diagnostic** — `ATOLE_TRACE_MESH_HOOKS=1`, capture-off, 60 s, warm cache | Title reaches real frame submission: 4 frame schedules/waits, 3 present attempts, 6 `execute_x` (8 executed lists), 6 `set_root_signature_host`, 4 `set_pipeline_state_detail`, **4 `draw_instanced` (vc=3, ic=1)**, 3 `clear_rtv`, 12 legacy barriers + texture/group barriers, 8 placed views and 8 `sampler_x` bound, 4 `native_root_table` slot-0 binds (`bindings=0`/`1`), 2 `mapped_texture_map`/`unmap`; **0 `DispatchMesh`/mesh PSO operations**; `queue_idle_wait_timed_out` at ~12.6 s, `memory_watchdog_abort` at ~44.5 s, exit `0x80000003` at 61.6 s (trace logs are per-stage rate-limited, so hook counts are lower bounds) |
+| **Pass B** — `ATOLE_CAPTURE=1`, `--dump-frame-on-present 1,2,3,10,30`, 120 s | Frame 1 BMP `captures/frame-1-1798174603475.bmp` 3840×2160 24-bit: `nonblack_pct=0.00`, `mean=0.00,0.00,0.00`; frame 2 BMP `captures/frame-2-1798174607704.bmp`: also 0.00 % / all pixels zero (independently checked); frames 3/10/30 not reached: `queue_idle_wait_timed_out` (+13.4 s), `memory_watchdog_abort` (+14.1 s), `frame_dump_readback_failed hr=0x8007000e bytes=33177600`, `present_failed hr=0x887a0005 frame=3`, `device_removed_reason hr=0x887a0006` (`DEVICE_HUNG`) at +15.2 s; 0 failed PSOs before removal (2 `root_sig_failed` after), 0 `MAP_INVALIDHEAP`; exit `0x80000003` at 25.5 s |
+| Cold-cache probes (previous binaries, same session) | Two 120 s capture-off/capture probes showed 1 real present, no device removal and 0 failures while the title was still in compute-PSO precompile (10 / 116 new compute shaders translated); as the shader cache warmed (~102k hits) the title advanced to actual draw-frame submission and the `DEVICE_HUNG` above reproduced in three consecutive runs (clean, trace, capture) |
 
-No median/p95/p99 or visual comparison numbers are reported because no real captured frame or mesh dispatch exists yet. The presents are headless no-ops.
+### Interpretation
 
-## Real-title bring-up state and blocker
-
-Using the local target title with `--boot-probe --timeout-secs 100..240` and `ATOLE_TRACE_MESH_HOOKS=1`, the process reaches:
-
-1. Agility `1.620.2` host device (`vendor=0x1002`, `device=0x15e7`, FL `0xc100`, SM `0x67`, wave 64..64, RT tier 0, mesh tier 0).
-2. Queue creation and 625 console command-list wrappers; audio (`acphal`/`xapu`) initialization completes.
-3. XMem placeholder reservation / physical page mapping.
-4. Console descriptor heaps (including one placement-backed view heap) and per-view descriptor creation; the 3840×2160 render targets and additional textures are created and bound.
-5. Title root signatures (51 observed in the final run) and ~51k graphics/compute PSOs; the title enters a headless frame loop: 30 presents and 29 `DrawInstanced` calls in the final 100 s probe (45 presents/44 draws in a 150 s probe), with legacy-barrier translation active and no fatal exception or device removal after the queue-fence wait and table-bind deferral.
-
-The 240 s probe remained alive until timeout (no `DeviceRemoved`, no fatal `0x87d`/access violation), but still only produced 26 presents and was translating additional compute shaders/PSOs when killed. No mesh PSO (`AS`/`MS` stream) or `DispatchMesh` has been observed yet, so there is still no visual output.
-
-### Remaining gaps in the console D3D12 path
-
-- Descriptor tables for native PSOs are deferred (`console_root_table_deferred` once): console placed views/UAV/samplers (slots 70/71/61) still are logged no-ops, list buffers/promoted descriptor tables are not materialized, and the title's descriptor handles are not mirrored into host heaps for table bindings. Draws using descriptor tables therefore miss those bindings.
-- `Map` on the two affected DEFAULT-heap resources logs D3D12 `MAP_INVALIDHEAP` errors (2 occurrences); CPU visibility / resource wrappers are not implemented (`ID3D12Resource`/`ID3D12Heap` console wrappers pending).
-- Two compute PSOs fail with `CreateComputeShader: wave lane count 32, device min 64` (wave32-only compute shaders not lowered for the wave64 host; the shader-cache retry needs a compatible lowering).
-- Four graphics PSOs fail with `Invalid primitive topology type` from console stream subobject type 14 value `19` (console-only topology encoding not yet mapped).
-- Memory: title process commit is ~14.8 GiB and system commit reaches the trim band (~25.1 GiB; limit 28,672 MiB), producing trim warnings only; the 6.2 GiB contiguous `XMemMapPhysicalPages` commit is the largest avoidable block (lazy commit would help).
-- No visual capture or frame timing: presents are headless no-ops, `ATOLE_CAPTURE=0` throughout, and the title still spends most of each run precompiling PSOs/shader variants.
+- The real swap chain, placed-view/sampler virtualization, descriptor-table translation and topology fixes work up to the point where the title submits its first real draw frames (`DrawInstanced` vc=3). `MAP_INVALIDHEAP` and the deferred-table stubs are gone; the final-tree 120 s probe shows 0 `MAP_INVALIDHEAP`, 0 `console_root_table_deferred` and 5 compute PSOs failing translation at the tail (`GFX10_code_at_…:_a_descriptor_read_only_as_data_is_not_supported`, guarded/no usable replacement on this Vega 8 config), so PSO creation is not 100 % clean.
+- The current blocker is a **GPU hang (`0x887a0006`, DEVICE_HUNG) on the first real draw-frame submission** (frames 2–3; the trace shows only 3-vertex `DrawInstanced` calls, `bindings=0/1` root-table binds and legacy-barrier translation). It is reproducible with a warm shader cache, leads to `queue_idle_wait_timed_out`, and under memory pressure the UMA watchdog refuses further commits (`memory_watchdog_abort`, process commit ~16.9 GiB, system commit ~28.9–29.0 GiB) and the title exits via `0x80000003`.
+- No mesh PSO or `DispatchMesh` has been observed yet, so the Tier-0 mesh emulation path is still untested at runtime.
 
 ## Performance and visual evidence
 
-- **Capture-off timing:** Not available. Although the title runs a headless present/draw loop, there is no presentable frame or mesh dispatch yet, so no median, p95, or p99 frame-time deltas exist to report honestly.
-- **Visual verification:** Not applicable yet (no captured output); no FPS claim is made.
-- Any earlier Hito 3 synthetic validation numbers remain as documented in `HANDOFF.md` history; they do not substitute for real-title rendering.
+- **Capture-off timings:** not reported. The title does not reach a stable frame loop (hang at frame 2–3), so median/p95/p99 frame-time deltas do not exist to report honestly.
+- **Visual:** not validated. Only black frames (0.00 % non-black, all zero bytes) were captured for frames 1 and 2; no geometry or NaN/missing-geometry comparison is claimed.
+- No FPS or speedup claim is made.
 
 ## Limitations / untested hardware
 
 - Only the local Vega 8 / Agility `1.620.2` machine was exercised.
-- The local pagefile is below the recommended size for this workload; it was left unchanged and reported as an environment warning only.
-- `refs/` is unchanged; `runtime/`, `target/`, `logs/`, `cache/`, and generated `.dxil` remain gitignored.
-- No push was made; the audited Hito 3 + Hito 4 edits are committed together in the atomic signed handoff commit documented in `HANDOFF.md`.
-- Auditor session also verified a 60 s capture-off probe **without** `ATOLE_D3D12_DEBUG`: 50,968 PSOs, the same 4 known failed PSOs, no fatal exception. This required fixing `GetResourceAllocationInfo` fallback when the PC runtime rejects console flags for a format (e.g. format 86 `B5G5R5A1_UNORM` with RT/UAV flags), which previously forced title fallback to an unimplemented console device slot and an `int3`. Other audit fixes (root-signature lifetime, refcount underflow guards, command-list binding reset, queue-idle references, VEH writability) are listed in `HANDOFF.md`.
+- Pagefile is below the vendor-recommended size (reported as warning; unchanged).
+- The title process commit reaches ~16.9 GiB and system commit ~28.9 GiB near the hang, with the watchdog limit at 32,211 MiB; system memory pressure coexists with the `DEVICE_HUNG` and its causal direction is not isolated yet.
+- Trace hook logging is rate-limited per stage, so trace counts under-report total calls.
+- `refs/` is untouched; `logs/`, `captures/`, `target/` and runtime caches remain gitignored. Changes are committed atomically and signed on `feat/hito4a-swapchain-descriptors`; no push was made.
+- Known structural limits left for follow-up work: the 16 MiB zero buffer backs the translator's pseudo-root buffers with zeros (not real per-slot memory), placed-buffer views refresh UPLOAD-heap snapshots from title memory rather than tracking real GPU writes/UAV stores, the title-VA registry only looks up the predecessor entry and is never pruned, mapped-texture subresource `> 0` aliases subresource 0, and the `pso_root_bindings`/root-signature caches are unbounded.
 
 ## Next atomic task
 
-Continue the Hito 4 real-title bring-up from the active headless draw loop:
-1. Implement native-PSO descriptor-table virtualization: materialize console placed SRV/UAV/sampler views, host descriptor table/list buffers, and map `SetGraphicsRootDescriptorTable` to the synthesized host root signature (replace the deferred no-op).
-2. Resolve `MAP_INVALIDHEAP` (CPU-visible wrappers/shadow for DEFAULT-heap buffer maps) and sanitize/remap console topology bucket value `19`; handle the wave32-only compute shaders.
-3. Run a longer capture-off probe until a mesh PSO/`DispatchMesh` and a real visual capture exist, then record median/p95/p99 and matched visual evidence.
+1. Isolate the frame-2/3 GPU hang: inspect the traced frame-2 command list/root-table binds (`native_root_table` slot 0 `bindings=0/1`, handle values) and compare against the synthesized host root signature; test with a minimal root-table bind / barrier subset and check whether `DEVICE_HUNG` is caused by descriptor-table contents, barrier translation, or memory pressure (repeat with reduced commit if possible). Also re-check the `present_failed`/`device_removed_reason` path and the 33 MB readback allocation. Separately, check whether the 5 failing compute shaders (`GFX10_code … a_descriptor_read_only_as_data_is_not_supported`) have a usable replacement/miss form for this Vega 8 configuration or a translator fallback.
+2. Once frames present without hanging, capture frame 2+ content and check `DispatchMesh`/mesh PSOs; then record capture-off median/p95/p99 and matched visual evidence, and update `UPSTREAM.md` if a `mesh-hybrid-rs v0.10.10` delta is ported.
+3. Optional cleanup: port the `mesh-hybrid-rs v0.10.10` delta (local checkout `8e6ee29`) into `refs/`/`crates/atole-mh` in a separate signed commit.

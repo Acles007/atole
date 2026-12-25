@@ -379,6 +379,9 @@ unsafe fn release_wrapper(
             if use_bridge && !pc_list.is_null() {
                 crate::mh_bridge::on_cl_destroyed(pc_list);
             }
+            if !pc_list.is_null() {
+                crate::d3d12_host::forget_list_root_context(pc_list);
+            }
             if !state_ptr.is_null() {
                 drop(Box::from_raw(state_ptr));
             }
@@ -973,6 +976,12 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
             return;
         }
         let is_emu = !pso.is_null() && atole_mh::is_emu_pso(pso);
+        if trace_on() {
+            crate::logging::info(format_args!(
+                "stage=trace_cl op=set_pipeline_state_detail pso=0x{:x} emu={} pc=0x{:x}",
+                pso as usize, is_emu, pc as usize
+            ));
+        }
         if !is_emu {
             crate::mh_bridge::flush_pending_if_any(pc);
             crate::mh_bridge::restore_host_state_if_active(pc, true, true);
@@ -1000,6 +1009,9 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
                 unsafe extern "system" fn(*mut c_void, *mut c_void),
                 host_root as *mut c_void
             );
+            // SAFETY: binds the internal pseudo-root descriptors for the
+            // native binding captured above on this live command list.
+            bind_internal_root_params(pc, graphics);
         }
     });
 }
@@ -1015,6 +1027,12 @@ unsafe extern "system" fn list_draw_instanced(
     start_vertex: u32,
     start_instance: u32,
 ) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=draw_instanced vc={vertex_count} ic={instance_count} sv={start_vertex} si={start_instance} pc=0x{:x}",
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(12, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1042,6 +1060,12 @@ unsafe extern "system" fn list_draw_indexed_instanced(
     base_vertex: i32,
     start_instance: u32,
 ) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=draw_indexed ic={index_count} inst={instance_count} first={start_index} base={base_vertex} start_inst={start_instance} pc=0x{:x}",
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(13, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1063,6 +1087,12 @@ unsafe extern "system" fn list_draw_indexed_instanced(
 }
 
 unsafe extern "system" fn list_dispatch(this: *mut ConsoleList, x: u32, y: u32, z: u32) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=dispatch x={x} y={y} z={z} pc=0x{:x}",
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(14, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1091,6 +1121,12 @@ unsafe extern "system" fn list_dispatch_x(
     flags: u32,
 ) {
     let slot = diagnostic_slot(this, 78);
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=dispatch_x x={x} y={y} z={z} flags={flags} pc=0x{:x}",
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(slot, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1241,6 +1277,14 @@ unsafe extern "system" fn list_copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=copy_buffer dst=0x{:x} dst_off={dst_offset} src=0x{:x} src_off={src_offset} len={len} pc=0x{:x}",
+            dst as usize,
+            src as usize,
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(15, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1270,6 +1314,14 @@ unsafe extern "system" fn list_copy_texture_region(
     src: *const c_void,
     source_box: *const c_void,
 ) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=copy_texture_region dst_loc=0x{:x} src_loc=0x{:x} x={x} y={y} z={z} pc=0x{:x}",
+            dst as usize,
+            src as usize,
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(16, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1342,6 +1394,14 @@ unsafe extern "system" fn list_copy_resource(
     dst: *mut c_void,
     src: *mut c_void,
 ) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=copy_resource dst=0x{:x} src=0x{:x} pc=0x{:x}",
+            dst as usize,
+            src as usize,
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(17, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1408,6 +1468,14 @@ unsafe extern "system" fn list_resolve_subresource(
     src_subresource: u32,
     format: u32,
 ) {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=resolve_subresource dst=0x{:x} src=0x{:x} fmt={format} pc=0x{:x}",
+            dst as usize,
+            src as usize,
+            pc_of(this) as usize
+        ));
+    }
     catch_ffi(19, (), || unsafe {
         let pc = pc_of(this);
         if pc.is_null() {
@@ -1431,6 +1499,18 @@ unsafe extern "system" fn list_resolve_subresource(
 // Input assembler / render state
 // ---------------------------------------------------------------------------
 
+/// Maps a console input-assembler primitive topology to the PC
+/// `D3D_PRIMITIVE_TOPOLOGY` value (`refs/vodka` `draw.rs` `apply_topology`):
+/// rectangles (17), line loops (18), quads (19), quad strips (20) and
+/// triangle fans (6) are drawn as native triangle lists on the host. Standard
+/// PC list/strip and patch topologies pass through unchanged.
+fn map_console_ia_primitive_topology(topology: u32) -> u32 {
+    match topology {
+        6 | 17 | 18 | 19 | 20 => 4,
+        other => other,
+    }
+}
+
 unsafe extern "system" fn list_ia_set_primitive_topology(
     this: *mut ConsoleList,
     topology: u32,
@@ -1442,12 +1522,13 @@ unsafe extern "system" fn list_ia_set_primitive_topology(
         }
         crate::mh_bridge::flush_pending_if_any(pc);
         crate::mh_bridge::restore_host_state_if_active(pc, true, false);
-        atole_mh::track::on_cmd_topology(pc as usize, topology);
+        let host_topology = map_console_ia_primitive_topology(topology);
+        atole_mh::track::on_cmd_topology(pc as usize, host_topology);
         let _ = pc_call!(
             pc,
             20,
             unsafe extern "system" fn(*mut c_void, u32),
-            topology
+            host_topology
         );
     });
 }
@@ -1683,6 +1764,14 @@ unsafe extern "system" fn list_om_set_render_targets(
             && count > 0
         {
             let first = crate::console_heap::translate_cpu_handle(*handles);
+            if trace_on() {
+                // SAFETY: `handles` was checked non-null and count > 0 above.
+                let raw_handles = *handles;
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=set_targets_range count={count} raw=0x{raw_handles:x} pc=0x{first:x} valid={} depth_pc=0x{translated_depth:x}",
+                    crate::console_heap::is_valid_pc_cpu_handle(first)
+                ));
+            }
             pc_count = count.min(expanded.len() as u32);
             let step = {
                 let device = state_of(this).map_or(ptr::null_mut(), |s| s.device);
@@ -1786,6 +1875,14 @@ unsafe extern "system" fn list_clear_render_target_view(
         let rtv = D3D12CpuDescriptorHandle {
             ptr: crate::console_heap::translate_cpu_handle(handle) as usize,
         };
+        if trace_on() {
+            crate::logging::info(format_args!(
+                "stage=trace_cl op=clear_rtv handle=0x{handle:x} pc_handle=0x{:x} valid={} pc=0x{:x}",
+                rtv.ptr,
+                crate::console_heap::is_valid_pc_cpu_handle(rtv.ptr as u64),
+                pc as usize
+            ));
+        }
         let _ = pc_call!(
             pc,
             PC_CL_CLEAR_RENDER_TARGET_VIEW,
@@ -1840,6 +1937,58 @@ unsafe extern "system" fn list_set_descriptor_heaps(
     });
 }
 
+// SAFETY: invoked on the live PC command list `pc` after root bindings are
+// captured from the active native PSO; calls root-parameter vtable slots with
+// validated handles.
+unsafe fn bind_internal_root_params(pc: *mut c_void, graphics: bool) {
+    use crate::d3d12_host::InternalRootBinding;
+    let bindings = crate::d3d12_host::internal_root_bindings(pc, graphics);
+    for (param, binding) in bindings {
+        match binding {
+            InternalRootBinding::Table(gpu) => {
+                let slot = if graphics { 32 } else { 31 };
+                let _ = pc_call!(
+                    pc,
+                    slot,
+                    unsafe extern "system" fn(*mut c_void, u32, D3D12GpuDescriptorHandle),
+                    param,
+                    D3D12GpuDescriptorHandle { ptr: gpu }
+                );
+            }
+            InternalRootBinding::RootSrv(address) => {
+                let slot = if graphics { 40 } else { 39 };
+                let _ = pc_call!(
+                    pc,
+                    slot,
+                    unsafe extern "system" fn(*mut c_void, u32, u64),
+                    param,
+                    address
+                );
+            }
+            InternalRootBinding::RootUav(address) => {
+                let slot = if graphics { 42 } else { 41 };
+                let _ = pc_call!(
+                    pc,
+                    slot,
+                    unsafe extern "system" fn(*mut c_void, u32, u64),
+                    param,
+                    address
+                );
+            }
+            InternalRootBinding::RootCbv(address) => {
+                let slot = if graphics { 38 } else { 37 };
+                let _ = pc_call!(
+                    pc,
+                    slot,
+                    unsafe extern "system" fn(*mut c_void, u32, u64),
+                    param,
+                    address
+                );
+            }
+        }
+    }
+}
+
 unsafe fn set_root_signature_core(
     this: *mut ConsoleList,
     rs: *mut c_void,
@@ -1868,6 +2017,13 @@ unsafe fn set_root_signature_core(
     atole_mh::track::on_cmd_set_root_signature(pc as usize, graphics, rs as usize);
     let host_rs = crate::d3d12_host::note_list_root_signature(pc, graphics, rs as usize)
         .unwrap_or(rs as usize);
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=set_root_signature_host graphics={graphics} title=0x{:x} host=0x{host_rs:x} pc=0x{:x}",
+            rs as usize,
+            pc as usize
+        ));
+    }
     let slot = if graphics { 30 } else { 29 };
     let _ = pc_call!(
         pc,
@@ -1875,6 +2031,9 @@ unsafe fn set_root_signature_core(
         unsafe extern "system" fn(*mut c_void, *mut c_void),
         host_rs as *mut c_void
     );
+    // SAFETY: binds the internal pseudo-root descriptors for the host root
+    // signature just set on this live command list.
+    bind_internal_root_params(pc, graphics);
 }
 
 unsafe extern "system" fn list_set_compute_root_signature(
@@ -1914,19 +2073,30 @@ unsafe extern "system" fn list_set_compute_root_descriptor_table(
         crate::mh_bridge::restore_host_state_if_active(pc, false, true);
         atole_mh::track::on_cmd_root_table(pc as usize, false, slot_index, handle);
         if crate::d3d12_host::has_native_binding(pc, false) {
-            if log_slot_once(158) {
-                crate::logging::warn(format_args!(
-                    "stage=console_root_table_deferred graphics=false slot={slot_index} handle=0x{handle:x}"
-                ));
-            }
+            // SAFETY: `pc` is the live PC command list and `handle` is the
+            // title's descriptor handle; the native root table translation
+            // validates the heap/handles before binding.
+            let _ = crate::d3d12_host::bind_native_root_table(pc, false, slot_index, handle);
             return;
         }
+        let host_handle = if handle == 0 {
+            0
+        } else if let Some(translated) = crate::console_heap::translate_gpu_handle(handle) {
+            translated.host_gpu
+        } else {
+            if log_slot_once(158) {
+                crate::logging::warn(format_args!(
+                    "stage=console_root_table_handle_untranslated graphics=false slot={slot_index} handle=0x{handle:x}"
+                ));
+            }
+            handle
+        };
         let _ = pc_call!(
             pc,
             31,
             unsafe extern "system" fn(*mut c_void, u32, D3D12GpuDescriptorHandle),
             slot_index,
-            D3D12GpuDescriptorHandle { ptr: handle }
+            D3D12GpuDescriptorHandle { ptr: host_handle }
         );
     });
 }
@@ -1950,19 +2120,30 @@ unsafe extern "system" fn list_set_graphics_root_descriptor_table(
         crate::mh_bridge::restore_host_state_if_active(pc, true, false);
         atole_mh::track::on_cmd_root_table(pc as usize, true, slot_index, handle);
         if crate::d3d12_host::has_native_binding(pc, true) {
-            if log_slot_once(159) {
-                crate::logging::warn(format_args!(
-                    "stage=console_root_table_deferred graphics=true slot={slot_index} handle=0x{handle:x}"
-                ));
-            }
+            // SAFETY: `pc` is the live PC command list and `handle` is the
+            // title's descriptor handle; the native root table translation
+            // validates the heap/handles before binding.
+            let _ = crate::d3d12_host::bind_native_root_table(pc, true, slot_index, handle);
             return;
         }
+        let host_handle = if handle == 0 {
+            0
+        } else if let Some(translated) = crate::console_heap::translate_gpu_handle(handle) {
+            translated.host_gpu
+        } else {
+            if log_slot_once(159) {
+                crate::logging::warn(format_args!(
+                    "stage=console_root_table_handle_untranslated graphics=true slot={slot_index} handle=0x{handle:x}"
+                ));
+            }
+            handle
+        };
         let _ = pc_call!(
             pc,
             32,
             unsafe extern "system" fn(*mut c_void, u32, D3D12GpuDescriptorHandle),
             slot_index,
-            D3D12GpuDescriptorHandle { ptr: handle }
+            D3D12GpuDescriptorHandle { ptr: host_handle }
         );
     });
 }
@@ -2179,16 +2360,24 @@ unsafe fn set_root_va_core(
         (false, _) => 41,
         (true, _) => 42,
     };
-    let host_param = match crate::d3d12_host::host_root_param(
+    let lookup = crate::d3d12_host::host_root_param(
         pc,
         graphics,
         va_kind.min(2) as u8,
         slot_index,
-    ) {
-        crate::d3d12_host::RootParamLookup::Host(host_param) => host_param,
+    );
+    let (host_param, is_host_binding) = match lookup {
+        crate::d3d12_host::RootParamLookup::Host(host_param) => (host_param, true),
         crate::d3d12_host::RootParamLookup::Unused => return,
-        crate::d3d12_host::RootParamLookup::Unknown => slot_index,
+        crate::d3d12_host::RootParamLookup::Unknown => (slot_index, false),
     };
+    if va_kind == 2 && slot_index < 64 && is_host_binding {
+        // Root UAVs below slot 64 are one-view descriptor tables in the
+        // synthesized host root signature; bind a valid null table rather than
+        // calling Set*RootUnorderedAccessView on a table parameter.
+        let _ = crate::d3d12_host::bind_null_root_uav_table(pc, graphics, host_param);
+        return;
+    }
     let _ = pc_call!(
         pc,
         slot,
@@ -3372,5 +3561,21 @@ mod tests {
         };
         assert_eq!(hr2, E_FAIL);
         assert!(out2.is_null());
+    }
+
+    #[test]
+    fn console_ia_topology_maps_to_pc_draw_topologies() {
+        // Standard PC list/strip topologies and patch topologies pass through.
+        for value in 0..=5 {
+            assert_eq!(map_console_ia_primitive_topology(value), value);
+        }
+        for value in 33..=64 {
+            assert_eq!(map_console_ia_primitive_topology(value), value);
+        }
+        // Triangle fan (6), rectangles (17), line loop (18), quads (19) and
+        // quad strip (20) all draw as PC triangle lists.
+        for value in [6, 17, 18, 19, 20] {
+            assert_eq!(map_console_ia_primitive_topology(value), 4);
+        }
     }
 }

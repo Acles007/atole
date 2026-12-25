@@ -27,6 +27,7 @@ pub mod mh_bridge;
 pub mod mesh;
 pub mod pe;
 pub mod policy;
+pub mod presenter;
 pub mod shader_cache;
 pub mod switch;
 
