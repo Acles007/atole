@@ -63,7 +63,7 @@ const _: () = assert!(core::mem::offset_of!(ConsoleHeap, bits) == 8);
 const _: () = assert!(core::mem::offset_of!(ConsoleHeap, refs) == 12);
 
 #[derive(Clone, Copy)]
-struct HeapRecord {
+pub(crate) struct HeapRecord {
     pc_heap: usize,
     title_start: u64,
     title_end: u64,
@@ -90,6 +90,8 @@ pub struct GpuHandleTranslation {
     pub heap_count: u32,
     pub pc_cpu_start: u64,
     pub pc_gpu_start: u64,
+    /// First CPU handle the title sees (its placement address when supplied).
+    pub title_start: u64,
 }
 
 fn translate_gpu_in(record: &HeapRecord, handle: u64) -> Option<GpuHandleTranslation> {
@@ -106,6 +108,7 @@ fn translate_gpu_in(record: &HeapRecord, handle: u64) -> Option<GpuHandleTransla
             heap_count: record.count,
             pc_cpu_start: record.pc_cpu_start,
             pc_gpu_start: record.pc_gpu_start,
+            title_start: record.title_start,
         })
     };
     // 1. Handles already in the real PC heap's GPU descriptor range.
@@ -579,6 +582,40 @@ pub unsafe fn create_descriptor_heap(
     // SAFETY: out writable per contract.
     unsafe { *out = ptr.cast::<c_void>() };
     S_OK
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_heap(key: usize, record: HeapRecord) {
+    register(key, record);
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_test_heap(key: usize) {
+    unregister(key);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_heap_record(
+    pc_heap: usize,
+    title_start: u64,
+    title_end: u64,
+    pc_cpu_start: u64,
+    pc_gpu_start: u64,
+    step: u64,
+    count: u32,
+    kind: u32,
+) -> HeapRecord {
+    HeapRecord {
+        pc_heap,
+        title_start,
+        title_end,
+        pc_cpu_start,
+        pc_gpu_start,
+        step,
+        count,
+        kind,
+    }
 }
 
 /// Compact text of registered heap ranges for first-time diagnostics (never

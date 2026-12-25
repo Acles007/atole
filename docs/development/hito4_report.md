@@ -1,16 +1,35 @@
 # Hito 4 Report — mesh-hybrid hot path on Tier-0 / no-DXR (Hito 4A update)
 
-- **Branch:** `feat/hito4a-swapchain-descriptors` (Hito 4A + audit fixes in one atomic signed commit on top of `da6c357`; no push)
-- **Base:** `main` @ `ece7426`; audited Hito 2–4 commit `18461f6` + handoff doc `da6c357`
+- **Branch:** `feat/hito4a-swapchain-descriptors` — Hito 4A + audit fixes committed in `5d761d3` and handoff docs in `10cc9c9`; **Hito 4B committed on top** (no push)
+- **Base:** `main` @ `ece7426`; audited Hito 2–4 commit `18461f6` + handoff doc `da6c357`; Hito 4A baseline `5d761d3`/`10cc9c9`
 - **Target:** AMD Vega 8 (GCN 5, wave64, MeshShader Tier-0, no hardware DXR, 32 GiB UMA), Windows 10, Agility SDK `1.620.2`
-- **Date:** 2026-12-24
+- **Date:** 2026-12-25
 - **Previous baseline:** `18461f6` brought up the in-process `atole-core` + `atole-mh` bridge (Hito 4 `mesh-hybrid-rs v0.10.9` backport), reaching a headless draw loop with a deferred descriptor-table stub and no visual output.
 
 ## Objective (Hito 4A)
 
 Continue Hito 4 bring-up: replace the headless present with a real DXGI swap chain, virtualize descriptor tables and placed views for native PSOs so draws keep their bindings, eliminate `MAP_INVALIDHEAP`, reduce/eliminate failed PSOs, and verify on the Vega 8 target with separate capture-off and capture passes.
 
-## What was implemented in this session
+## Hito 4B — DEVICE_HUNG isolation and fix (2026-12-25)
+
+- **Branch/base:** `feat/hito4a-swapchain-descriptors` at `10cc9c9` (Hito 4A + audit handoff); Hito 4B changes are committed on top, no push.
+- **Root cause (isolated by bisection):**
+  - The title builds its descriptor tables in its own placement-heap memory by copying whole 32-byte descriptor slots itself, and creates some views in non-placement (PC heap) heaps whose 32-byte PC descriptor bytes it copies into those title-memory table slots. Hito 4A resolved `Set*RootDescriptorTable` against the title's PC heap slot range (empty for copied entries) and never bound static-table CBVs/SRVs promoted to host root descriptors (`promoted_cbvs`/`promoted_srvs`) or initialized host user-data root constants (`USER_PROMOTED_SRV_SHIFTS`, etc.).
+  - The first draw using such a PSO (vertex/pixel shaders reading `b128`/`t128`/`b0 space0` from table slot 0: handles `0x100e5ff00`/`0x100e5eea0`) ran with unbound root parameters; the GPU never completed the submission (`queue_idle_wait_timed_out`, `0x887a0006` DEVICE_HUNG).
+  - Bisection evidence: skipping all `DrawInstanced`, or skipping only draws whose PSO had promoted CBVs/SRVs, removed `queue_idle_wait_timed_out`/device removal in 25–30 s probes; binding promoted parameters to the internal zero buffer and zeroing host user data also removed the hang (`queue_idle_wait_timed_out = 0`, 4 draws, 3 presents in a 26 s trace).
+- **Fix (`crates/atole-core/src/d3d12_host.rs`, `console_heap.rs`, `console_list.rs`):**
+  - Per-descriptor host records (`HostRecord { kind, src_pc_cpu, aux_va, aux_size }`): view/CBV/sampler creation writes a 16-byte record header (magic, kind, record id) at the start of its title descriptor slot and registers the host descriptor handle and buffer VA/size. Views created in non-placement heaps (title CPU handle == PC CPU handle) also register a BLAKE3 hash of their 32-byte (16-byte sampler) PC descriptor bytes, so table entries later copied from them by the title's memory copies are recognized.
+  - `CopyDescriptors`/`CopyDescriptorsSimple` hooks mirror record headers and registry entries; `record_for_table_entry()` resolves entries by record header, content hash, or direct-handle registry.
+  - `Set*RootDescriptorTable` binds promoted table CBVs/SRVs from entry records: root CBV host VA; root SRV 16-byte-aligned VA with the 2-bit bias packed into `USER_PROMOTED_SRV_SHIFTS`; internal zero-buffer fallback when the record is missing, invalid, unaligned or shorter than `max_bytes`. Promoted space-2 SRV/UAV tables and sampler tables copy recorded descriptors into the internal dynamic ring (per-entry null fallback); planned `SLOT_TABLES` table lists materialize their recorded entries into the title PC heap slots.
+  - Host user-data root constants (parameter 0) are zero-initialized when the host root signature is bound (`init_host_user_data`), then table user-data dwords and the packed shift dword are written on table binds.
+- **Verification observed (final tree):**
+  - `cargo build --release --workspace`: **PASS**; `cargo test --workspace`: **PASS** — 851 passed, 0 failed, 9 ignored (40 suites); `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**; `scripts/verify-run.ps1 -Mode smoke`: **PASS**.
+  - **Pass A** (capture-off, no debug/trace, 120 s): 0 `queue_idle_wait_timed_out`, 0 `device_removed_reason`, 0 `present_failed`, 0 `memory_watchdog_abort`; 5 compute PSO failures unchanged (`hr=0x80070057`, `GFX10_code_at_…:_a_descriptor_read_only_as_data_is_not_supported`); 75 newly translated compute shaders, 102,715 cache hits; still running at timeout.
+  - **Trace probe** (26 s, warm cache): 4 frame schedules/waits, 4 `DrawInstanced` (vc=3), 3 presents, 0 `queue_idle_wait_timed_out`; promoted entries resolved from records: PSO B CBV `record=true` VA `0x31d17d000`, PSO C CBV `record=true` VA `0x31d17f000`, PSO C SRV `record=true` VA `0x31d17e000` bias 0, promoted table SRV recorded entry copied (1).
+  - **Pass B** (`ATOLE_CAPTURE=1`, `--dump-frame-on-present 1,2,3,4`, 30 s): frames 1–3 presented and dumped (3840×2160 24-bit BMP) but **all black** (`nonblack_pct=0.00`, mean `0,0,0`); no `present_failed`/device removal.
+- **Remaining gaps:** frames 2+ are still black (texture SRVs from placed views mostly log `result=null` from missing title-VA backing, and the title is still mostly precompiling compute PSOs); 5 compute shaders are refused by the translator (`a_descriptor_read_only_as_data_is_not_supported`); no `DispatchMesh`/mesh PSO observed yet; `ResourceDescriptorHeap` direct-indexed slots not bound through a table list are not materialized; descriptor record/registry maps are unbounded; all Hito 4A structural limits remain.
+
+## Hito 4A baseline (committed in `5d761d3`)
 
 ### 1. Real DXGI swap chain and presenter (`crates/atole-core/src/presenter.rs`, new)
 
@@ -40,7 +59,7 @@ Continue Hito 4 bring-up: replace the headless present with a real DXGI swap cha
 - `atole-shader-replace` reads the `PSV0` wave requirement and refuses wave32-only replacements on wave64-only hosts, keeping the translator's wave64 translation; refusal is logged once (`replace_refused_wave32`).
 - Host shader-cache digest adds `wave32_replacements=refuse` for wave64-only hosts (and keeps `host_wave32_supported=true` only when supported). The translator version remains `atole-shader-v0.9.2+miss1+wave32cap1`; existing wave64-native entries miss once and re-translate safely (see `docs/development/shader-cache.md`).
 
-## Verification observed (final tree, Vega 8, Agility `1.620.2`)
+## Hito 4A verification evidence (committed baseline, pre-Hito 4B fix)
 
 | Check | Result |
 |---|---|
@@ -56,7 +75,7 @@ Continue Hito 4 bring-up: replace the headless present with a real DXGI swap cha
 | **Pass B** — `ATOLE_CAPTURE=1`, `--dump-frame-on-present 1,2,3,10,30`, 120 s | Frame 1 BMP `captures/frame-1-1798174603475.bmp` 3840×2160 24-bit: `nonblack_pct=0.00`, `mean=0.00,0.00,0.00`; frame 2 BMP `captures/frame-2-1798174607704.bmp`: also 0.00 % / all pixels zero (independently checked); frames 3/10/30 not reached: `queue_idle_wait_timed_out` (+13.4 s), `memory_watchdog_abort` (+14.1 s), `frame_dump_readback_failed hr=0x8007000e bytes=33177600`, `present_failed hr=0x887a0005 frame=3`, `device_removed_reason hr=0x887a0006` (`DEVICE_HUNG`) at +15.2 s; 0 failed PSOs before removal (2 `root_sig_failed` after), 0 `MAP_INVALIDHEAP`; exit `0x80000003` at 25.5 s |
 | Cold-cache probes (previous binaries, same session) | Two 120 s capture-off/capture probes showed 1 real present, no device removal and 0 failures while the title was still in compute-PSO precompile (10 / 116 new compute shaders translated); as the shader cache warmed (~102k hits) the title advanced to actual draw-frame submission and the `DEVICE_HUNG` above reproduced in three consecutive runs (clean, trace, capture) |
 
-### Interpretation
+### Hito 4A interpretation (superseded by Hito 4B above)
 
 - The real swap chain, placed-view/sampler virtualization, descriptor-table translation and topology fixes work up to the point where the title submits its first real draw frames (`DrawInstanced` vc=3). `MAP_INVALIDHEAP` and the deferred-table stubs are gone; the final-tree 120 s probe shows 0 `MAP_INVALIDHEAP`, 0 `console_root_table_deferred` and 5 compute PSOs failing translation at the tail (`GFX10_code_at_…:_a_descriptor_read_only_as_data_is_not_supported`, guarded/no usable replacement on this Vega 8 config), so PSO creation is not 100 % clean.
 - The current blocker is a **GPU hang (`0x887a0006`, DEVICE_HUNG) on the first real draw-frame submission** (frames 2–3; the trace shows only 3-vertex `DrawInstanced` calls, `bindings=0/1` root-table binds and legacy-barrier translation). It is reproducible with a warm shader cache, leads to `queue_idle_wait_timed_out`, and under memory pressure the UMA watchdog refuses further commits (`memory_watchdog_abort`, process commit ~16.9 GiB, system commit ~28.9–29.0 GiB) and the title exits via `0x80000003`.
@@ -79,6 +98,6 @@ Continue Hito 4 bring-up: replace the headless present with a real DXGI swap cha
 
 ## Next atomic task
 
-1. Isolate the frame-2/3 GPU hang: inspect the traced frame-2 command list/root-table binds (`native_root_table` slot 0 `bindings=0/1`, handle values) and compare against the synthesized host root signature; test with a minimal root-table bind / barrier subset and check whether `DEVICE_HUNG` is caused by descriptor-table contents, barrier translation, or memory pressure (repeat with reduced commit if possible). Also re-check the `present_failed`/`device_removed_reason` path and the 33 MB readback allocation. Separately, check whether the 5 failing compute shaders (`GFX10_code … a_descriptor_read_only_as_data_is_not_supported`) have a usable replacement/miss form for this Vega 8 configuration or a translator fallback.
-2. Once frames present without hanging, capture frame 2+ content and check `DispatchMesh`/mesh PSOs; then record capture-off median/p95/p99 and matched visual evidence, and update `UPSTREAM.md` if a `mesh-hybrid-rs v0.10.10` delta is ported.
-3. Optional cleanup: port the `mesh-hybrid-rs v0.10.10` delta (local checkout `8e6ee29`) into `refs/`/`crates/atole-mh` in a separate signed commit.
+1. Explain and fix the black frames (frame 2+): inspect the four draws' render targets/pixel shader outputs, the `console_placed_view … result=null` texture views (`title_va_backing` lookup) and the user-data values; verify whether the presented plane/back-buffer copy reads the rendered target.
+2. Continue the title's compute-PSO precompile (the shader cache warms ~70 shaders per run) until real rendering passes and a mesh PSO/`DispatchMesh` appear; re-examine the 5 refused compute shaders (`a_descriptor_read_only_as_data_is_not_supported`) for a translator fallback (outside `d3d12_host`/`console_list`).
+3. Once non-black frames present, record capture-off median/p95/p99 and matched visual evidence, and update `UPSTREAM.md` if a `mesh-hybrid-rs v0.10.10` delta is ported.

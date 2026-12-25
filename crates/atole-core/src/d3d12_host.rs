@@ -47,8 +47,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use atole_amd_fallback::AmdPolicy;
 use atole_shader_replace::{ApplyOptions, ApplyOutcome, Replacements, WAVE32_UNSUPPORTED_REASON};
 use larp_shader::emit::{
-    HostShader, StaticSampler, UserData, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE,
-    SLOT_TABLES, USER_DATA_SPACE,
+    HostShader, StaticSampler, UserData, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE,
+    PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_TABLES, USER_DATA_SPACE,
+    USER_PROMOTED_SRV_SHIFTS,
 };
 use larp_shader::{HwStage, RootType};
 use mh_d3d12_raw::com::ComPtr;
@@ -63,6 +64,7 @@ use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY};
 
 use crate::console_list::{self, ConsoleListDesc};
+use crate::console_heap::GpuHandleTranslation;
 use crate::console_queue;
 use crate::gpu::{self, HostGpuProbe};
 use crate::logging;
@@ -2312,6 +2314,7 @@ pub(crate) struct PromotedSamplerBinding {
 #[derive(Clone, Debug, Default)]
 struct PsoLayout {
     has_user_data: bool,
+    user_dwords_total: u32,
     root_bindings: HashMap<(u8, u8), u32>,
     user_constants: HashMap<(u8, u32), Vec<u32>>,
     table_user_dwords: HashMap<u8, Vec<u32>>,
@@ -2393,6 +2396,7 @@ fn build_root_signature_plan(
         .unwrap_or(0);
     if max_user_dwords > 0 {
         layout.has_user_data = true;
+        layout.user_dwords_total = max_user_dwords;
         params.push(root_constants_parameter(
             0,
             USER_DATA_SPACE,
@@ -3001,14 +3005,140 @@ pub(crate) struct PsoRootBinding {
     _root_keepalive: Option<Arc<HostRootSignatureKeepAlive>>,
     pub is_compute: bool,
     pub has_user_data: bool,
+    pub user_dwords_total: u32,
     pub root_bindings: HashMap<(u8, u8), u32>,
     pub user_constants: HashMap<(u8, u32), Vec<u32>>,
     pub table_user_dwords: HashMap<u8, Vec<u32>>,
     pub promoted_table_srvs: Vec<PromotedTableBinding>,
     pub promoted_table_uavs: Vec<PromotedTableBinding>,
     pub promoted_samplers: Vec<PromotedSamplerBinding>,
+    /// Static table CBVs/SRVs promoted to native root descriptors
+    /// (`b128..`/`t128..` in `ROOT_CBV_SPACE`); bound from the table entry
+    /// when the title binds `table_slot`.
+    pub promoted_cbvs: Vec<PromotedRootBinding>,
+    pub promoted_srvs: Vec<PromotedRootBinding>,
+    /// User-data dword holding `USER_PROMOTED_SRV_SHIFTS`, if the stage
+    /// reads it.
+    pub promoted_srv_shifts_dword: Option<u32>,
     pub table_list_counts: HashMap<u8, u32>,
     pub dynamic_table_lists: HashSet<u8>,
+    /// Trace-only stage labels/hashes and host root-signature parameter
+    /// summary (empty unless `ATOLE_TRACE_MESH_HOOKS` is set at creation).
+    pub trace_stages: Vec<(String, &'static str, u32)>,
+    pub trace_plan: Vec<String>,
+    pub trace_stage_meta: Vec<String>,
+}
+
+fn describe_root_signature_plan(plan: &RootSignaturePlan) -> Vec<String> {
+    let mut out = Vec::with_capacity(plan.params.len());
+    for (index, param) in plan.params.iter().enumerate() {
+        // SAFETY: every constructor sets the union arm that matches
+        // `parameter_type` (root table/constants/descriptor helpers above).
+        let text = unsafe {
+            match param.parameter_type {
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let table = param.anonymous.descriptor_table;
+                    let mut s = format!("[{index}] table ranges={}", table.num_descriptor_ranges);
+                    if table.num_descriptor_ranges > 0 && !table.p_descriptor_ranges.is_null() {
+                        let range = *table.p_descriptor_ranges;
+                        s.push_str(&format!(
+                            " r0(type={} n={} reg={} space={} flags=0x{:x} off={})",
+                            range.range_type,
+                            range.num_descriptors,
+                            range.base_shader_register,
+                            range.register_space,
+                            range.flags,
+                            range.offset_in_descriptors_from_table_start
+                        ));
+                    }
+                    s
+                }
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let constants = param.anonymous.constants;
+                    format!(
+                        "[{index}] consts reg={} space={} n={}",
+                        constants.shader_register,
+                        constants.register_space,
+                        constants.num_32bit_values
+                    )
+                }
+                other => {
+                    let descriptor = param.anonymous.descriptor;
+                    format!(
+                        "[{index}] desc type={other} reg={} space={} flags=0x{:x}",
+                        descriptor.shader_register, descriptor.register_space, descriptor.flags
+                    )
+                }
+            }
+        };
+        out.push(text);
+    }
+    if !plan.samplers.is_empty() {
+        out.push(format!("static_samplers={}", plan.samplers.len()));
+    }
+    if plan.flags != 0 {
+        out.push(format!("flags=0x{:x}", plan.flags));
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromotedRootBinding {
+    pub host_param: u32,
+    pub table_slot: u8,
+    pub entry: u32,
+    pub max_bytes: u32,
+    /// Bit-field index in `USER_PROMOTED_SRV_SHIFTS` for promoted root SRVs.
+    pub shift_index: u8,
+}
+
+fn promote_root_bindings(
+    stages: &[(&HostShader, u32)],
+    layout: &PsoLayout,
+) -> (Vec<PromotedRootBinding>, Vec<PromotedRootBinding>) {
+    let mut cbvs: Vec<PromotedRootBinding> = Vec::new();
+    let mut srvs: Vec<PromotedRootBinding> = Vec::new();
+    for (stage, _) in stages {
+        for &(b_reg, table_slot, entry) in &stage.promoted_cbvs {
+            let Some(&host_param) = layout.root_bindings.get(&(b_reg, 0)) else {
+                continue;
+            };
+            let binding = PromotedRootBinding {
+                host_param,
+                table_slot,
+                entry,
+                max_bytes: 0,
+                shift_index: b_reg.saturating_sub(PROMOTED_CBV_BASE),
+            };
+            if !cbvs.contains(&binding) {
+                cbvs.push(binding);
+            }
+        }
+        for &(t_reg, table_slot, entry, max_bytes) in &stage.promoted_srvs {
+            let Some(&host_param) = layout.root_bindings.get(&(t_reg, 1)) else {
+                continue;
+            };
+            let binding = PromotedRootBinding {
+                host_param,
+                table_slot,
+                entry,
+                max_bytes,
+                shift_index: t_reg.saturating_sub(PROMOTED_SRV_BASE),
+            };
+            // The same promoted root SRV may be listed with different bounds;
+            // keep the largest for diagnostics/binding.
+            if let Some(existing) = srvs.iter_mut().find(|existing| {
+                existing.host_param == binding.host_param
+                    && existing.table_slot == binding.table_slot
+                    && existing.entry == binding.entry
+            }) {
+                existing.max_bytes = existing.max_bytes.max(binding.max_bytes);
+            } else {
+                srvs.push(binding);
+            }
+        }
+    }
+    (cbvs, srvs)
 }
 
 fn build_pso_root_binding(
@@ -3016,25 +3146,84 @@ fn build_pso_root_binding(
     host_root: usize,
     is_compute: bool,
     root_keepalive: Arc<HostRootSignatureKeepAlive>,
+    trace_stages: Vec<(String, &'static str, u32)>,
 ) -> PsoRootBinding {
     // The layout comes from the same builder that serializes the host root
     // signature, so parameter indexes cannot drift from the plan.
-    let layout = build_root_signature_plan(stages, is_compute, false)
-        .map(|plan| plan.layout)
-        .unwrap_or_default();
+    let traced = trace_mesh_hooks();
+    let (layout, trace_plan) = match build_root_signature_plan(stages, is_compute, false) {
+        Ok(plan) => {
+            let trace_plan = if traced {
+                describe_root_signature_plan(&plan)
+            } else {
+                Vec::new()
+            };
+            (plan.layout, trace_plan)
+        }
+        Err(_) => (PsoLayout::default(), Vec::new()),
+    };
+    let (promoted_cbvs, promoted_srvs) = promote_root_bindings(stages, &layout);
+    let promoted_srv_shifts_dword = user_data_shift_dword(stages);
+    let trace_stage_meta = if traced {
+        stages
+            .iter()
+            .map(|(stage, visibility)| {
+                let user_data: Vec<String> = stage
+                    .user_data
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "u{}:s{}:{:?}:d{}",
+                            entry.index, entry.slot, entry.root, entry.dword
+                        )
+                    })
+                    .collect();
+                let promoted_cbvs: Vec<String> = stage
+                    .promoted_cbvs
+                    .iter()
+                    .map(|&(b_reg, table_slot, entry)| {
+                        format!("b{b_reg}/t{table_slot}/e{entry}")
+                    })
+                    .collect();
+                let promoted_srvs: Vec<String> = stage
+                    .promoted_srvs
+                    .iter()
+                    .map(|&(t_reg, table_slot, entry, max)| {
+                        format!("t{t_reg}/t{table_slot}/e{entry}/max{max}")
+                    })
+                    .collect();
+                format!(
+                    "vis={visibility} user_data=[{}] promoted_cbvs=[{}] promoted_srvs=[{}] user_dwords={}",
+                    user_data.join(","),
+                    promoted_cbvs.join(","),
+                    promoted_srvs.join(","),
+                    stage.user_data_dwords(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     PsoRootBinding {
         host_root,
         _root_keepalive: Some(root_keepalive),
         is_compute,
         has_user_data: layout.has_user_data,
+        user_dwords_total: layout.user_dwords_total,
         root_bindings: layout.root_bindings,
         user_constants: layout.user_constants,
         table_user_dwords: layout.table_user_dwords,
         promoted_table_srvs: layout.promoted_table_srvs,
         promoted_table_uavs: layout.promoted_table_uavs,
         promoted_samplers: layout.promoted_samplers,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_srv_shifts_dword,
         table_list_counts: layout.table_list_counts,
         dynamic_table_lists: layout.dynamic_table_lists,
+        trace_stages: if traced { trace_stages } else { Vec::new() },
+        trace_plan,
+        trace_stage_meta,
     }
 }
 
@@ -3050,6 +3239,7 @@ pub(crate) fn register_pso_root_binding(
     stages: &[(&HostShader, u32)],
     root: ComPtr<ID3D12RootSignature>,
     is_compute: bool,
+    trace_stages: Vec<(String, &'static str, u32)>,
 ) {
     if pso.is_null() {
         return;
@@ -3064,6 +3254,7 @@ pub(crate) fn register_pso_root_binding(
         host_root,
         is_compute,
         keepalive,
+        trace_stages,
     ));
     pso_root_bindings()
         .lock()
@@ -3071,11 +3262,97 @@ pub(crate) fn register_pso_root_binding(
         .insert(pso as usize, binding);
 }
 
+fn log_traced_pso_binding(pso: *mut c_void, binding: &PsoRootBinding, pc: *mut c_void) {
+    let mut root_bindings: Vec<String> = binding
+        .root_bindings
+        .iter()
+        .map(|(&(slot, kind), &param)| format!("{slot}/{kind}->{param}"))
+        .collect();
+    root_bindings.sort();
+    let promoted_srvs: Vec<String> = binding
+        .promoted_table_srvs
+        .iter()
+        .map(|entry| {
+            format!(
+                "hp={} slot={} n={} entries={:?}",
+                entry.host_param, entry.table_slot, entry.count, entry.entries
+            )
+        })
+        .collect();
+    let promoted_uavs: Vec<String> = binding
+        .promoted_table_uavs
+        .iter()
+        .map(|entry| {
+            format!(
+                "hp={} slot={} n={} entries={:?}",
+                entry.host_param, entry.table_slot, entry.count, entry.entries
+            )
+        })
+        .collect();
+    let promoted_samplers: Vec<String> = binding
+        .promoted_samplers
+        .iter()
+        .map(|entry| {
+            format!(
+                "hp={} slot={} first={} n={}",
+                entry.host_param, entry.table_slot, entry.first_entry, entry.count
+            )
+        })
+        .collect();
+    let mut user_constants: Vec<String> = binding
+        .user_constants
+        .iter()
+        .map(|(&(slot, dword), targets)| format!("{slot}:{dword}->{targets:?}"))
+        .collect();
+    user_constants.sort();
+    let mut table_user: Vec<String> = binding
+        .table_user_dwords
+        .iter()
+        .map(|(slot, dwords)| format!("{slot}->{dwords:?}"))
+        .collect();
+    table_user.sort();
+    let mut table_hints: Vec<String> = binding
+        .table_list_counts
+        .iter()
+        .map(|(slot, count)| format!("{slot}->{count}"))
+        .collect();
+    table_hints.sort();
+    let mut dynamic_lists: Vec<u8> = binding.dynamic_table_lists.iter().copied().collect();
+    dynamic_lists.sort_unstable();
+    let stages: Vec<String> = binding
+        .trace_stages
+        .iter()
+        .map(|(hash, label, visibility)| format!("{label}:{hash}:vis={visibility}"))
+        .collect();
+    logging::info(format_args!(
+        "stage=native_pso_binding pso=0x{:x} pc=0x{:x} compute={} host_root=0x{:x} has_user_data={} stages=[{}] root_bindings=[{}] promoted_srvs=[{}] promoted_uavs=[{}] promoted_samplers=[{}] user_constants=[{}] table_user=[{}] table_list_counts=[{}] dynamic_lists={:?} stage_meta=[{}] plan=[{}]",
+        pso as usize,
+        pc as usize,
+        binding.is_compute,
+        binding.host_root,
+        binding.has_user_data,
+        stages.join(" "),
+        root_bindings.join(" "),
+        promoted_srvs.join(" | "),
+        promoted_uavs.join(" | "),
+        promoted_samplers.join(" | "),
+        user_constants.join(" "),
+        table_user.join(" "),
+        table_hints.join(" "),
+        dynamic_lists,
+        binding.trace_stage_meta.join(" || "),
+        binding.trace_plan.join(" | "),
+    ));
+}
+
 #[derive(Default)]
 struct ListRootContext {
     binding: Option<Arc<PsoRootBinding>>,
     title_graphics_rs: usize,
     title_compute_rs: usize,
+    /// Packed `USER_PROMOTED_SRV_SHIFTS` (2-bit bias fields) for the current
+    /// promoted root SRVs of `binding`.
+    srv_shift_bits: u32,
 }
 
 fn list_root_contexts() -> &'static Mutex<std::collections::HashMap<usize, ListRootContext>> {
@@ -3091,12 +3368,93 @@ pub(crate) fn note_list_pso(pc: *mut c_void, pso: *mut c_void) {
         .unwrap_or_else(|e| e.into_inner())
         .get(&(pso as usize))
         .cloned();
-    list_root_contexts()
+    if trace_mesh_hooks() && !pso.is_null() {
+        match binding.as_ref() {
+            Some(binding) => log_traced_pso_binding(pso, binding, pc),
+            None => logging::info(format_args!(
+                "stage=native_pso_binding_missing pso=0x{:x} pc=0x{:x}",
+                pso as usize, pc as usize
+            )),
+        }
+    }
+    let mut map = list_root_contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ctx = map.entry(pc as usize).or_default();
+    let changed = match (ctx.binding.as_ref(), binding.as_ref()) {
+        (Some(old), Some(new)) => old.host_root != new.host_root,
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        ctx.srv_shift_bits = 0;
+    }
+    ctx.binding = binding;
+}
+
+/// Initializes the host user-data root constants of the active native binding
+/// (all dwords zero) after its host root signature is bound, so no shader reads
+/// uninitialized root constants before the title sets them.
+pub(crate) fn init_host_user_data(pc: *mut c_void, graphics: bool) {
+    let Some(binding) = collect_list_binding(pc, graphics) else {
+        return;
+    };
+    if binding.has_user_data {
+        let total = (binding.user_dwords_total as usize).min(64);
+        if total > 0 {
+            let zeros = [0u32; 64];
+            // SAFETY: live command list, host user-data parameter 0, and a
+            // local zero array of at most 64 dwords.
+            unsafe {
+                pc_set_root_32bit_constants(pc, graphics, 0, &zeros[..total], 0);
+            }
+        }
+    }
+    if let Some(ctx) = list_root_contexts()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(pc as usize)
-        .or_default()
-        .binding = binding;
+        .get_mut(&(pc as usize))
+    {
+        ctx.srv_shift_bits = 0;
+    }
+}
+
+fn update_srv_shift_bits(pc: *mut c_void, graphics: bool, updates: &[(u8, u32)]) -> u32 {
+    let mut map = list_root_contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(ctx) = map.get_mut(&(pc as usize)) else {
+        return 0;
+    };
+    let Some(binding) = ctx.binding.as_ref() else {
+        return 0;
+    };
+    if binding.is_compute == graphics {
+        return 0;
+    }
+    ctx.srv_shift_bits = pack_srv_shift_bits(ctx.srv_shift_bits, updates);
+    ctx.srv_shift_bits
+}
+
+fn pack_srv_shift_bits(bits: u32, updates: &[(u8, u32)]) -> u32 {
+    let mut packed = bits;
+    for &(index, bias_dwords) in updates {
+        if index < 16 {
+            let shift = 2 * u32::from(index);
+            packed &= !(3u32 << shift);
+            packed |= (bias_dwords & 3) << shift;
+        }
+    }
+    packed
+}
+
+fn user_data_shift_dword(stages: &[(&HostShader, u32)]) -> Option<u32> {
+    stages
+        .iter()
+        .flat_map(|(stage, _)| stage.user_data.iter())
+        .find_map(|entry| {
+            (entry.root == RootType::Other(USER_PROMOTED_SRV_SHIFTS)).then_some(entry.index)
+        })
 }
 
 /// Forgets all cached native root-binding state for a command list (called on
@@ -4031,6 +4389,75 @@ unsafe fn pc_set_root_32bit_constant(
     }
 }
 
+// SAFETY: `pc` is a live ID3D12GraphicsCommandList; slot 38/37 is
+// SetGraphics/ComputeRootConstantBufferView with a valid host VA.
+unsafe fn pc_set_root_cbv(pc: *mut c_void, graphics: bool, param: u32, va: u64) {
+    let slot = if graphics { 38 } else { 37 };
+    // SAFETY: command-list vtable slot 38/37 is SetGraphics/ComputeRoot-
+    // ConstantBufferView.
+    let Some(entry) = (unsafe { pc_cl_slot(pc, slot) }) else {
+        return;
+    };
+    // SAFETY: the vtable entry has the SetRootConstantBufferView ABI.
+    let f: unsafe extern "system" fn(*mut c_void, u32, u64) =
+        unsafe { std::mem::transmute(entry) };
+    // SAFETY: live command list, valid root parameter and host VA.
+    unsafe {
+        f(pc, param, va);
+    }
+}
+
+// SAFETY: `pc` is a live ID3D12GraphicsCommandList; slot 40/39 is
+// SetGraphics/ComputeRootShaderResourceView with a valid host VA.
+unsafe fn pc_set_root_srv(pc: *mut c_void, graphics: bool, param: u32, va: u64) {
+    let slot = if graphics { 40 } else { 39 };
+    // SAFETY: command-list vtable slot 40/39 is SetGraphics/ComputeRoot-
+    // ShaderResourceView.
+    let Some(entry) = (unsafe { pc_cl_slot(pc, slot) }) else {
+        return;
+    };
+    // SAFETY: the vtable entry has the SetRootShaderResourceView ABI.
+    let f: unsafe extern "system" fn(*mut c_void, u32, u64) =
+        unsafe { std::mem::transmute(entry) };
+    // SAFETY: live command list, valid root parameter and host VA.
+    unsafe {
+        f(pc, param, va);
+    }
+}
+
+// SAFETY: `pc` is a live ID3D12GraphicsCommandList; slot 36/35 is
+// SetGraphics/ComputeRoot32BitConstants with a slice of at most 64 dwords.
+unsafe fn pc_set_root_32bit_constants(
+    pc: *mut c_void,
+    graphics: bool,
+    param: u32,
+    values: &[u32],
+    offset: u32,
+) {
+    if values.is_empty() {
+        return;
+    }
+    let slot = if graphics { 36 } else { 35 };
+    // SAFETY: command-list vtable slot 36/35 is SetGraphics/ComputeRoot-
+    // 32BitConstants.
+    let Some(entry) = (unsafe { pc_cl_slot(pc, slot) }) else {
+        return;
+    };
+    // SAFETY: the vtable entry has the SetRoot32BitConstants ABI.
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32) =
+        unsafe { std::mem::transmute(entry) };
+    // SAFETY: live command list, valid root parameter and readable values.
+    unsafe {
+        f(
+            pc,
+            param,
+            values.len() as u32,
+            values.as_ptr().cast::<c_void>(),
+            offset,
+        );
+    }
+}
+
 fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -4647,6 +5074,88 @@ pub(crate) fn bind_null_root_uav_table(pc: *mut c_void, graphics: bool, host_par
     true
 }
 
+/// Reads `dwords` 32-bit words at `address` when the range is readable host
+/// memory (title-space descriptor memory or a PC descriptor heap slot).
+fn dump_title_words(address: u64, dwords: usize) -> Option<Vec<u32>> {
+    let bytes = dwords.checked_mul(4)?;
+    if address == 0 || !readable_range(address, bytes) {
+        return None;
+    }
+    let mut out = vec![0u32; dwords];
+    // SAFETY: `readable_range` verified `bytes` readable bytes at `address`;
+    // `copy_nonoverlapping` into an owned `Vec<u32>` needs no alignment.
+    unsafe {
+        std::ptr::copy_nonoverlapping(address as *const u32, out.as_mut_ptr(), dwords);
+    }
+    Some(out)
+}
+
+/// Binds a promoted root descriptor table (space-2 SRV/UAV table or sampler
+/// table) from records at the title's table entries. Each entry whose record
+/// matches `expected_kind` copies its created host descriptor into a
+/// contiguous internal ring; missing/invalid entries get the internal null
+/// descriptor. Returns the number of entries resolved from records.
+// SAFETY: `host` and `handles` are live; descriptors are copied between live
+// heaps of the same type and bound to a valid host root parameter on `pc`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn bind_recorded_table(
+    host: &HostState,
+    handles: &InternalHandles,
+    pc: *mut c_void,
+    graphics: bool,
+    heap: Option<GpuHandleTranslation>,
+    host_param: u32,
+    count: u32,
+    entries: &[(u32, u32)],
+    desc_kind: TableDescKind,
+    expected_kind: u32,
+) -> u32 {
+    let count = count.max(1);
+    let null_kind = match desc_kind {
+        TableDescKind::Srv => NullDescKind::Srv,
+        TableDescKind::Uav => NullDescKind::Uav,
+        TableDescKind::Sampler => NullDescKind::Sampler,
+    };
+    // SAFETY: internal ring allocation stays within bounded slot counts.
+    let Some((ring_cpu, ring_gpu, step)) =
+        (unsafe { alloc_dynamic_slots(handles, desc_kind, count) })
+    else {
+        let gpu = internal_null_gpu(handles, &null_kind);
+        // SAFETY: binds the internal null descriptor array.
+        unsafe {
+            pc_set_root_descriptor_table(pc, graphics, host_param, gpu);
+        }
+        return 0;
+    };
+    let null_cpu = internal_null_cpu(handles, &null_kind);
+    let mut resolved = 0u32;
+    for offset in 0..count {
+        let dest_cpu = ring_cpu + u64::from(offset) * step;
+        let record = entries
+            .iter()
+            .find(|&&(entry_offset, _)| entry_offset == offset)
+            .and_then(|&(_, entry)| heap.and_then(|h| record_for_table_entry(h, entry)))
+            .filter(|record| record.kind == expected_kind && record.src_pc_cpu != 0);
+        let src_cpu = match record {
+            Some(record) => {
+                resolved += 1;
+                record.src_pc_cpu
+            }
+            None => null_cpu,
+        };
+        // SAFETY: copies one descriptor between live descriptor heaps of the
+        // same type.
+        unsafe {
+            copy_descriptors_simple(host, desc_kind, dest_cpu, src_cpu);
+        }
+    }
+    // SAFETY: binds the contiguous dynamic descriptor range.
+    unsafe {
+        pc_set_root_descriptor_table(pc, graphics, host_param, ring_gpu);
+    }
+    resolved
+}
+
 /// Translates and binds a title `SetGraphics/ComputeRootDescriptorTable` for
 /// the active native PSO binding. Returns true when the native path handled
 /// the call.
@@ -4675,12 +5184,50 @@ pub(crate) unsafe fn bind_native_root_table(
     };
     let call_index = NATIVE_TABLE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if trace_mesh_hooks() && call_index <= 64 {
+        let details: Vec<String> = resolved
+            .bindings
+            .iter()
+            .map(|action| match action {
+                NativeTableBind::Direct {
+                    host_param,
+                    gpu_handle,
+                } => format!("direct(hp={host_param} gpu=0x{gpu_handle:x})"),
+                NativeTableBind::Null {
+                    host_param,
+                    kind,
+                    count,
+                } => format!("null(hp={host_param} kind={kind:?} n={count})"),
+                NativeTableBind::Copy {
+                    host_param,
+                    kind,
+                    sources,
+                } => format!("copy(hp={host_param} kind={kind:?} sources={sources:?})"),
+            })
+            .collect();
+        let heap_text = heap.map_or_else(
+            || "none".to_owned(),
+            |h| {
+                format!(
+                    "kind={} base_slot={} heap_count={} step={} host_gpu=0x{:x} pc_gpu_start=0x{:x} pc_cpu_start=0x{:x} title_start=0x{:x}",
+                    h.kind,
+                    h.base_slot,
+                    h.heap_count,
+                    h.step,
+                    h.host_gpu,
+                    h.pc_gpu_start,
+                    h.pc_cpu_start,
+                    h.title_start
+                )
+            },
+        );
         logging::info(format_args!(
-            "stage=native_root_table graphics={graphics} slot={title_slot} handle=0x{handle:x} heap_kind={:?} bindings={} table_list={} user_dwords={:?} pc=0x{:x}",
-            heap.map(|h| h.kind),
+            "stage=native_root_table graphics={graphics} slot={title_slot} handle=0x{handle:x} heap=[{heap_text}] bindings={} table_list={} user_dwords={:?} host_root=0x{:x} plan=[{}] detail=[{}] pc=0x{:x}",
             resolved.bindings.len(),
             resolved.table_list.is_some(),
             resolved.user_dwords,
+            binding.host_root,
+            binding.trace_plan.join(" | "),
+            details.join(" "),
             pc as usize
         ));
     }
@@ -4694,7 +5241,34 @@ pub(crate) unsafe fn bind_native_root_table(
         NATIVE_TABLE_UNMAPPED.fetch_add(1, Ordering::Relaxed);
     }
 
+    // Host parameters backed by promoted tables are resolved from descriptor
+    // records below instead of the direct title-heap handle range.
+    let mut recorded_params: Vec<u32> = Vec::new();
+    for promoted in &binding.promoted_table_srvs {
+        if promoted.table_slot == title_slot_u8 {
+            recorded_params.push(promoted.host_param);
+        }
+    }
+    for promoted in &binding.promoted_table_uavs {
+        if promoted.table_slot == title_slot_u8 {
+            recorded_params.push(promoted.host_param);
+        }
+    }
+    for promoted in &binding.promoted_samplers {
+        if promoted.table_slot == title_slot_u8 {
+            recorded_params.push(promoted.host_param);
+        }
+    }
+
     for action in &resolved.bindings {
+        let host_param = match action {
+            NativeTableBind::Direct { host_param, .. }
+            | NativeTableBind::Null { host_param, .. }
+            | NativeTableBind::Copy { host_param, .. } => *host_param,
+        };
+        if recorded_params.contains(&host_param) {
+            continue;
+        }
         match action {
             NativeTableBind::Direct {
                 host_param,
@@ -4761,7 +5335,195 @@ pub(crate) unsafe fn bind_native_root_table(
         }
     }
 
+    // Promoted space-2 tables and sampler tables: copy each recorded source
+    // descriptor into the internal ring and bind that contiguous range.
+    let mut recorded_tables = 0u32;
+    for promoted in &binding.promoted_table_srvs {
+        if promoted.table_slot != title_slot_u8 {
+            continue;
+        }
+        // SAFETY: copies the recorded SRV descriptors of this live table into
+        // the internal ring and binds the resulting table on `pc`.
+        recorded_tables += unsafe {
+            bind_recorded_table(
+                host,
+                &handles,
+                pc,
+                graphics,
+                heap,
+                promoted.host_param,
+                promoted.count,
+                &promoted.entries,
+                TableDescKind::Srv,
+                RECORD_KIND_SRV,
+            )
+        };
+    }
+    for promoted in &binding.promoted_table_uavs {
+        if promoted.table_slot != title_slot_u8 {
+            continue;
+        }
+        // SAFETY: copies the recorded UAV descriptors of this live table into
+        // the internal ring and binds the resulting table on `pc`.
+        recorded_tables += unsafe {
+            bind_recorded_table(
+                host,
+                &handles,
+                pc,
+                graphics,
+                heap,
+                promoted.host_param,
+                promoted.count,
+                &promoted.entries,
+                TableDescKind::Uav,
+                RECORD_KIND_UAV,
+            )
+        };
+    }
+    for promoted in &binding.promoted_samplers {
+        if promoted.table_slot != title_slot_u8 {
+            continue;
+        }
+        let entries: Vec<(u32, u32)> = (0..promoted.count)
+            .map(|i| (i, promoted.first_entry + i))
+            .collect();
+        // SAFETY: copies the recorded sampler descriptors of this live table
+        // into the internal ring and binds the resulting table on `pc`.
+        recorded_tables += unsafe {
+            bind_recorded_table(
+                host,
+                &handles,
+                pc,
+                graphics,
+                heap,
+                promoted.host_param,
+                promoted.count,
+                &entries,
+                TableDescKind::Sampler,
+                RECORD_KIND_SAMPLER,
+            )
+        };
+    }
+
+    // Promoted static table CBVs/SRVs are root descriptors in the host root
+    // signature and must be bound whenever the title binds their table.
+    let mut promoted_cbv_count = 0u32;
+    let mut promoted_srv_count = 0u32;
+    let mut shift_updates: Vec<(u8, u32)> = Vec::new();
+    for promoted in &binding.promoted_cbvs {
+        if promoted.table_slot != title_slot_u8 {
+            continue;
+        }
+        promoted_cbv_count += 1;
+        let record = heap.and_then(|h| record_for_table_entry(h, promoted.entry));
+        let va = record
+            .filter(|record| record.kind == RECORD_KIND_CBV && record.aux_va != 0)
+            .map_or(handles.zero_srv_gpu, |record| record.aux_va);
+        if trace_mesh_hooks() && call_index <= 64 {
+            logging::info(format_args!(
+                "stage=native_promoted_cbv graphics={graphics} param={} entry={} va=0x{va:x} record={}",
+                promoted.host_param,
+                promoted.entry,
+                record.is_some()
+            ));
+        }
+        // SAFETY: live command list, valid root parameter and the record's
+        // 256-byte-aligned host CBV VA (or the internal zero buffer).
+        unsafe {
+            pc_set_root_cbv(pc, graphics, promoted.host_param, va);
+        }
+    }
+    for promoted in &binding.promoted_srvs {
+        if promoted.table_slot != title_slot_u8 {
+            continue;
+        }
+        promoted_srv_count += 1;
+        let needed = u64::from(promoted.max_bytes.max(16));
+        let mut va = handles.zero_srv_gpu;
+        let mut bias_dwords = 0u32;
+        let record = heap.and_then(|h| record_for_table_entry(h, promoted.entry));
+        if let Some(record) = record {
+            if record.kind == RECORD_KIND_SRV
+                && record.aux_va != 0
+                && record.aux_va & 3 == 0
+                && u64::from(record.aux_size) >= needed
+            {
+                let bias = record.aux_va & 15;
+                va = record.aux_va - bias;
+                bias_dwords = (bias >> 2) as u32;
+            }
+        }
+        shift_updates.push((promoted.shift_index, bias_dwords));
+        if trace_mesh_hooks() && call_index <= 64 {
+            logging::info(format_args!(
+                "stage=native_promoted_srv graphics={graphics} param={} entry={} va=0x{va:x} bias_dwords={bias_dwords} record={}",
+                promoted.host_param, promoted.entry, record.is_some()
+            ));
+        }
+        // SAFETY: live command list, valid root parameter and the record's
+        // 16-byte-aligned host SRV VA (or the internal zero buffer).
+        unsafe {
+            pc_set_root_srv(pc, graphics, promoted.host_param, va);
+        }
+    }
+    if promoted_srv_count > 0 {
+        if let Some(shifts_dword) = binding.promoted_srv_shifts_dword {
+            let shifts = update_srv_shift_bits(pc, graphics, &shift_updates);
+            // SAFETY: writes one dword of the host user-data root parameter.
+            unsafe {
+                pc_set_root_32bit_constant(pc, graphics, 0, shifts, shifts_dword);
+            }
+        }
+    }
+    if trace_mesh_hooks() && call_index <= 64 && promoted_cbv_count + promoted_srv_count > 0 {
+        logging::info(format_args!(
+            "stage=native_root_table_promoted graphics={graphics} slot={title_slot} cbvs={promoted_cbv_count} srvs={promoted_srv_count} recorded_tables={recorded_tables} user_dwords={}",
+            binding.user_dwords_total
+        ));
+    }
+
     if let Some(request) = resolved.table_list {
+        // Table-list readers index the bound view heap by slot; materialize
+        // each table entry's recorded descriptor at its title slot index so
+        // `ResourceDescriptorHeap[slot]` sees a live view (or a null view when
+        // the entry has no record).
+        if let (Some(h), Some(base)) = (heap, request.base_slot) {
+            if h.kind == 0 {
+                let count = request.count.min(h.heap_count.saturating_sub(base));
+                for offset in 0..count {
+                    let record = record_for_table_entry(h, offset);
+                    let dest_pc_cpu = h
+                        .pc_cpu_start
+                        .wrapping_add(u64::from(base + offset).saturating_mul(h.step));
+                    let (src_cpu, kind) = match record {
+                        Some(record)
+                            if record.src_pc_cpu != 0
+                                && record.src_pc_cpu != dest_pc_cpu
+                                && (record.kind == RECORD_KIND_SRV
+                                    || record.kind == RECORD_KIND_UAV) =>
+                        {
+                            (
+                                record.src_pc_cpu,
+                                if record.kind == RECORD_KIND_UAV {
+                                    TableDescKind::Uav
+                                } else {
+                                    TableDescKind::Srv
+                                },
+                            )
+                        }
+                        _ => (
+                            internal_null_cpu(&handles, &NullDescKind::Srv),
+                            TableDescKind::Srv,
+                        ),
+                    };
+                    // SAFETY: copies one descriptor between live view heaps
+                    // of the same type.
+                    unsafe {
+                        copy_descriptors_simple(host, kind, dest_pc_cpu, src_cpu);
+                    }
+                }
+            }
+        }
         let list_key = (request.base_slot, request.count);
         let words = match request.base_slot {
             Some(base) => table_list_words(base, request.count),
@@ -5018,6 +5780,8 @@ unsafe fn handle_placed_view(
     desc_words.copy_from_slice(&normalized[..10]);
     desc_words = pc_placed_desc_words(desc_words);
     let is_buffer = resource_words[0] == 1;
+    let mut record_aux_va = 0u64;
+    let mut record_aux_size = 0u32;
     let outcome = if is_buffer {
         let _ = PLACED_BUFFER_CALLS.fetch_add(1, Ordering::Relaxed);
         let fields = placed_buffer_fields(unordered, &desc_words);
@@ -5074,6 +5838,10 @@ unsafe fn handle_placed_view(
         }
         if let Some(resource) = shadow {
             // SAFETY: shadow is a live upload buffer covering the view bytes.
+            record_aux_va = unsafe { resource_gpu_va(resource) };
+            record_aux_size = u64::from(num)
+                .saturating_mul(element)
+                .min(u64::from(u32::MAX)) as u32;
             unsafe {
                 create_placed_view_descriptor(
                     host,
@@ -5160,6 +5928,20 @@ unsafe fn handle_placed_view(
             PlacedViewOutcome::NullTexture
         }
     };
+    register_descriptor_record(
+        handle,
+        dest_cpu,
+        HostRecord {
+            kind: if unordered {
+                RECORD_KIND_UAV
+            } else {
+                RECORD_KIND_SRV
+            },
+            src_pc_cpu: dest_cpu,
+            aux_va: record_aux_va,
+            aux_size: record_aux_size,
+        },
+    );
     if trace_mesh_hooks() && specific < 8 {
         let (result, resource_kind) = match outcome {
             PlacedViewOutcome::BoundBuffer => ("bound", "buffer"),
@@ -5224,6 +6006,16 @@ unsafe fn handle_sampler_x(
             dest_cpu,
         );
     }
+    register_descriptor_record(
+        handle,
+        dest_cpu,
+        HostRecord {
+            kind: RECORD_KIND_SAMPLER,
+            src_pc_cpu: dest_cpu,
+            aux_va: 0,
+            aux_size: 0,
+        },
+    );
     let bound = SAMPLER_X_BOUND.fetch_add(1, Ordering::Relaxed) + 1;
     if trace_mesh_hooks() && bound <= 8 {
         logging::info(format_args!(
@@ -5782,7 +6574,15 @@ fn graphics_pso_impl(
                     .iter()
                     .map(|stage| (&stage.host, stage.visibility))
                     .collect();
-                register_pso_root_binding(pso, &stages, root, false);
+                let trace_stages = if trace_mesh_hooks() {
+                    inputs
+                        .iter()
+                        .map(|input| (input.hash_hex.clone(), input.label, input.visibility))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                register_pso_root_binding(pso, &stages, root, false, trace_stages);
             }
         }
     }
@@ -5913,11 +6713,17 @@ fn compute_pso_impl(
         // SAFETY: original succeeded and `out` is the caller's out pointer.
         let pso = unsafe { *out };
         if !pso.is_null() {
+            let trace_stages = if trace_mesh_hooks() {
+                vec![(input.hash_hex.clone(), input.label, input.visibility)]
+            } else {
+                Vec::new()
+            };
             register_pso_root_binding(
                 pso,
                 &[(&shader, D3D12_SHADER_VISIBILITY_ALL)],
                 root,
                 true,
+                trace_stages,
             );
         }
     }
@@ -6058,6 +6864,7 @@ unsafe fn pipeline_stream_impl(
 
     let mut shaders: Vec<HostShader> = Vec::new();
     let mut visibilities: Vec<u32> = Vec::new();
+    let mut trace_stages: Vec<(String, &'static str, u32)> = Vec::new();
     let mut item_shader: Vec<Option<usize>> = vec![None; items.len()];
     let mut first_hash_hex = "0000000000000000".to_owned();
     let mut has_graphics_stage = false;
@@ -6115,6 +6922,9 @@ unsafe fn pipeline_stream_impl(
         }
         if it.typ != 6 {
             has_graphics_stage = true;
+        }
+        if trace_mesh_hooks() {
+            trace_stages.push((input.hash_hex.clone(), input.label, visibility));
         }
         let shader_idx = shaders.len();
         shaders.push(shader);
@@ -6212,7 +7022,7 @@ unsafe fn pipeline_stream_impl(
         if !out.is_null() && !(*out).is_null() {
             // SAFETY: `out` is a valid out pointer written by the original call.
             let pso = unsafe { *out };
-            register_pso_root_binding(pso, &stages, root, is_compute);
+            register_pso_root_binding(pso, &stages, root, is_compute, trace_stages);
         }
         log_pso_created_and_summary(host, kind);
     }
@@ -7830,6 +8640,275 @@ fn readable_range(addr: u64, len: usize) -> bool {
     true
 }
 
+fn writable_range(addr: u64, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+    };
+    const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    let Some(end) = (addr as usize).checked_add(len) else {
+        return false;
+    };
+    let mut cursor = addr as usize;
+    while cursor < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: VirtualQuery only inspects the process address range.
+        let written = unsafe {
+            VirtualQuery(
+                cursor as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if written == 0
+            || info.State & MEM_COMMIT == 0
+            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
+            || info.Protect & WRITABLE == 0
+        {
+            return false;
+        }
+        let base = info.BaseAddress as usize;
+        let Some(region_end) = base.checked_add(info.RegionSize) else {
+            return false;
+        };
+        if region_end <= cursor {
+            return false;
+        }
+        cursor = region_end.min(end);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Title descriptor records
+// ---------------------------------------------------------------------------
+//
+// The title fills its descriptor tables in its own placement memory: its
+// table-fill code copies whole 32-byte view slots (16-byte sampler slots)
+// around, without calling the runtime copy methods. Each descriptor we create
+// therefore writes a small record header at the start of the title's slot; the
+// title's copies carry it to every table slot that references the view, and
+// table binds decode it back to the host descriptor handle and view data.
+
+const RECORD_MAGIC: u32 = 0x4154_4F4C; // "ATOL"
+const RECORD_KIND_SRV: u32 = 0;
+const RECORD_KIND_UAV: u32 = 1;
+const RECORD_KIND_CBV: u32 = 2;
+const RECORD_KIND_SAMPLER: u32 = 3;
+
+#[derive(Clone, Copy)]
+struct HostRecord {
+    kind: u32,
+    /// PC CPU descriptor handle holding the created host descriptor.
+    src_pc_cpu: u64,
+    /// Host VA for promoted root CBV/SRV binds (0 when not applicable).
+    aux_va: u64,
+    /// Visible byte size for promoted root SRVs.
+    aux_size: u32,
+}
+
+fn host_records() -> &'static Mutex<Vec<HostRecord>> {
+    static RECORDS: OnceLock<Mutex<Vec<HostRecord>>> = OnceLock::new();
+    RECORDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn direct_records() -> &'static Mutex<HashMap<u64, HostRecord>> {
+    static RECORDS: OnceLock<Mutex<HashMap<u64, HostRecord>>> = OnceLock::new();
+    RECORDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn content_records32() -> &'static Mutex<HashMap<[u8; 32], HostRecord>> {
+    static RECORDS: OnceLock<Mutex<HashMap<[u8; 32], HostRecord>>> = OnceLock::new();
+    RECORDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn content_records16() -> &'static Mutex<HashMap<[u8; 32], HostRecord>> {
+    static RECORDS: OnceLock<Mutex<HashMap<[u8; 32], HostRecord>>> = OnceLock::new();
+    RECORDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers a created descriptor: writes the record header into title
+/// placement memory and/or keys the descriptor's PC bytes so title memory
+/// copies made from non-placement (PC heap) slots are recognized at bind time.
+fn register_descriptor_record(title_cpu: u64, pc_cpu: u64, record: HostRecord) {
+    emit_descriptor_record(title_cpu, record);
+    if pc_cpu == 0 {
+        return;
+    }
+    let size = if record.kind == RECORD_KIND_SAMPLER {
+        16
+    } else {
+        32
+    };
+    let Some(words) = dump_title_words(pc_cpu, size / 4) else {
+        return;
+    };
+    let mut bytes = Vec::with_capacity(size);
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let digest = *blake3::hash(&bytes).as_bytes();
+    if size == 16 {
+        content_records16()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest, record);
+    } else {
+        content_records32()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest, record);
+    }
+}
+
+/// Writes the 16-byte record header into the title's descriptor slot (when the
+/// slot lives in title placement memory) and registers the host record.
+fn emit_descriptor_record(title_cpu: u64, record: HostRecord) {
+    if title_cpu == 0 {
+        return;
+    }
+    let id = {
+        let mut records = host_records().lock().unwrap_or_else(|e| e.into_inner());
+        let id = records.len() as u32;
+        records.push(record);
+        id
+    };
+    let translated = crate::console_heap::translate_cpu_handle(title_cpu);
+    if translated == title_cpu {
+        // Non-placement heap: the title's CPU handle is real PC descriptor
+        // handle memory. Keep the record in a side registry keyed by handle.
+        if translated != 0 {
+            direct_records()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(translated, record);
+        }
+        return;
+    }
+    if writable_range(title_cpu, 16) {
+        let header = [RECORD_MAGIC, record.kind, id, 0u32];
+        // SAFETY: writable_range verified 16 writable title bytes at title_cpu.
+        unsafe {
+            std::ptr::copy_nonoverlapping(header.as_ptr().cast::<u8>(), title_cpu as *mut u8, 16);
+        }
+        return;
+    }
+    if translated != 0 {
+        direct_records()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(translated, record);
+    }
+}
+
+/// Resolves the host record of a title descriptor-table entry `entry`, relative
+/// to the slot where the title's table handle starts.
+fn record_for_table_entry(heap: GpuHandleTranslation, entry: u32) -> Option<HostRecord> {
+    let slot = heap.base_slot.checked_add(entry)?;
+    if slot >= heap.heap_count {
+        return None;
+    }
+    let title_addr = heap
+        .title_start
+        .wrapping_add(u64::from(slot).saturating_mul(heap.step));
+    let slot_bytes: usize = if heap.kind == 1 { 16 } else { 32 };
+    if let Some(words) = dump_title_words(title_addr, slot_bytes / 4) {
+        if words[0] == RECORD_MAGIC {
+            let kind = words[1];
+            let id = words[2];
+            if let Some(&record) = host_records()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id as usize)
+            {
+                if record.kind == kind {
+                    return Some(record);
+                }
+            }
+        }
+        // A table entry copied from a non-placement (PC heap) slot carries the
+        // PC descriptor's bytes; recognize them by content.
+        let mut bytes = Vec::with_capacity(slot_bytes);
+        for word in &words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let record = if heap.kind == 1 {
+            content_records16()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&digest)
+                .copied()
+        } else {
+            content_records32()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&digest)
+                .copied()
+        };
+        if let Some(record) = record {
+            return Some(record);
+        }
+    }
+    let pc_cpu = heap
+        .pc_cpu_start
+        .wrapping_add(u64::from(slot).saturating_mul(heap.step));
+    direct_records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pc_cpu)
+        .copied()
+}
+
+/// Mirrors record headers/registry entries after a title `CopyDescriptors*`
+/// call between slots of `src_start`/`dest_start` (title-space or PC handles).
+fn propagate_records(src_start: u64, dest_start: u64, count: u32, heap_type: u32) {
+    if count == 0 || src_start == 0 || dest_start == 0 {
+        return;
+    }
+    let step = if heap_type == 1 { 16u64 } else { 32u64 };
+    let src_pc = crate::console_heap::translate_cpu_handle(src_start);
+    let dest_pc = crate::console_heap::translate_cpu_handle(dest_start);
+    let limit = count.min(4096);
+    for i in 0..limit {
+        let off = u64::from(i) * step;
+        let title_src = src_start.wrapping_add(off);
+        let title_dest = dest_start.wrapping_add(off);
+        if title_src != src_pc.wrapping_add(off) && title_dest != dest_pc.wrapping_add(off) {
+            if let Some(words) = dump_title_words(title_src, 4) {
+                if words[0] == RECORD_MAGIC && writable_range(title_dest, 16) {
+                    // SAFETY: source header readable and destination 16 bytes
+                    // writable in the title's placement descriptor memory.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            title_src as *const u8,
+                            title_dest as *mut u8,
+                            16,
+                        );
+                    }
+                }
+            }
+        }
+        let src_cpu = src_pc.wrapping_add(off);
+        let dest_cpu = dest_pc.wrapping_add(off);
+        if src_cpu != 0 && dest_cpu != 0 {
+            let record = direct_records()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&src_cpu)
+                .copied();
+            if let Some(record) = record {
+                direct_records()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dest_cpu, record);
+            }
+        }
+    }
+}
+
 type RawVaCbvKey = (u64, u64);
 type RawVaCbvEntry = (usize, u64);
 type RawVaCbvMap = Mutex<std::collections::HashMap<RawVaCbvKey, RawVaCbvEntry>>;
@@ -8048,17 +9127,41 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     local[1] = (location >> 32) as u32;
     local[2] = size;
     if trace_mesh_hooks() {
+        let title_words = if dest != 0 && !crate::console_heap::translate_cpu_handle(dest).eq(&dest) {
+            dump_title_words(dest, 8)
+                .map(|w| w.iter().map(|v| format!("{v:08x}")).collect::<Vec<_>>().join(","))
+        } else {
+            None
+        };
         logging::info(format_args!(
-            "stage=trace_desc op=cbv this=0x{:x} desc=0x{:x} local={local:08x?} raw_location=0x{raw_location:x} location=0x{location:x} title_translated={} dest=0x{dest:x}->0x{:x}",
+            "stage=trace_desc op=cbv this=0x{:x} desc=0x{:x} local={local:08x?} raw_location=0x{raw_location:x} location=0x{location:x} title_translated={} dest=0x{dest:x}->0x{:x} title_words={:?}",
             this as usize,
             desc as usize,
             translated_location.is_some(),
-            translate_descriptor(dest)
+            translate_descriptor(dest),
+            title_words
         ));
     }
     // SAFETY: forwarded with a translated destination descriptor handle and
     // a 256-byte-aligned CBV size/address.
     unsafe { original(this, local.as_ptr().cast(), translate_descriptor(dest)) };
+    let record_va = if raw_location != 0
+        && (location != raw_location || translated_location == Some(raw_location))
+    {
+        location
+    } else {
+        0
+    };
+    register_descriptor_record(
+        dest,
+        translate_descriptor(dest),
+        HostRecord {
+            kind: RECORD_KIND_CBV,
+            src_pc_cpu: translate_descriptor(dest),
+            aux_va: record_va,
+            aux_size: size,
+        },
+    );
     if trace_mesh_hooks() {
         logging::info(format_args!("stage=trace_desc op=cbv_done"));
     }
@@ -8134,6 +9237,44 @@ unsafe fn console_view_desc_missing(desc: *const c_void) -> bool {
     words.iter().all(|&word| word == 0)
 }
 
+/// Host buffer VA and byte size for a buffer view's record (0 when the view
+/// is not a non-empty buffer view or the resource has no GPU VA).
+// SAFETY: `desc` may be null or a readable 40-byte view description; `resource`
+// may be null or a live PC resource.
+unsafe fn buffer_view_record_aux(
+    resource: *mut c_void,
+    desc: *const c_void,
+    unordered: bool,
+) -> (u64, u32) {
+    if resource.is_null() || desc.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: caller passes a readable 40-byte PC view description.
+    let words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
+    if words[1] != 1 {
+        return (0, 0);
+    }
+    let fields = placed_buffer_fields(unordered, &words);
+    if fields.num_elements == 0 || fields.element_bytes == 0 {
+        return (0, 0);
+    }
+    // SAFETY: `resource` is a live PC resource.
+    let resource_va = unsafe { resource_gpu_va(resource) };
+    if resource_va == 0 {
+        return (0, 0);
+    }
+    let Some(offset) = fields.first_element.checked_mul(fields.element_bytes) else {
+        return (0, 0);
+    };
+    let Some(va) = resource_va.checked_add(offset) else {
+        return (0, 0);
+    };
+    let Some(bytes) = u64::from(fields.num_elements).checked_mul(fields.element_bytes) else {
+        return (0, 0);
+    };
+    (va, bytes.min(u64::from(u32::MAX)) as u32)
+}
+
 unsafe extern "system" fn hook_create_shader_resource_view(
     this: *mut c_void,
     mut resource: *mut c_void,
@@ -8182,10 +9323,21 @@ unsafe extern "system" fn hook_create_shader_resource_view(
     } else {
         desc
     };
+    let (aux_va, aux_size) = unsafe { buffer_view_record_aux(resource, desc, false) };
     // SAFETY: forwarded with a translated destination descriptor handle and
     // a non-null PC description (benign null-view desc when the caller passed
     // NULL).
     unsafe { original(this, resource, desc, translate_descriptor(dest)) };
+    register_descriptor_record(
+        dest,
+        translate_descriptor(dest),
+        HostRecord {
+            kind: RECORD_KIND_SRV,
+            src_pc_cpu: translate_descriptor(dest),
+            aux_va,
+            aux_size,
+        },
+    );
 }
 
 unsafe extern "system" fn hook_create_unordered_access_view(
@@ -8244,9 +9396,20 @@ unsafe extern "system" fn hook_create_unordered_access_view(
     } else {
         desc
     };
+    let (aux_va, aux_size) = unsafe { buffer_view_record_aux(resource, desc, true) };
     // SAFETY: forwarded with a translated destination descriptor handle and a
     // non-null PC description (null-view desc when the caller passed NULL).
     unsafe { original(this, resource, counter, desc, translate_descriptor(dest)) };
+    register_descriptor_record(
+        dest,
+        translate_descriptor(dest),
+        HostRecord {
+            kind: RECORD_KIND_UAV,
+            src_pc_cpu: translate_descriptor(dest),
+            aux_va,
+            aux_size,
+        },
+    );
 }
 
 unsafe extern "system" fn hook_create_render_target_view(
@@ -8341,6 +9504,16 @@ unsafe extern "system" fn hook_create_sampler(
     // SAFETY: forwarded with a translated destination descriptor handle and a
     // non-null sampler description.
     unsafe { original(this, desc, translate_descriptor(dest)) };
+    register_descriptor_record(
+        dest,
+        translate_descriptor(dest),
+        HostRecord {
+            kind: RECORD_KIND_SAMPLER,
+            src_pc_cpu: translate_descriptor(dest),
+            aux_va: 0,
+            aux_size: 0,
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8392,8 +9565,54 @@ unsafe extern "system" fn hook_copy_descriptors(
             src_ptr,
             src_sizes,
             heap_type,
-        )
-    };
+        );
+    }
+    // Mirror the record headers/registry entries range by range (source ranges
+    // are consumed sequentially to fill destination ranges).
+    if !dest_starts.is_null()
+        && !src_starts.is_null()
+        && !dest_sizes.is_null()
+        && !src_sizes.is_null()
+        && num_dest_ranges > 0
+        && num_src_ranges > 0
+    {
+        let step = if heap_type == 1 { 16u64 } else { 32u64 };
+        let mut src_index = 0usize;
+        // SAFETY: checked non-null above and counts are the API arguments.
+        let mut src_left = unsafe { *src_sizes };
+        let mut src_offset = 0u64;
+        for dest_index in 0..num_dest_ranges as usize {
+            // SAFETY: `dest_index` is within `num_dest_ranges` and checked non-null.
+            let dest_start = unsafe { *dest_starts.add(dest_index) };
+            let mut dest_left = unsafe { *dest_sizes.add(dest_index) };
+            let mut dest_offset = 0u64;
+            while dest_left > 0 && src_index < num_src_ranges as usize {
+                let take = dest_left.min(src_left);
+                // SAFETY: `src_index < num_src_ranges` and `src_starts` was
+                // checked non-null above.
+                let src_start = unsafe { *src_starts.add(src_index) };
+                propagate_records(
+                    src_start.wrapping_add(src_offset.wrapping_mul(step)),
+                    dest_start.wrapping_add(dest_offset.wrapping_mul(step)),
+                    take,
+                    heap_type,
+                );
+                dest_left -= take;
+                dest_offset += u64::from(take);
+                src_left -= take;
+                src_offset += u64::from(take);
+                if src_left == 0 {
+                    src_index += 1;
+                    if src_index < num_src_ranges as usize {
+                        // SAFETY: `src_index < num_src_ranges` and
+                        // `src_sizes` was checked non-null above.
+                        src_left = unsafe { *src_sizes.add(src_index) };
+                        src_offset = 0;
+                    }
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn hook_copy_descriptors_simple(
@@ -8424,8 +9643,9 @@ unsafe extern "system" fn hook_copy_descriptors_simple(
             translate_descriptor(dest_start),
             translate_descriptor(src_start),
             heap_type,
-        )
-    };
+        );
+    }
+    propagate_records(src_start, dest_start, num_descriptors, heap_type);
 }
 
 /// Console slot 76 `CreateCommittedResourceX` shares PC slot 27's ABI (the
@@ -9806,6 +11026,7 @@ mod tests {
             heap_count,
             pc_cpu_start,
             pc_gpu_start,
+            title_start: pc_cpu_start,
         }
     }
 
@@ -9815,6 +11036,7 @@ mod tests {
             _root_keepalive: None,
             is_compute: false,
             has_user_data: true,
+            user_dwords_total: 8,
             root_bindings: HashMap::from([((5u8, 2u8), 4u32), ((5, 1), 5), ((SLOT_TABLES, 1), 6)]),
             user_constants: HashMap::new(),
             table_user_dwords: HashMap::from([(5u8, vec![3u32])]),
@@ -9852,6 +11074,12 @@ mod tests {
             }],
             table_list_counts: HashMap::from([(5u8, 4u32)]),
             dynamic_table_lists: HashSet::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_srv_shifts_dword: None,
+            trace_stages: Vec::new(),
+            trace_plan: Vec::new(),
+            trace_stage_meta: Vec::new(),
         }
     }
 
@@ -10199,5 +11427,120 @@ mod tests {
         positive_secondary[11] = 0.0f32.to_bits();
         positive_secondary[12] = 1.0f32.to_bits();
         assert_eq!(console_sampler_desc(&positive_secondary).mip_lod_bias, 1.0);
+    }
+
+    #[test]
+    fn promoted_root_bindings_map_host_params_and_shift_fields() {
+        let mut stage = synthetic_host_shader();
+        stage.root_cbvs = vec![128];
+        stage.root_srvs = vec![128];
+        stage.root_uavs = Vec::new();
+        stage.promoted_cbvs = vec![(128, 0, 2)];
+        stage.promoted_srvs = vec![(128, 0, 0, 64)];
+        stage.promoted_table_srvs.clear();
+        stage.promoted_table_uavs.clear();
+        stage.promoted_samplers.clear();
+        stage.slot_views.clear();
+        stage.constant_reads.clear();
+        stage.promoted_bundle = 0;
+        stage.user_data = vec![UserData {
+            index: 9,
+            slot: 0,
+            root: RootType::Other(USER_PROMOTED_SRV_SHIFTS),
+            dword: 0,
+        }];
+        let stages = [(&stage, 5u32)];
+        let plan = build_root_signature_plan(&stages, false, false).expect("plan");
+        let (cbvs, srvs) = promote_root_bindings(&stages, &plan.layout);
+        assert_eq!(cbvs.len(), 1);
+        assert_eq!(cbvs[0].host_param, plan.layout.root_bindings[&(128, 0)]);
+        assert_eq!((cbvs[0].table_slot, cbvs[0].entry), (0, 2));
+        assert_eq!(srvs.len(), 1);
+        assert_eq!(srvs[0].host_param, plan.layout.root_bindings[&(128, 1)]);
+        assert_eq!(
+            (srvs[0].table_slot, srvs[0].entry, srvs[0].max_bytes),
+            (0, 0, 64)
+        );
+        assert_eq!(srvs[0].shift_index, 0);
+        assert_eq!(user_data_shift_dword(&stages), Some(9));
+    }
+
+    #[test]
+    fn srv_shift_bits_pack_and_clear_two_bit_fields() {
+        let mut bits = pack_srv_shift_bits(0, &[(0, 3), (15, 2), (3, 1)]);
+        assert_eq!(bits & 3, 3);
+        assert_eq!((bits >> 30) & 3, 2);
+        assert_eq!((bits >> 6) & 3, 1);
+        bits = pack_srv_shift_bits(bits, &[(0, 0), (3, 2)]);
+        assert_eq!(bits & 3, 0);
+        assert_eq!((bits >> 6) & 3, 2);
+        assert_eq!((bits >> 30) & 3, 2);
+        assert_eq!(pack_srv_shift_bits(bits, &[(16, 3)]), bits);
+    }
+
+    #[test]
+    fn descriptor_record_roundtrips_and_matches_copied_descriptor_bytes() {
+        let key = 0x7777_0001usize;
+        let mut slots = [[0u32; 8]; 4];
+        let title_start = slots.as_ptr() as u64;
+        crate::console_heap::register_test_heap(
+            key,
+            crate::console_heap::test_heap_record(
+                0,
+                title_start,
+                title_start + 4 * 32,
+                0x1235_0000_0000,
+                0x1234_0000_0000,
+                32,
+                4,
+                0,
+            ),
+        );
+        let heap =
+            crate::console_heap::translate_gpu_handle(0x1234_0000_0000 + 2 * 32)
+                .expect("fake heap gpu handle");
+        assert_eq!(heap.base_slot, 2);
+        let record = HostRecord {
+            kind: RECORD_KIND_CBV,
+            src_pc_cpu: 0x1235_0000_0100,
+            aux_va: 0x2222_0000,
+            aux_size: 256,
+        };
+        let title_slot = title_start + 2 * 32;
+        emit_descriptor_record(title_slot, record);
+        assert_eq!(slots[2][0], RECORD_MAGIC);
+        assert_eq!(slots[2][1], RECORD_KIND_CBV);
+        let resolved = record_for_table_entry(heap, 0).expect("record");
+        assert_eq!(resolved.kind, RECORD_KIND_CBV);
+        assert_eq!(resolved.src_pc_cpu, 0x1235_0000_0100);
+        assert_eq!(resolved.aux_va, 0x2222_0000);
+        assert_eq!(resolved.aux_size, 256);
+
+        // A slot holding raw PC descriptor bytes copied from a non-placement
+        // heap is recognized by its content hash.
+        let raw_slot = [0x1122u32, 0x3344, 0x5566, 0x7788, 9, 10, 11, 12];
+        slots[3] = raw_slot;
+        assert_eq!(slots[3], raw_slot);
+        let mut bytes = Vec::new();
+        for word in raw_slot {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let byte_record = HostRecord {
+            kind: RECORD_KIND_SRV,
+            src_pc_cpu: 0x1235_0000_0200,
+            aux_va: 0x3333_0000,
+            aux_size: 64,
+        };
+        content_records32()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest, byte_record);
+        let resolved = record_for_table_entry(heap, 1).expect("content record");
+        assert_eq!(
+            (resolved.kind, resolved.aux_va, resolved.aux_size),
+            (RECORD_KIND_SRV, 0x3333_0000, 64)
+        );
+        crate::console_heap::unregister_test_heap(key);
     }
 }

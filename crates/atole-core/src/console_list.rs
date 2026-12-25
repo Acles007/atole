@@ -1801,6 +1801,30 @@ unsafe extern "system" fn list_om_set_render_targets(
                     ptr: crate::console_heap::translate_cpu_handle(handle) as usize,
                 });
             }
+            if trace_on() {
+                let raw: Vec<String> = slice.iter().map(|h| format!("0x{h:x}")).collect();
+                let pcv: Vec<String> = translated_handles
+                    .iter()
+                    .map(|h| format!("0x{:x}", h.ptr))
+                    .collect();
+                let valid: Vec<&str> = translated_handles
+                    .iter()
+                    .map(|h| {
+                        if crate::console_heap::is_valid_pc_cpu_handle(h.ptr as u64) {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                    })
+                    .collect();
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=set_targets_detail count={count} raw=[{}] pc=[{}] valid=[{}] depth_pc=0x{translated_depth:x} depth_valid={}",
+                    raw.join(","),
+                    pcv.join(","),
+                    valid.join(","),
+                    crate::console_heap::is_valid_pc_cpu_handle(translated_depth)
+                ));
+            }
             translated_handles.as_ptr()
         } else {
             handles.cast::<D3D12CpuDescriptorHandle>()
@@ -1934,6 +1958,16 @@ unsafe extern "system" fn list_set_descriptor_heaps(
             count,
             heaps_ptr
         );
+        if trace_on() {
+            let resolved: Vec<String> = mapped
+                .iter()
+                .map(|p| format!("0x{:x}", *p as usize))
+                .collect();
+            crate::logging::info(format_args!(
+                "stage=trace_cl op=set_heaps_detail count={count} resolved=[{}]",
+                resolved.join(",")
+            ));
+        }
     });
 }
 
@@ -1944,6 +1978,11 @@ unsafe fn bind_internal_root_params(pc: *mut c_void, graphics: bool) {
     use crate::d3d12_host::InternalRootBinding;
     let bindings = crate::d3d12_host::internal_root_bindings(pc, graphics);
     for (param, binding) in bindings {
+        if trace_on() {
+            crate::logging::info(format_args!(
+                "stage=trace_cl op=internal_root graphics={graphics} param={param} binding={binding:?}"
+            ));
+        }
         match binding {
             InternalRootBinding::Table(gpu) => {
                 let slot = if graphics { 32 } else { 31 };
@@ -2034,6 +2073,9 @@ unsafe fn set_root_signature_core(
     // SAFETY: binds the internal pseudo-root descriptors for the host root
     // signature just set on this live command list.
     bind_internal_root_params(pc, graphics);
+    // Initialize host user-data root constants (zeroed) so no native shader
+    // reads an uninitialized parameter before the title sets its own values.
+    crate::d3d12_host::init_host_user_data(pc, graphics);
 }
 
 unsafe extern "system" fn list_set_compute_root_signature(
@@ -2178,8 +2220,20 @@ unsafe fn set_root_const1_core(
         pc, graphics, slot_index, offset, 1,
     ) {
         crate::d3d12_host::RootConstantLookup::Host(targets) => targets,
-        crate::d3d12_host::RootConstantLookup::Unused => Vec::new(),
+        crate::d3d12_host::RootConstantLookup::Unused => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_const1_unused graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset}"
+                ));
+            }
+            Vec::new()
+        }
         crate::d3d12_host::RootConstantLookup::Unknown => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_const1_unknown graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset}"
+                ));
+            }
             let slot = if graphics { 34 } else { 33 };
             let _ = pc_call!(
                 pc,
@@ -2192,6 +2246,11 @@ unsafe fn set_root_const1_core(
             return;
         }
     };
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=root_const1 graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset} targets={targets:?}"
+        ));
+    }
     let slot = if graphics { 34 } else { 33 };
     for host_dword in targets.first().into_iter().flatten() {
         let _ = pc_call!(
@@ -2256,8 +2315,19 @@ unsafe fn set_root_consts_core(
     }
     let slot = if graphics { 36 } else { 35 };
     match crate::d3d12_host::host_root_constant_targets(pc, graphics, slot_index, offset, count) {
-        crate::d3d12_host::RootConstantLookup::Unused => {}
+        crate::d3d12_host::RootConstantLookup::Unused => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_consts_unused graphics={graphics} title_slot={slot_index} count={count} offset={offset}"
+                ));
+            }
+        }
         crate::d3d12_host::RootConstantLookup::Unknown => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_consts_unknown graphics={graphics} title_slot={slot_index} count={count} offset={offset}"
+                ));
+            }
             let _ = pc_call!(
                 pc,
                 slot,
@@ -2269,6 +2339,20 @@ unsafe fn set_root_consts_core(
             );
         }
         crate::d3d12_host::RootConstantLookup::Host(targets) => {
+            if trace_on() {
+                let vals: Vec<String> = if values.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(values, count as usize)
+                        .iter()
+                        .map(|v| format!("0x{v:x}"))
+                        .collect()
+                };
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_consts graphics={graphics} title_slot={slot_index} count={count} offset={offset} values=[{}] targets={targets:?}",
+                    vals.join(",")
+                ));
+            }
             if values.is_null() {
                 return;
             }
@@ -2368,9 +2452,21 @@ unsafe fn set_root_va_core(
     );
     let (host_param, is_host_binding) = match lookup {
         crate::d3d12_host::RootParamLookup::Host(host_param) => (host_param, true),
-        crate::d3d12_host::RootParamLookup::Unused => return,
+        crate::d3d12_host::RootParamLookup::Unused => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_va_unused graphics={graphics} kind={va_kind} title_slot={slot_index} title_va=0x{address:x}"
+                ));
+            }
+            return;
+        }
         crate::d3d12_host::RootParamLookup::Unknown => (slot_index, false),
     };
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=root_va graphics={graphics} kind={va_kind} title_slot={slot_index} host_param={host_param} title_va=0x{address:x} host_va=0x{host_address:x} host_binding={is_host_binding}"
+        ));
+    }
     if va_kind == 2 && slot_index < 64 && is_host_binding {
         // Root UAVs below slot 64 are one-view descriptor tables in the
         // synthesized host root signature; bind a valid null table rather than
