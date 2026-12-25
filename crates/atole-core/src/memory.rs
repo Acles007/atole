@@ -173,6 +173,16 @@ impl MemoryWatchdog {
         self.limit_mb
     }
 
+    /// Updates the UMA ceiling in MiB (zero selects [`DEFAULT_UMA_LIMIT_MIB`];
+    /// any nonzero value is clamped to at least 1 MiB).
+    pub fn set_limit_mb(&mut self, limit_mb: u64) {
+        self.limit_mb = if limit_mb == 0 {
+            DEFAULT_UMA_LIMIT_MIB
+        } else {
+            limit_mb.max(1)
+        };
+    }
+
     pub fn evaluate(&self, used_mb: u64) -> WatchdogStatus {
         evaluate_memory_pressure(used_mb, self.limit_mb)
     }
@@ -388,6 +398,44 @@ pub(crate) fn admit_global_reservation_with_kind(
 ) -> bool {
     let decision = check_global_reservation(bytes);
     apply_watchdog_decision(decision, bytes, site, kind)
+}
+
+/// Computes the UMA memory-watchdog ceiling from the OS-visible usable RAM
+/// (`GlobalMemoryStatusEx` / `PhysicalTotal`) and the DXGI `LOCAL` video
+/// memory budget.
+///
+/// On an APU with dedicated VRAM carved out (e.g. 8 GiB `LOCAL` on a 32 GiB
+/// system, leaving ~23.9 GiB visible RAM), using usable RAM alone understates
+/// total memory and causes false trims/aborts. Combining both pools and taking
+/// 88% yields a safe ceiling aligned with the real hardware budget while
+/// scaling down cleanly on smaller machines.
+pub fn compute_uma_watchdog_limit_mib(usable_ram_mb: u64, dxgi_local_budget_mb: u64) -> u64 {
+    if usable_ram_mb == 0 {
+        return DEFAULT_UMA_LIMIT_MIB;
+    }
+    let total_mb = usable_ram_mb.saturating_add(dxgi_local_budget_mb);
+    let scaled = total_mb.saturating_mul(88) / 100;
+    if total_mb >= 4_096 {
+        scaled.max(4_096)
+    } else {
+        scaled.max(1)
+    }
+}
+
+/// Configures the process-wide UMA watchdog using the OS-reported usable RAM
+/// plus the DXGI `LOCAL` VRAM budget. Returns the applied limit in MiB.
+pub fn configure_global_watchdog_for_uma(dxgi_local_budget_mb: u64) -> u64 {
+    let usable_ram_mb = pagefile_info().ok().map(|p| p.physical_total_mb).unwrap_or(0);
+    let limit_mb = compute_uma_watchdog_limit_mib(usable_ram_mb, dxgi_local_budget_mb);
+    let mut watchdog = global_watchdog()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    watchdog.set_limit_mb(limit_mb);
+    drop(watchdog);
+    logging::info(format_args!(
+        "stage=memory_watchdog_configured usable_ram_mb={usable_ram_mb} dxgi_local_budget_mb={dxgi_local_budget_mb} limit_mb={limit_mb}"
+    ));
+    limit_mb
 }
 
 /// Process-wide UMA watchdog used by the host runtime.
@@ -1718,6 +1766,24 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(watchdog.reserved_mb(), 0);
         }
+    }
+
+    #[test]
+    fn uma_watchdog_limit_accounts_for_dedicated_local_vram() {
+        // 32 GiB APU with 8 GiB carved out (~23.9 GiB usable RAM + ~7.5 GiB LOCAL budget).
+        assert_eq!(compute_uma_watchdog_limit_mib(24_473, 7_680), 28_294);
+        // 32 GiB RAM with 512 MiB UMA carve-out.
+        assert_eq!(compute_uma_watchdog_limit_mib(32_256, 512), 28_835);
+        // 16 GiB RAM with 4 GiB LOCAL budget.
+        assert_eq!(compute_uma_watchdog_limit_mib(16_384, 4_096), 18_022);
+        // Zero usable RAM falls back to DEFAULT_UMA_LIMIT_MIB.
+        assert_eq!(
+            compute_uma_watchdog_limit_mib(0, 8_192),
+            DEFAULT_UMA_LIMIT_MIB
+        );
+        // Small machine scales safely below 4 GiB when total < 4 GiB.
+        assert_eq!(compute_uma_watchdog_limit_mib(2_048, 0), 1_802);
+        assert_eq!(compute_uma_watchdog_limit_mib(1, 0), 1);
     }
 
     #[test]

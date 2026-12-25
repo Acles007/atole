@@ -382,6 +382,7 @@ mod tests {
                 adapter_luid: 0,
                 dedicated_vram_mb: 0,
                 shared_system_memory_mb: 0,
+                video_memory: None,
                 driver_fingerprint: 0,
             },
             feature_level: 0xc100,

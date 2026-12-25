@@ -319,31 +319,51 @@ struct ShaderBytecode {
     bytecode_length: usize,
 }
 
-/// Strips console-only resource flags and converts console swizzle layout
-/// encodings (`0x100 | mode`) into a PC `D3D12_TEXTURE_LAYOUT` value.
+/// Strips console-only resource flags, converts console swizzle layout
+/// encodings (`0x100 | mode`) into a PC `D3D12_TEXTURE_LAYOUT` value, and
+/// remaps console-only/unsupported render-target/UAV formats to host stand-ins.
 fn sanitize_resource_desc(d: &mut mh_d3d12_raw::types::D3D12ResourceDesc) {
     // Console-only DXGI format codes (118..120) must be translated before the
     // PC runtime sees the description, or allocation/resource calls fail.
-    d.format = pc_format(d.format);
+    let mut fmt = pc_format(d.format);
     d.flags &= 0x3f;
     // PC rejects a resource that is both depth/stencil and UAV.
     if d.flags & 0x6 == 0x6 {
         d.flags &= !0x4;
     }
+    if d.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+        && (d.flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            != 0
+    {
+        fmt = target_format(fmt);
+    }
+    d.format = fmt;
     if d.layout > 1 {
         d.layout = if d.dimension == 1 { 1 } else { 0 };
     }
 }
 
 // ---------------------------------------------------------------------------
-// Console resource heap selection (CPU-mappable upload resources)
+// Console resource heap selection & VRAM telemetry
 // ---------------------------------------------------------------------------
 
 const RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleResourceOrigin {
+    /// `CreateResourceAtAddress` resources backed by title CPU VA.
+    /// `linear_texture` is true only for raw console linear layout
+    /// (`0x100` or `1`), which the title may `Map()` directly on CPU.
+    CreateAtAddress { linear_texture: bool },
+    /// `CreateCommittedResource` / `X` / `3` resources.
+    Committed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleHeapChoice {
-    /// Keep the requested (default) heap.
+    /// Keep the requested (default) heap (`LOCAL` dedicated VRAM on APU).
     Default,
     /// Create a buffer on a PC upload heap so `Map` succeeds.
     Upload,
@@ -351,6 +371,125 @@ enum ConsoleHeapChoice {
     /// (`D3D12_HEAP_TYPE_CUSTOM`, WRITE_BACK, L0, row-major) so `Map`
     /// succeeds; PC forbids textures on UPLOAD/READBACK heaps.
     CustomUma,
+}
+
+static HEAP_DEFAULT_LOCAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAP_DEFAULT_LOCAL_COUNT: AtomicU64 = AtomicU64::new(0);
+static HEAP_CUSTOM_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAP_CUSTOM_L0_COUNT: AtomicU64 = AtomicU64::new(0);
+static HEAP_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAP_UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
+static HEAP_OTHER_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAP_OTHER_COUNT: AtomicU64 = AtomicU64::new(0);
+static HEAP_TOTAL_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn record_heap_allocation(heap_type: u32, bytes: u64) {
+    match heap_type {
+        mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT => {
+            HEAP_DEFAULT_LOCAL_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            HEAP_DEFAULT_LOCAL_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        mh_d3d12_raw::types::D3D12_HEAP_TYPE_CUSTOM => {
+            HEAP_CUSTOM_L0_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            HEAP_CUSTOM_L0_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD => {
+            HEAP_UPLOAD_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            HEAP_UPLOAD_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            HEAP_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            HEAP_OTHER_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let total = HEAP_TOTAL_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if total.is_multiple_of(1024) {
+        if let Ok(h) = host() {
+            log_heap_vram_summary(h.probe.adapter.adapter_luid);
+        }
+    }
+}
+
+fn final_heap_type_for_telemetry(requested_heap: u32, choice: ConsoleHeapChoice) -> u32 {
+    match choice {
+        ConsoleHeapChoice::Upload => mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+        ConsoleHeapChoice::CustomUma => mh_d3d12_raw::types::D3D12_HEAP_TYPE_CUSTOM,
+        ConsoleHeapChoice::Default => requested_heap,
+    }
+}
+
+fn pct_of(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (part as f64 * 100.0) / total as f64
+    }
+}
+
+fn log_heap_vram_summary(adapter_luid: u64) {
+    static LAST_LOG: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let now = std::time::Instant::now();
+    {
+        let mut last = LAST_LOG
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *last {
+            if now.duration_since(prev) < std::time::Duration::from_secs(5) {
+                return;
+            }
+        }
+        *last = Some(now);
+    }
+    let default_bytes = HEAP_DEFAULT_LOCAL_BYTES.load(Ordering::Relaxed);
+    let custom_bytes = HEAP_CUSTOM_L0_BYTES.load(Ordering::Relaxed);
+    let upload_bytes = HEAP_UPLOAD_BYTES.load(Ordering::Relaxed);
+    let other_bytes = HEAP_OTHER_BYTES.load(Ordering::Relaxed);
+    let total_bytes = default_bytes
+        .saturating_add(custom_bytes)
+        .saturating_add(upload_bytes)
+        .saturating_add(other_bytes);
+    let default_count = HEAP_DEFAULT_LOCAL_COUNT.load(Ordering::Relaxed);
+    let custom_count = HEAP_CUSTOM_L0_COUNT.load(Ordering::Relaxed);
+    let upload_count = HEAP_UPLOAD_COUNT.load(Ordering::Relaxed);
+    let other_count = HEAP_OTHER_COUNT.load(Ordering::Relaxed);
+    if let Some(vm) = gpu::query_host_video_memory_by_luid(adapter_luid) {
+        logging::info(format_args!(
+            "stage=heap_vram_summary default_local_mb={} default_local_pct={:.1} default_count={} custom_l0_mb={} custom_l0_pct={:.1} custom_count={} upload_mb={} upload_pct={:.1} upload_count={} other_mb={} other_pct={:.1} other_count={} dxgi_local_usage_mb={} dxgi_local_budget_mb={} dxgi_non_local_usage_mb={} dxgi_non_local_budget_mb={}",
+            default_bytes >> 20,
+            pct_of(default_bytes, total_bytes),
+            default_count,
+            custom_bytes >> 20,
+            pct_of(custom_bytes, total_bytes),
+            custom_count,
+            upload_bytes >> 20,
+            pct_of(upload_bytes, total_bytes),
+            upload_count,
+            other_bytes >> 20,
+            pct_of(other_bytes, total_bytes),
+            other_count,
+            vm.local_usage_mb,
+            vm.local_budget_mb,
+            vm.non_local_usage_mb,
+            vm.non_local_budget_mb,
+        ));
+    } else {
+        logging::info(format_args!(
+            "stage=heap_vram_summary default_local_mb={} default_local_pct={:.1} default_count={} custom_l0_mb={} custom_l0_pct={:.1} custom_count={} upload_mb={} upload_pct={:.1} upload_count={} other_mb={} other_pct={:.1} other_count={} dxgi=unavailable",
+            default_bytes >> 20,
+            pct_of(default_bytes, total_bytes),
+            default_count,
+            custom_bytes >> 20,
+            pct_of(custom_bytes, total_bytes),
+            custom_count,
+            upload_bytes >> 20,
+            pct_of(upload_bytes, total_bytes),
+            upload_count,
+            other_bytes >> 20,
+            pct_of(other_bytes, total_bytes),
+            other_count,
+        ));
+    }
 }
 
 /// Decides whether a sanitized console resource on a default heap can be
@@ -363,18 +502,34 @@ fn choose_console_resource_heap(
     desc: &mut mh_d3d12_raw::types::D3D12ResourceDesc,
     requested_heap: u32,
 ) -> ConsoleHeapChoice {
-    choose_console_resource_heap_with_state(
+    choose_console_resource_heap_for_origin(
         desc,
         requested_heap,
         mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+        ConsoleResourceOrigin::Committed,
     )
 }
 
-fn choose_console_resource_heap_with_state(
+fn choose_console_resource_heap_for_origin(
     desc: &mut mh_d3d12_raw::types::D3D12ResourceDesc,
     requested_heap: u32,
     initial_state: u32,
+    origin: ConsoleResourceOrigin,
 ) -> ConsoleHeapChoice {
+    // `CreateResourceAtAddress` resources stay on `DEFAULT` (`LOCAL`
+    // dedicated VRAM on APU) except linear flag-free 2D textures (`0x100`/`1`),
+    // which the title may `Map()` directly on CPU (`CustomUma` avoids
+    // `MAP_INVALIDHEAP` / NULL-write crashes).
+    if let ConsoleResourceOrigin::CreateAtAddress { linear_texture } = origin {
+        if linear_texture
+            && desc.flags == 0
+            && desc.dimension == RESOURCE_DIMENSION_TEXTURE2D
+            && mapped_texture_layout(desc).is_some()
+        {
+            return ConsoleHeapChoice::CustomUma;
+        }
+        return ConsoleHeapChoice::Default;
+    }
     if requested_heap != mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT {
         return ConsoleHeapChoice::Default;
     }
@@ -806,6 +961,184 @@ unsafe fn wrap_mapped_texture(
 }
 
 // ---------------------------------------------------------------------------
+// Title-VA `Map`/`Unmap` wrapper for `DEFAULT` `CreateResourceAtAddress`
+// ---------------------------------------------------------------------------
+
+struct TitleVaMapState {
+    orig_release: usize,
+    address: usize,
+    size: usize,
+    dimension: u32,
+}
+
+fn title_va_mapped_resources() -> &'static Mutex<HashMap<usize, TitleVaMapState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, TitleVaMapState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn title_va_mapped_vtables() -> &'static Mutex<HashMap<usize, usize>> {
+    static TABLES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    TABLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// SAFETY: invoked through the patched COM vtable of a live `DEFAULT`
+// `CreateResourceAtAddress` resource. Returns the title's own backing virtual
+// address (Xbox D3D12 UMA semantics) without tripping PC `MAP_INVALIDHEAP`.
+unsafe extern "system" fn title_va_resource_map(
+    this: *mut c_void,
+    subresource: u32,
+    _read_range: *const c_void,
+    pp_data: *mut *mut c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = this as usize;
+    let state = {
+        let map = title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&key).map(|s| (s.address, s.size, s.dimension))
+    };
+    let Some((address, size, dimension)) = state else {
+        return E_FAIL;
+    };
+    if address == 0 {
+        return E_INVALIDARG;
+    }
+    if let Some(pp) = (!pp_data.is_null()).then_some(pp_data) {
+        if subresource != 0 {
+            static SUB_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !SUB_LOGGED.swap(true, Ordering::Relaxed) {
+                logging::warn(format_args!(
+                    "stage=title_va_map_nonzero_sub sub={subresource} address=0x{address:x} size={size} dim={dimension}"
+                ));
+            }
+        }
+        // SAFETY: `pp` was checked non-null and is the caller's writable out
+        // pointer; `address` is the title's backing VA validated at creation.
+        unsafe { *pp = address as *mut c_void };
+    }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if trace_mesh_hooks() && LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+        logging::info(format_args!(
+            "stage=title_va_map key=0x{key:x} sub={subresource} address=0x{address:x} size={size} dim={dimension}"
+        ));
+    }
+    windows_sys::Win32::Foundation::S_OK
+}
+
+// SAFETY: invoked through the patched COM vtable of a live `DEFAULT`
+// `CreateResourceAtAddress` resource. Backing memory is already title-owned.
+unsafe extern "system" fn title_va_resource_unmap(
+    _this: *mut c_void,
+    _subresource: u32,
+    _written_range: *const c_void,
+) {
+}
+
+// SAFETY: invoked through the patched COM vtable of a live `DEFAULT`
+// `CreateResourceAtAddress` resource. Forwards to the saved original Release
+// and removes tracking state when refcount reaches zero.
+unsafe extern "system" fn title_va_resource_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let key = this as usize;
+    let orig_release = {
+        let map = title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&key).map_or(0, |s| s.orig_release)
+    };
+    if orig_release == 0 {
+        return 0;
+    }
+    // SAFETY: `orig_release` is the real `IUnknown::Release` saved from this
+    // resource's incoming vtable.
+    let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(orig_release) };
+    // SAFETY: `this` is the live wrapped resource.
+    let result = unsafe { release_fn(this) };
+    if result == 0 {
+        title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+    result
+}
+
+/// Wraps a `DEFAULT`-heap `CreateResourceAtAddress` resource so `Map`/`Unmap`
+/// expose its title virtual address (Xbox UMA semantics) while keeping the GPU
+/// resource in `LOCAL` VRAM.
+///
+/// # Safety
+/// `resource` must be null or a live `ID3D12Resource*` whose first word is its
+/// vtable pointer.
+unsafe fn wrap_title_va_mapped_resource(
+    resource: *mut c_void,
+    address: u64,
+    size: u64,
+    dimension: u32,
+) {
+    if resource.is_null() || address == 0 {
+        return;
+    }
+    // SAFETY: `resource` is a live COM object whose first word is its vtable.
+    let vtbl = unsafe { *(resource as *const *const usize) };
+    if vtbl.is_null() {
+        return;
+    }
+    let key = resource as usize;
+    {
+        let map = title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&key) {
+            return;
+        }
+    }
+    // SAFETY: slot 2 is `IUnknown::Release` on `ID3D12Resource2`.
+    let orig_release = unsafe { *vtbl.add(2) };
+    let table_ptr = {
+        let mut tables = title_va_mapped_vtables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = tables.get(&(vtbl as usize)) {
+            cached
+        } else {
+            let mut table = [0usize; RESOURCE_VTABLE_SLOTS];
+            // SAFETY: Agility 1.620.2 implements `ID3D12Resource2` (17 slots).
+            unsafe { ptr::copy_nonoverlapping(vtbl, table.as_mut_ptr(), RESOURCE_VTABLE_SLOTS) };
+            table[2] = title_va_resource_release as *const () as usize;
+            table[8] = title_va_resource_map as *const () as usize;
+            table[9] = title_va_resource_unmap as *const () as usize;
+            let leaked = Box::into_raw(Box::new(table)) as *const usize as usize;
+            tables.insert(vtbl as usize, leaked);
+            leaked
+        }
+    };
+    {
+        let mut map = title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            key,
+            TitleVaMapState {
+                orig_release,
+                address: address as usize,
+                size: size as usize,
+                dimension,
+            },
+        );
+    }
+    // SAFETY: replaces the object's vtable pointer with our cached table that
+    // preserves every slot except Release/Map/Unmap.
+    unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
+}
+
+// ---------------------------------------------------------------------------
 // Tracked resource `Release` hook (TopologyCache tracking + future cleanup)
 // ---------------------------------------------------------------------------
 
@@ -1094,13 +1427,21 @@ unsafe fn create_committed_resource_cpu_mappable(
     out: *mut *mut c_void,
     path: &'static str,
     logged: &AtomicBool,
-) -> (HRESULT, bool) {
+) -> (HRESULT, ConsoleHeapChoice) {
     // SAFETY: caller guarantees `sanitized_desc` is readable.
     let mut upload_desc = unsafe { *sanitized_desc };
+    let mapped_clear = remap_clear_value(clear, upload_desc.format, upload_desc.flags);
+    let clear_ptr = mapped_clear
+        .as_ref()
+        .map_or(clear, |cv| (cv as *const AlignedClearValue).cast::<c_void>());
     // SAFETY: caller guarantees `heap` is null or a readable properties struct.
     let requested_heap = unsafe { heap.as_ref() }.map_or(0, |props| props.typ);
-    let choice =
-        choose_console_resource_heap_with_state(&mut upload_desc, requested_heap, initial_state);
+    let choice = choose_console_resource_heap_for_origin(
+        &mut upload_desc,
+        requested_heap,
+        initial_state,
+        ConsoleResourceOrigin::Committed,
+    );
     let Some((transfer_heap, transfer_state, kind)) = cpu_mappable_heap(choice) else {
         // SAFETY: forwarded unchanged under the caller's D3D12 contract.
         return (
@@ -1111,12 +1452,12 @@ unsafe fn create_committed_resource_cpu_mappable(
                     heap_flags,
                     sanitized_desc,
                     initial_state,
-                    clear,
+                    clear_ptr,
                     iid,
                     out,
                 )
             },
-            false,
+            ConsoleHeapChoice::Default,
         );
     };
     if !logged.swap(true, Ordering::Relaxed) {
@@ -1137,7 +1478,7 @@ unsafe fn create_committed_resource_cpu_mappable(
             0,
             &upload_desc,
             transfer_state,
-            clear,
+            clear_ptr,
             iid,
             out,
         )
@@ -1150,7 +1491,7 @@ unsafe fn create_committed_resource_cpu_mappable(
             // mapped-texture access pattern.
             unsafe { wrap_mapped_texture(resource, &upload_desc) };
         }
-        return (hr, true);
+        return (hr, choice);
     }
     logging::warn(format_args!(
         "stage=console_committed_fallback path={path} hr=0x{:08x} dim={} width={}",
@@ -1169,12 +1510,12 @@ unsafe fn create_committed_resource_cpu_mappable(
             heap_flags,
             sanitized_desc,
             initial_state,
-            clear,
+            clear_ptr,
             iid,
             out,
         )
     };
-    (hr, false)
+    (hr, ConsoleHeapChoice::Default)
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,7 +1607,7 @@ pub(crate) fn rewrite_console_format_subobject(raw: &mut [u8]) -> bool {
         let mut at = 4;
         while at + 4 <= end {
             let old = u32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
-            let new = pc_format(old);
+            let new = target_format(pc_format(old));
             if new != old {
                 raw[at..at + 4].copy_from_slice(&new.to_le_bytes());
                 changed = true;
@@ -1303,7 +1644,7 @@ fn rewrite_graphics_pso_formats(desc: &mut GraphicsPipelineStateDesc) {
     for index in 0..8usize {
         let at = rtv_at + index * 4;
         let old = u32::from_le_bytes(desc.tail[at..at + 4].try_into().expect("4 bytes"));
-        let new = pc_format(old);
+        let new = target_format(pc_format(old));
         if new != old {
             desc.tail[at..at + 4].copy_from_slice(&new.to_le_bytes());
         }
@@ -2023,6 +2364,31 @@ pub(crate) fn real_d3d12() -> Result<&'static RealD3D12, &'static str> {
 
 fn init_host() -> Result<HostState, String> {
     let (device, probe) = gpu::probe_host_with_device().map_err(|err| err.to_string())?;
+    let local_budget_mb = if let Some(vm) = probe.adapter.video_memory {
+        logging::info(format_args!(
+            "stage=dxgi_vram_budget local_budget_mb={} local_usage_mb={} non_local_budget_mb={} non_local_usage_mb={}",
+            vm.local_budget_mb,
+            vm.local_usage_mb,
+            vm.non_local_budget_mb,
+            vm.non_local_usage_mb,
+        ));
+        // On AMD APU UMA, DXGI reports a single unified `LOCAL` budget covering
+        // both dedicated carve-out and shared RAM (`non_local_budget_mb == 0`).
+        // Use `dedicated_vram_mb` there to avoid double-counting system RAM.
+        if vm.non_local_budget_mb == 0 {
+            probe.adapter.dedicated_vram_mb
+        } else {
+            vm.local_budget_mb
+        }
+    } else {
+        logging::info(format_args!(
+            "stage=dxgi_vram_budget unavailable=true dedicated_vram_mb={} shared_system_memory_mb={}",
+            probe.adapter.dedicated_vram_mb,
+            probe.adapter.shared_system_memory_mb,
+        ));
+        probe.adapter.dedicated_vram_mb
+    };
+    let _watchdog_limit_mb = crate::memory::configure_global_watchdog_for_uma(local_budget_mb);
     let real_d3d12 = real_d3d12().map_err(|err| format!("d3d12 load: {err}"))?;
     // Module base map for forensic stack resolution (sanitized: module names
     // only, no paths).
@@ -3126,26 +3492,41 @@ fn build_root_signature_plan(
         }
     }
 
-    // Union of static samplers by register index; differing declarations for
-    // the same index are a hard error.
-    let mut static_by_index: BTreeMap<usize, StaticSamplerDesc> = BTreeMap::new();
-    for (stage, _) in stages {
+    // Union of static samplers by register index. When every stage declaring
+    // `s{index}` agrees, emit one `ALL`-visibility sampler; when distinct
+    // stages disagree, emit per-stage visibility entries. Conflicting
+    // declarations within the same visibility remain a hard error.
+    let mut static_by_index: BTreeMap<usize, Vec<(u32, StaticSamplerDesc)>> = BTreeMap::new();
+    for (stage, visibility) in stages {
         for (index, sampler) in stage.static_samplers.iter().enumerate() {
             let desc = static_sampler_desc(index as u32, sampler);
-            match static_by_index.get(&index) {
-                Some(existing) if !same_static_sampler(existing, &desc) => {
+            let entries = static_by_index.entry(index).or_default();
+            if let Some((_, existing)) = entries.iter().find(|(v, _)| *v == *visibility) {
+                if !same_static_sampler(existing, &desc) {
                     return Err(format!(
-                        "static sampler s{index} conflicts between pipeline stages"
+                        "static sampler s{index} conflicts within visibility {visibility}"
                     ));
                 }
-                Some(_) => {}
-                None => {
-                    static_by_index.insert(index, desc);
-                }
+            } else {
+                entries.push((*visibility, desc));
             }
         }
     }
-    let samplers: Vec<StaticSamplerDesc> = static_by_index.into_values().collect();
+    let mut samplers: Vec<StaticSamplerDesc> = Vec::new();
+    for entries in static_by_index.into_values() {
+        let first = entries[0].1;
+        let all_match = entries
+            .iter()
+            .all(|(_, desc)| same_static_sampler(&first, desc));
+        if all_match {
+            samplers.push(first);
+        } else {
+            for (visibility, mut desc) in entries {
+                desc.shader_visibility = visibility;
+                samplers.push(desc);
+            }
+        }
+    }
 
     let visibilities: Vec<u32> = stages.iter().map(|(_, visibility)| *visibility).collect();
     let flags = root_flags(is_compute, &visibilities, mesh_shaders);
@@ -5185,6 +5566,174 @@ unsafe fn pc_set_root_32bit_constants(
     }
 }
 
+/// `D3D12_FEATURE_FORMAT_SUPPORT` (`d3d12.h`).
+const D3D12_FEATURE_FORMAT_SUPPORT: u32 = 3;
+/// `D3D12_FORMAT_SUPPORT1_RENDER_TARGET` (`d3d12.h`).
+const D3D12_FORMAT_SUPPORT1_RENDER_TARGET: u32 = 0x4000;
+/// `D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW` (`d3d12.h`).
+const D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW: u32 = 0x0200_0000;
+/// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`d3d12.h`).
+const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (`d3d12.h`).
+const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+/// `D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE` (`d3d12.h`).
+const D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: u32 = 0x8;
+
+/// `D3D12_FEATURE_DATA_FORMAT_SUPPORT` (`d3d12.h`, 12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct D3D12FeatureDataFormatSupport {
+    format: u32,
+    support1: u32,
+    support2: u32,
+}
+
+/// Stand-in mapping adapted from `refs/vodka` (`resource::target_format`):
+/// B5G5R5A1 (86) / B4G4R4A4 (115) -> R8G8B8A8_UNORM (28),
+/// R9G9B9E5_SHAREDEXP (67) -> R16G16B16A16_FLOAT (10).
+const TARGET_FORMAT_STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+
+pub(crate) fn target_format_with_refused(format: u32, refused: [bool; 3]) -> u32 {
+    let Some(idx) = TARGET_FORMAT_STAND_INS.iter().position(|&(f, _)| f == format) else {
+        return format;
+    };
+    if refused[idx] {
+        TARGET_FORMAT_STAND_INS[idx].1
+    } else {
+        format
+    }
+}
+
+/// Returns the host stand-in format when the host device refuses
+/// `RENDER_TARGET | TYPED_UNORDERED_ACCESS_VIEW` for a console target format.
+pub(crate) fn target_format(format: u32) -> u32 {
+    if !TARGET_FORMAT_STAND_INS.iter().any(|&(f, _)| f == format) {
+        return format;
+    }
+    static REFUSED: OnceLock<[bool; 3]> = OnceLock::new();
+    let refused = if let Some(cached) = REFUSED.get() {
+        *cached
+    } else {
+        let Ok(host) = host() else {
+            return format;
+        };
+        // SAFETY: `SLOT_CHECK_FEATURE_SUPPORT` in `host.original_vtable` is the
+        // live `ID3D12Device::CheckFeatureSupport` method.
+        let check: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HRESULT =
+            unsafe { std::mem::transmute(host.original_vtable[SLOT_CHECK_FEATURE_SUPPORT]) };
+        let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+            | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+        let probed = TARGET_FORMAT_STAND_INS.map(|(f, stand_in)| {
+            let mut support = D3D12FeatureDataFormatSupport {
+                format: f,
+                support1: 0,
+                support2: 0,
+            };
+            // SAFETY: `host.device` is live and `support` is a writable 12-byte
+            // `D3D12_FEATURE_DATA_FORMAT_SUPPORT` struct.
+            let hr = unsafe {
+                check(
+                    host.device.as_ptr().cast::<c_void>(),
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&mut support as *mut D3D12FeatureDataFormatSupport).cast::<c_void>(),
+                    std::mem::size_of::<D3D12FeatureDataFormatSupport>() as u32,
+                )
+            };
+            let is_refused = hr < 0 || (support.support1 & both) != both;
+            if is_refused {
+                logging::info(format_args!(
+                    "stage=target_format_standin format={f} stand_in={stand_in} support1=0x{:x} hr=0x{:08x}",
+                    support.support1, hr as u32
+                ));
+            }
+            is_refused
+        });
+        let _ = REFUSED.set(probed);
+        probed
+    };
+    target_format_with_refused(format, refused)
+}
+
+/// Aligned 20-byte `D3D12_CLEAR_VALUE` (`Format` + `Color[4]` / `DepthStencil`).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AlignedClearValue {
+    format: u32,
+    value: [u32; 4],
+}
+
+fn remap_clear_value(
+    clear: *const c_void,
+    resource_format: u32,
+    resource_flags: u32,
+) -> Option<AlignedClearValue> {
+    if clear.is_null() {
+        return None;
+    }
+    // SAFETY: D3D12 callers pass a readable 20-byte `D3D12_CLEAR_VALUE`.
+    let mut cv = unsafe { std::ptr::read_unaligned(clear as *const AlignedClearValue) };
+    let mut fmt = pc_format(cv.format);
+    if (resource_flags
+        & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        != 0
+    {
+        fmt = target_format(fmt);
+    }
+    if resource_format != 0 && fmt != resource_format && target_format(fmt) == resource_format {
+        fmt = resource_format;
+    }
+    cv.format = fmt;
+    Some(cv)
+}
+
+fn is_typed_depth_stencil_format(format: u32) -> bool {
+    matches!(format, 20 | 40 | 45 | 55)
+}
+
+/// Pure UAV compatibility check inspired by `refs/vodka` `descriptor/host.rs`:
+/// returns `(compatible, adjusted_view_format)`.
+fn uav_resource_compatible(
+    res_flags: u32,
+    res_format: u32,
+    view_format: u32,
+    refused_stand_ins: [bool; 3],
+) -> (bool, u32) {
+    if (res_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 {
+        return (false, view_format);
+    }
+    if is_typed_depth_stencil_format(res_format) {
+        return (false, view_format);
+    }
+    if view_format != 0 && target_format_with_refused(view_format, refused_stand_ins) == res_format
+    {
+        return (true, res_format);
+    }
+    (true, view_format)
+}
+
+/// Pure SRV compatibility check: rejects `DENY_SHADER_RESOURCE` resources and
+/// rewrites views targeting a stand-in resource format to the stand-in format.
+fn srv_resource_compatible(
+    res_flags: u32,
+    res_format: u32,
+    view_format: u32,
+    refused_stand_ins: [bool; 3],
+) -> (bool, u32) {
+    if (res_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 {
+        return (false, view_format);
+    }
+    if view_format != 0 && target_format_with_refused(view_format, refused_stand_ins) == res_format
+    {
+        return (true, res_format);
+    }
+    (true, view_format)
+}
+
+fn current_target_format_refused_flags() -> [bool; 3] {
+    TARGET_FORMAT_STAND_INS.map(|(f, stand_in)| target_format(f) == stand_in)
+}
+
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -6999,13 +7548,62 @@ unsafe fn create_placed_view_descriptor(
     host: &HostState,
     device: *mut c_void,
     unordered: bool,
-    resource: *mut c_void,
+    mut resource: *mut c_void,
     desc_words: &[u32; 10],
     dest_cpu: u64,
 ) {
     atole_mh::notify_descriptor_mutated();
     record_dsv_dimensions(dest_cpu, None);
-    let aligned = AlignedViewDescWords(*desc_words);
+    let mut aligned = AlignedViewDescWords(*desc_words);
+    if unordered && !resource.is_null() {
+        // SAFETY: `resource` is a live `ID3D12Resource*`.
+        if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            let refused = current_target_format_refused_flags();
+            let (ok, new_fmt) = uav_resource_compatible(
+                res_desc.flags,
+                res_desc.format,
+                aligned.0[0],
+                refused,
+            );
+            if ok {
+                aligned.0[0] = new_fmt;
+            } else {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    logging::warn(format_args!(
+                        "stage=placed_uav_view_incompatible_nulled res_fmt={} res_flags=0x{:x} view_fmt={}",
+                        res_desc.format, res_desc.flags, aligned.0[0]
+                    ));
+                }
+                resource = ptr::null_mut();
+                aligned = AlignedViewDescWords(NULL_UAV_DESC.0);
+            }
+        }
+    } else if !unordered && !resource.is_null() {
+        // SAFETY: `resource` is a live `ID3D12Resource*`.
+        if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            let refused = current_target_format_refused_flags();
+            let (ok, new_fmt) = srv_resource_compatible(
+                res_desc.flags,
+                res_desc.format,
+                aligned.0[0],
+                refused,
+            );
+            if ok {
+                aligned.0[0] = new_fmt;
+            } else {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    logging::warn(format_args!(
+                        "stage=placed_srv_view_incompatible_nulled res_fmt={} res_flags=0x{:x} view_fmt={}",
+                        res_desc.format, res_desc.flags, aligned.0[0]
+                    ));
+                }
+                resource = ptr::null_mut();
+                aligned = AlignedViewDescWords(NULL_SRV_DESC.0);
+            }
+        }
+    }
     if unordered {
         // SAFETY: original_vtable[19] is the real CreateUnorderedAccessView.
         let create: unsafe extern "system" fn(
@@ -7619,6 +8217,7 @@ fn log_summary(host: &HostState) {
         counters.cached,
         counters.cache_store_failures,
     ));
+    log_heap_vram_summary(host.probe.adapter.adapter_luid);
 }
 
 fn log_pso_failure_and_summary(
@@ -9418,7 +10017,7 @@ unsafe extern "system" fn hook_console_create_committed3(
     // Mask console-only heap flags to none for the PC runtime.
     let heap_flags_h = 0u32;
     let _ = heap_flags;
-    let (mut hr, used_cpu_heap) = if let Some(sanitized) = sanitized.as_ref() {
+    let (mut hr, heap_choice) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: forwarded to the PC CreateCommittedResource with sanitized
         // descriptions and a legacy initial state.
@@ -9442,7 +10041,7 @@ unsafe extern "system" fn hook_console_create_committed3(
         // descriptions and a legacy initial state.
         (
             unsafe { original(this, heap, heap_flags_h, desc_ptr, state, clear, iid, out) },
-            false,
+            ConsoleHeapChoice::Default,
         )
     };
     if hr >= 0 && !out.is_null() {
@@ -9457,6 +10056,15 @@ unsafe extern "system" fn hook_console_create_committed3(
             Ok(allocation) => {
                 let created = unsafe { *out };
                 if !created.is_null() {
+                    let requested_heap = unsafe { heap.as_ref() }
+                        .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
+                    let final_heap = final_heap_type_for_telemetry(requested_heap, heap_choice);
+                    if let Some(d) = sanitized.as_ref() {
+                        // SAFETY: `this` is the live host device and `d` is valid.
+                        let bytes = unsafe { resource_allocation_info(this, d) }
+                            .map_or(d.width, |info| info.size_in_bytes);
+                        record_heap_allocation(final_heap, bytes);
+                    }
                     if let Some(allocation) = allocation {
                         record_title_resource_allocation(created as usize, allocation);
                         // SAFETY: `created` is the live title resource created above.
@@ -9464,13 +10072,6 @@ unsafe extern "system" fn hook_console_create_committed3(
                     }
                     if let Some(d) = sanitized.as_ref() {
                         if is_tracked_buffer_desc(d) {
-                            let requested_heap = unsafe { heap.as_ref() }
-                                .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
-                            let final_heap = if used_cpu_heap {
-                                mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD
-                            } else {
-                                requested_heap
-                            };
                             let gpu_va = unsafe { resource_gpu_va(created) };
                             // SAFETY: `created` is the live resource created above.
                             unsafe {
@@ -9605,6 +10206,7 @@ unsafe extern "system" fn hook_console_create_at_address(
     // SAFETY: caller passes a readable resource description.
     let mut d = unsafe { *(desc as *const mh_d3d12_raw::types::D3D12ResourceDesc) };
     let console_flags = d.flags;
+    let raw_console_layout = d.layout;
     if trace_mesh_hooks() {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         if CALLS.fetch_add(1, Ordering::Relaxed) < 64 {
@@ -9640,11 +10242,17 @@ unsafe extern "system" fn hook_console_create_at_address(
         ));
         return windows_sys::Win32::Foundation::E_OUTOFMEMORY;
     }
+    let mapped_clear = remap_clear_value(clear, d.format, d.flags);
+    let clear_ptr = mapped_clear
+        .as_ref()
+        .map_or(clear, |cv| (cv as *const AlignedClearValue).cast::<c_void>());
     let mut upload_desc = d;
-    let heap_choice = choose_console_resource_heap_with_state(
+    let linear_texture = raw_console_layout == 0x100 || raw_console_layout == 1;
+    let heap_choice = choose_console_resource_heap_for_origin(
         &mut upload_desc,
         mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
         mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+        ConsoleResourceOrigin::CreateAtAddress { linear_texture },
     );
     let original: unsafe extern "system" fn(
         *mut c_void,
@@ -9678,7 +10286,7 @@ unsafe extern "system" fn hook_console_create_at_address(
                 0,
                 &upload_desc,
                 transfer_state,
-                clear,
+                clear_ptr,
                 &mh_d3d12_raw::guids::IID_ID3D12_RESOURCE,
                 &mut created,
             )
@@ -9702,7 +10310,7 @@ unsafe extern "system" fn hook_console_create_at_address(
                     0,
                     &d,
                     mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
-                    clear,
+                    clear_ptr,
                     &mh_d3d12_raw::guids::IID_ID3D12_RESOURCE,
                     &mut created,
                 )
@@ -9721,7 +10329,7 @@ unsafe extern "system" fn hook_console_create_at_address(
                 0,
                 &d,
                 mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
-                clear,
+                clear_ptr,
                 &mh_d3d12_raw::guids::IID_ID3D12_RESOURCE,
                 &mut created,
             )
@@ -9750,6 +10358,24 @@ unsafe extern "system" fn hook_console_create_at_address(
                 return windows_sys::Win32::Foundation::E_OUTOFMEMORY;
             }
         };
+        let final_heap_type = match used_kind {
+            "upload" => mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+            "uma" => mh_d3d12_raw::types::D3D12_HEAP_TYPE_CUSTOM,
+            _ => mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+        };
+        if used_kind == "default" {
+            // SAFETY: `created` is a live `DEFAULT`-heap resource backed by
+            // title virtual memory `[address, address + backing_size)`.
+            unsafe {
+                wrap_title_va_mapped_resource(
+                    created,
+                    address,
+                    backing_size,
+                    final_desc.dimension,
+                );
+            }
+        }
+        record_heap_allocation(final_heap_type, backing_size);
         // SAFETY: `out` is the caller's writable out pointer.
         unsafe { *out = created };
         // SAFETY: `created` is a live resource; the registry takes its own
@@ -9858,11 +10484,20 @@ unsafe extern "system" fn hook_console_get_resource_allocation_info2(
                     .iter()
                     .map(|d| {
                         let mut d = *d;
-                        d.format = pc_format(d.format);
+                        let mut fmt = pc_format(d.format);
                         d.flags &= 0x3f;
                         if d.flags & 0x6 == 0x6 {
                             d.flags &= !0x4;
                         }
+                        if d.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+                            && (d.flags
+                                & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                                != 0
+                        {
+                            fmt = target_format(fmt);
+                        }
+                        d.format = fmt;
                         if d.layout > 1 {
                             d.layout = if d.dimension == 1 { 1 } else { 0 };
                         }
@@ -10293,7 +10928,7 @@ unsafe extern "system" fn hook_create_committed_resource(
         Some(d)
     };
     let desc_ptr = sanitized.as_ref().map_or(desc, std::ptr::from_ref);
-    let (mut hr, used_cpu_heap) = if let Some(sanitized) = sanitized.as_ref() {
+    let (mut hr, heap_choice) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: `original` is the real committed-resource method and all
         // pointers follow its contract.
@@ -10327,7 +10962,7 @@ unsafe extern "system" fn hook_create_committed_resource(
                     out,
                 )
             },
-            false,
+            ConsoleHeapChoice::Default,
         )
     };
     if hr >= 0 && !out.is_null() {
@@ -10342,6 +10977,15 @@ unsafe extern "system" fn hook_create_committed_resource(
             Ok(allocation) => {
                 let created = unsafe { *out };
                 if !created.is_null() {
+                    let requested_heap = unsafe { heap.as_ref() }
+                        .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
+                    let final_heap = final_heap_type_for_telemetry(requested_heap, heap_choice);
+                    if let Some(d) = sanitized.as_ref() {
+                        // SAFETY: `this` is the live host device and `d` is valid.
+                        let bytes = unsafe { resource_allocation_info(this, d) }
+                            .map_or(d.width, |info| info.size_in_bytes);
+                        record_heap_allocation(final_heap, bytes);
+                    }
                     if let Some(allocation) = allocation {
                         record_title_resource_allocation(created as usize, allocation);
                         // SAFETY: `created` is the live title resource created above.
@@ -10349,13 +10993,6 @@ unsafe extern "system" fn hook_create_committed_resource(
                     }
                     if let Some(d) = sanitized.as_ref() {
                         if is_tracked_buffer_desc(d) {
-                            let requested_heap = unsafe { heap.as_ref() }
-                                .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
-                            let final_heap = if used_cpu_heap {
-                                mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD
-                            } else {
-                                requested_heap
-                            };
                             let gpu_va = unsafe { resource_gpu_va(created) };
                             // SAFETY: `created` is the live resource created above.
                             unsafe {
@@ -11476,6 +12113,38 @@ unsafe extern "system" fn hook_create_shader_resource_view(
     let original: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) =
         unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_SHADER_RESOURCE_VIEW]) };
     record_dsv_dimensions(translate_descriptor(dest), None);
+    let adjusted_srv_desc: AlignedViewDescWords;
+    if !resource.is_null() {
+        // SAFETY: `resource` is a live `ID3D12Resource*`.
+        if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            let view_fmt = if desc.is_null() {
+                0
+            } else {
+                // SAFETY: `desc` is a readable 40-byte PC SRV description.
+                unsafe { std::ptr::read_unaligned(desc as *const [u32; 10])[0] }
+            };
+            let refused = current_target_format_refused_flags();
+            let (ok, new_fmt) =
+                srv_resource_compatible(res_desc.flags, res_desc.format, view_fmt, refused);
+            if !ok {
+                static INCOMPAT_LOGGED: AtomicBool = AtomicBool::new(false);
+                if !INCOMPAT_LOGGED.swap(true, Ordering::Relaxed) {
+                    logging::warn(format_args!(
+                        "stage=srv_view_incompatible_nulled resource=0x{:x} res_fmt={} res_flags=0x{:x} view_fmt={view_fmt}",
+                        resource as usize, res_desc.format, res_desc.flags
+                    ));
+                }
+                resource = ptr::null_mut();
+                desc = (&raw const NULL_SRV_DESC).cast::<c_void>();
+            } else if !desc.is_null() && new_fmt != view_fmt {
+                // SAFETY: `desc` is a readable 40-byte PC SRV description.
+                let mut words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
+                words[0] = new_fmt;
+                adjusted_srv_desc = AlignedViewDescWords(words);
+                desc = adjusted_srv_desc.0.as_ptr().cast::<c_void>();
+            }
+        }
+    }
     if !resource.is_null() && !desc.is_null() {
         // SAFETY: the caller passes a readable 40-byte PC SRV description.
         let words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
@@ -11553,6 +12222,42 @@ unsafe extern "system" fn hook_create_unordered_access_view(
         u64,
     ) = unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_UNORDERED_ACCESS_VIEW]) };
     record_dsv_dimensions(translate_descriptor(dest), None);
+    let adjusted_uav_desc: AlignedViewDescWords;
+    if !resource.is_null() {
+        // SAFETY: `resource` is a live `ID3D12Resource*`.
+        if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            let view_fmt = if desc.is_null() {
+                0
+            } else {
+                // SAFETY: `desc` is a readable 40-byte PC UAV description.
+                unsafe { std::ptr::read_unaligned(desc as *const [u32; 10])[0] }
+            };
+            let refused = current_target_format_refused_flags();
+            let (ok, new_fmt) =
+                uav_resource_compatible(res_desc.flags, res_desc.format, view_fmt, refused);
+            if !ok {
+                static INCOMPAT_LOGGED: AtomicBool = AtomicBool::new(false);
+                if !INCOMPAT_LOGGED.swap(true, Ordering::Relaxed) {
+                    logging::warn(format_args!(
+                        "stage=uav_view_incompatible_nulled resource=0x{:x} res_fmt={} res_flags=0x{:x} view_fmt={view_fmt}",
+                        resource as usize, res_desc.format, res_desc.flags
+                    ));
+                }
+                resource = ptr::null_mut();
+                counter = ptr::null_mut();
+                desc = (&raw const NULL_UAV_DESC).cast::<c_void>();
+            } else if !desc.is_null() {
+                let target_fmt = target_format(new_fmt);
+                if target_fmt != view_fmt {
+                    // SAFETY: `desc` is a readable 40-byte PC UAV description.
+                    let mut words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
+                    words[0] = target_fmt;
+                    adjusted_uav_desc = AlignedViewDescWords(words);
+                    desc = adjusted_uav_desc.0.as_ptr().cast::<c_void>();
+                }
+            }
+        }
+    }
     if !resource.is_null() && !desc.is_null() {
         // SAFETY: the caller passes a readable 40-byte PC UAV description.
         let words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
@@ -11614,7 +12319,10 @@ unsafe extern "system" fn hook_create_render_target_view(
     dest: u64,
 ) {
     atole_mh::notify_descriptor_mutated();
-    let mapped_desc = remap_pc_small_view_desc(desc);
+    let mapped_desc = remap_pc_small_view_desc(desc).map(|mut mapped| {
+        mapped.0[0] = target_format(mapped.0[0]);
+        mapped
+    });
     let desc = mapped_desc
         .as_ref()
         .map_or(desc, |mapped| mapped.0.as_ptr().cast::<c_void>());
@@ -11934,7 +12642,7 @@ unsafe extern "system" fn hook_create_committed_resource_x(
         .as_ref()
         .map_or(desc, |d| d as *const mh_d3d12_raw::types::D3D12ResourceDesc as *const c_void);
     let _ = heap_flags;
-    let (mut hr, used_cpu_heap) = if let Some(sanitized) = sanitized.as_ref() {
+    let (mut hr, heap_choice) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: slot 27 and the console `CreateCommittedResourceX` share the
         // heap-properties ABI apart from the untyped trailing pointer type.
@@ -11959,7 +12667,7 @@ unsafe extern "system" fn hook_create_committed_resource_x(
         // SAFETY: forwarded to the real slot 27 with sanitized description/flags.
         (
             unsafe { original(this, heap, 0, desc_ptr, state, clear, iid, out) },
-            false,
+            ConsoleHeapChoice::Default,
         )
     };
     if hr >= 0 && !out.is_null() {
@@ -11980,6 +12688,17 @@ unsafe extern "system" fn hook_create_committed_resource_x(
             Ok(allocation) => {
                 let created = unsafe { *out };
                 if !created.is_null() {
+                    let requested_heap = unsafe {
+                        (heap as *const mh_d3d12_raw::types::D3D12HeapProperties).as_ref()
+                    }
+                    .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
+                    let final_heap = final_heap_type_for_telemetry(requested_heap, heap_choice);
+                    if let Some(d) = sanitized.as_ref() {
+                        // SAFETY: `this` is the live host device and `d` is valid.
+                        let bytes = unsafe { resource_allocation_info(this, d) }
+                            .map_or(d.width, |info| info.size_in_bytes);
+                        record_heap_allocation(final_heap, bytes);
+                    }
                     if let Some(allocation) = allocation {
                         record_title_resource_allocation(created as usize, allocation);
                         // SAFETY: `created` is the live title resource created above.
@@ -11987,15 +12706,6 @@ unsafe extern "system" fn hook_create_committed_resource_x(
                     }
                     if let Some(d) = sanitized.as_ref() {
                         if is_tracked_buffer_desc(d) {
-                            let requested_heap = unsafe {
-                                (heap as *const mh_d3d12_raw::types::D3D12HeapProperties).as_ref()
-                            }
-                            .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
-                            let final_heap = if used_cpu_heap {
-                                mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD
-                            } else {
-                                requested_heap
-                            };
                             let gpu_va = unsafe { resource_gpu_va(created) };
                             // SAFETY: `created` is the live resource created above.
                             unsafe {
@@ -12073,6 +12783,13 @@ unsafe extern "system" fn hook_frame_wait(
         // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is idle,
         // so retired title shadow upload buffers are no longer referenced.
         unsafe { harvest_retired_title_shadows() };
+        static IDLE_SUMMARY_COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = IDLE_SUMMARY_COUNT.fetch_add(1, Ordering::Relaxed);
+        if n == 0 || n.is_multiple_of(30) {
+            if let Ok(h) = host() {
+                log_heap_vram_summary(h.probe.adapter.adapter_luid);
+            }
+        }
     }
     let value = FRAME_TOKEN.fetch_add(1, Ordering::Relaxed);
     if !token.is_null() {
@@ -12856,12 +13573,12 @@ mod tests {
     }
 
     #[test]
-    fn root_signature_plan_rejects_conflicting_static_samplers() {
+    fn root_signature_plan_splits_conflicting_static_samplers_by_visibility() {
         let mut a = synthetic_host_shader();
         let mut b = synthetic_host_shader();
         a.static_samplers[0].filter = 0x55;
         b.static_samplers[0].filter = 0x15;
-        let err = build_root_signature_plan(
+        let plan = build_root_signature_plan(
             &[
                 (&a, D3D12_SHADER_VISIBILITY_VERTEX),
                 (&b, D3D12_SHADER_VISIBILITY_PIXEL),
@@ -12869,8 +13586,23 @@ mod tests {
             false,
             false,
         )
+        .expect("distinct stage visibilities split cleanly");
+        assert_eq!(plan.samplers.len(), 2);
+        assert_eq!(plan.samplers[0].shader_visibility, D3D12_SHADER_VISIBILITY_VERTEX);
+        assert_eq!(plan.samplers[0].filter, 0x55);
+        assert_eq!(plan.samplers[1].shader_visibility, D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(plan.samplers[1].filter, 0x15);
+
+        let err = build_root_signature_plan(
+            &[
+                (&a, D3D12_SHADER_VISIBILITY_PIXEL),
+                (&b, D3D12_SHADER_VISIBILITY_PIXEL),
+            ],
+            false,
+            false,
+        )
         .err()
-        .expect("conflict rejected");
+        .expect("same-visibility conflict rejected");
         assert!(err.contains("static sampler s0"), "{err}");
     }
 
@@ -13445,6 +14177,196 @@ mod tests {
             ConsoleHeapChoice::CustomUma
         );
         assert_eq!(console_texture.layout, TEXTURE_LAYOUT_UNKNOWN);
+    }
+
+    #[test]
+    fn create_at_address_always_uses_default_local_heap() {
+        let mut buffer = mh_d3d12_raw::types::D3D12ResourceDesc {
+            dimension: mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            layout: 0,
+            flags: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut buffer,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+                ConsoleResourceOrigin::CreateAtAddress { linear_texture: false },
+            ),
+            ConsoleHeapChoice::Default
+        );
+        let mut tex2d = mh_d3d12_raw::types::D3D12ResourceDesc {
+            dimension: RESOURCE_DIMENSION_TEXTURE2D,
+            width: 1024,
+            height: 1024,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            layout: 0,
+            flags: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut tex2d,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+                ConsoleResourceOrigin::CreateAtAddress { linear_texture: false },
+            ),
+            ConsoleHeapChoice::Default
+        );
+        let mut linear_tex = mh_d3d12_raw::types::D3D12ResourceDesc {
+            dimension: RESOURCE_DIMENSION_TEXTURE2D,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 41,
+            layout: 0,
+            flags: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut linear_tex,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+                ConsoleResourceOrigin::CreateAtAddress { linear_texture: true },
+            ),
+            ConsoleHeapChoice::CustomUma
+        );
+        let mut linear_rt = linear_tex;
+        linear_rt.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut linear_rt,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+                ConsoleResourceOrigin::CreateAtAddress { linear_texture: true },
+            ),
+            ConsoleHeapChoice::Default
+        );
+        let mut copy_dest_buf = buffer;
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut copy_dest_buf,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                0x400, // D3D12_RESOURCE_STATE_COPY_DEST
+                ConsoleResourceOrigin::Committed,
+            ),
+            ConsoleHeapChoice::Default
+        );
+        let mut vb_buf = buffer;
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut vb_buf,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                0x1, // D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                ConsoleResourceOrigin::Committed,
+            ),
+            ConsoleHeapChoice::Default
+        );
+        let mut non_common_tex = tex2d;
+        assert_eq!(
+            choose_console_resource_heap_for_origin(
+                &mut non_common_tex,
+                mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT,
+                0x4, // D3D12_RESOURCE_STATE_RENDER_TARGET
+                ConsoleResourceOrigin::Committed,
+            ),
+            ConsoleHeapChoice::Default
+        );
+    }
+
+    #[test]
+    fn target_format_and_view_compatibility_stand_ins() {
+        let all_refused = [true, true, true];
+        assert_eq!(target_format_with_refused(86, all_refused), 28);
+        assert_eq!(target_format_with_refused(115, all_refused), 28);
+        assert_eq!(target_format_with_refused(67, all_refused), 10);
+        assert_eq!(target_format_with_refused(28, all_refused), 28);
+        assert_eq!(target_format_with_refused(67, [false, false, false]), 67);
+        assert_eq!(std::mem::size_of::<D3D12FeatureDataFormatSupport>(), 12);
+        assert_eq!(std::mem::size_of::<AlignedClearValue>(), 20);
+
+        // UAV rejected if resource lacks ALLOW_UNORDERED_ACCESS or is typed depth.
+        assert_eq!(
+            uav_resource_compatible(0, 28, 28, all_refused),
+            (false, 28)
+        );
+        assert_eq!(
+            uav_resource_compatible(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 45, 45, all_refused),
+            (false, 45)
+        );
+        // UAV on stand-in R16G16B16A16_FLOAT target requested as R9G9B9E5 rewrites to 10.
+        assert_eq!(
+            uav_resource_compatible(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 10, 67, all_refused),
+            (true, 10)
+        );
+        // SRV rejected if DENY_SHADER_RESOURCE; rewritten if targeting stand-in.
+        assert_eq!(
+            srv_resource_compatible(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, 28, 28, all_refused),
+            (false, 28)
+        );
+        assert_eq!(
+            srv_resource_compatible(0, 10, 67, all_refused),
+            (true, 10)
+        );
+    }
+
+    #[test]
+    fn title_va_mapped_resource_returns_backing_address_and_cleans_up() {
+        unsafe extern "system" fn mock_release(_this: *mut c_void) -> u32 {
+            0
+        }
+        let mut backing = vec![0u8; 256];
+        let backing_addr = backing.as_mut_ptr() as u64;
+        let mut vtbl = [0usize; RESOURCE_VTABLE_SLOTS];
+        vtbl[2] = mock_release as *const () as usize;
+
+        #[repr(C)]
+        struct MockResource {
+            vtbl: *const usize,
+        }
+        let mut res = MockResource {
+            vtbl: vtbl.as_ptr(),
+        };
+        let res_ptr = (&mut res as *mut MockResource).cast::<c_void>();
+        // SAFETY: `res` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
+        unsafe { wrap_title_va_mapped_resource(res_ptr, backing_addr, 256, RESOURCE_DIMENSION_TEXTURE2D) };
+
+        let mut mapped: *mut c_void = ptr::null_mut();
+        // SAFETY: patched slot 8 is `title_va_resource_map`.
+        let hr = unsafe {
+            let map_fn: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*res.vtbl.add(8));
+            map_fn(res_ptr, 0, ptr::null(), &mut mapped)
+        };
+        assert_eq!(hr, windows_sys::Win32::Foundation::S_OK);
+        assert_eq!(mapped as u64, backing_addr);
+
+        // SAFETY: patched slot 2 is `title_va_resource_release`.
+        let rem = unsafe {
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*res.vtbl.add(2));
+            rel_fn(res_ptr)
+        };
+        assert_eq!(rem, 0);
+        let still_tracked = title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(res_ptr as usize));
+        assert!(!still_tracked);
     }
 
     #[test]

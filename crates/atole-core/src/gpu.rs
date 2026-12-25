@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use mh_d3d12_raw::com::ComPtr;
-use mh_d3d12_raw::guids::{IID_ID3D12_DEVICE, IID_IDXGI_FACTORY1};
+use mh_d3d12_raw::guids::{IID_ID3D12_DEVICE, IID_IDXGI_FACTORY1, IID_IDXGI_FACTORY4};
 use mh_d3d12_raw::loader::{PfnD3D12CreateDevice, RealD3D12, RealDxgi};
 use mh_d3d12_raw::types::{
     D3D12FeatureDataD3D12Options7, D3DFeatureLevel, DxgiAdapterDesc, D3D12_FEATURE_D3D12_OPTIONS7,
@@ -21,9 +21,40 @@ use mh_d3d12_raw::types::{
     D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
 };
 use mh_d3d12_raw::vtables::{
-    ID3D12Device, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IUnknown, OpaqueSlot,
+    ID3D12Device, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory4, IUnknown, OpaqueSlot,
 };
-use mh_d3d12_raw::HRESULT;
+use mh_d3d12_raw::{GUID, HRESULT};
+
+/// `{645967A4-1392-4310-A798-8053CE3E93FD}` (`IDXGIAdapter3`, `dxgi1_4.h`).
+const IID_IDXGI_ADAPTER3: GUID = GUID::from_u128(0x645967a4_1392_4310_a798_8053ce3e93fd);
+/// `DXGI_MEMORY_SEGMENT_GROUP` (`dxgi1_4.h`).
+const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
+/// `IDXGIAdapter3::QueryVideoMemoryInfo` vtable slot (`dxgi1_4.h`).
+const SLOT_DXGI_ADAPTER3_QUERY_VIDEO_MEMORY_INFO: usize = 14;
+
+/// `DXGI_QUERY_VIDEO_MEMORY_INFO` (`dxgi1_4.h`, 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DxgiQueryVideoMemoryInfo {
+    budget: u64,
+    current_usage: u64,
+    available_for_reservation: u64,
+    current_reservation: u64,
+}
+
+/// Snapshot of DXGI video memory budgets and current usage (in MiB) for both
+/// `LOCAL` (dedicated VRAM / carve-out) and `NON_LOCAL` (shared system RAM).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DxgiVideoMemoryInfo {
+    pub local_budget_mb: u64,
+    pub local_usage_mb: u64,
+    pub non_local_budget_mb: u64,
+    pub non_local_usage_mb: u64,
+}
+
+type QueryVideoMemoryInfoFn =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> HRESULT;
 
 /// `D3D12_FEATURE_D3D12_OPTIONS` (`d3d12.h`, Windows SDK 10.0.26100.0).
 const D3D12_FEATURE_D3D12_OPTIONS: u32 = 0;
@@ -115,6 +146,8 @@ pub struct HostAdapterInfo {
     pub adapter_luid: u64,
     pub dedicated_vram_mb: u64,
     pub shared_system_memory_mb: u64,
+    /// DXGI `QueryVideoMemoryInfo` snapshot for `LOCAL` and `NON_LOCAL` segments.
+    pub video_memory: Option<DxgiVideoMemoryInfo>,
     /// Deterministic cache-key digest; see [`driver_fingerprint`].
     pub driver_fingerprint: u64,
 }
@@ -195,6 +228,115 @@ fn adapter_desc(adapter: &ComPtr<IDXGIAdapter1>) -> Option<DxgiAdapterDesc> {
     } else {
         None
     }
+}
+
+fn query_adapter_video_memory(adapter: &ComPtr<IDXGIAdapter1>) -> Option<DxgiVideoMemoryInfo> {
+    let mut adapter3: *mut c_void = ptr::null_mut();
+    // SAFETY: `adapter` owns a live `IDXGIAdapter1` (inheriting `IUnknown`).
+    // `IID_IDXGI_ADAPTER3` matches `IDXGIAdapter3`; `adapter3` is writable.
+    let hr = unsafe {
+        ((*(*adapter.as_ptr()).vtbl).base.base.base.query_interface)(
+            adapter.as_ptr() as *mut IUnknown,
+            &IID_IDXGI_ADAPTER3,
+            &mut adapter3,
+        )
+    };
+    if hr < 0 || adapter3.is_null() {
+        return None;
+    }
+    // SAFETY: `QueryInterface` succeeded with `IID_IDXGI_ADAPTER3` and returned
+    // one owning COM reference. Release it on all exit paths via `ComPtr`.
+    let adapter3 = unsafe { ComPtr::<IUnknown>::from_raw(adapter3 as *mut IUnknown) }?;
+    // SAFETY: `adapter3` is a live `IDXGIAdapter3`; slot 14 is
+    // `IDXGIAdapter3::QueryVideoMemoryInfo`.
+    let query_fn: QueryVideoMemoryInfoFn = unsafe {
+        let vtbl = *(adapter3.as_ptr() as *const *const usize);
+        let slot = *vtbl.add(SLOT_DXGI_ADAPTER3_QUERY_VIDEO_MEMORY_INFO);
+        core::mem::transmute::<usize, QueryVideoMemoryInfoFn>(slot)
+    };
+    let mut local = DxgiQueryVideoMemoryInfo::default();
+    let mut non_local = DxgiQueryVideoMemoryInfo::default();
+    // SAFETY: `adapter3` is live, node index is 0, segment groups match
+    // `dxgi1_4.h`, and both output structs are valid and writable.
+    let hr_local = unsafe {
+        query_fn(
+            adapter3.as_ptr() as *mut c_void,
+            0,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            &mut local,
+        )
+    };
+    // SAFETY: same live `IDXGIAdapter3` contract as above.
+    let hr_non_local = unsafe {
+        query_fn(
+            adapter3.as_ptr() as *mut c_void,
+            0,
+            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            &mut non_local,
+        )
+    };
+    if hr_local < 0 && hr_non_local < 0 {
+        return None;
+    }
+    Some(DxgiVideoMemoryInfo {
+        local_budget_mb: if hr_local >= 0 {
+            bytes_to_mib(local.budget)
+        } else {
+            0
+        },
+        local_usage_mb: if hr_local >= 0 {
+            bytes_to_mib(local.current_usage)
+        } else {
+            0
+        },
+        non_local_budget_mb: if hr_non_local >= 0 {
+            bytes_to_mib(non_local.budget)
+        } else {
+            0
+        },
+        non_local_usage_mb: if hr_non_local >= 0 {
+            bytes_to_mib(non_local.current_usage)
+        } else {
+            0
+        },
+    })
+}
+
+/// Queries live DXGI `LOCAL` and `NON_LOCAL` video memory usage for the adapter
+/// matching `adapter_luid`. Uses only dynamic `dxgi.dll` loading.
+pub fn query_host_video_memory_by_luid(adapter_luid: u64) -> Option<DxgiVideoMemoryInfo> {
+    let dxgi = RealDxgi::load().ok()?;
+    let create_factory1 = dxgi.create_factory1?;
+    let mut factory_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `create_factory1` was resolved from `System32\dxgi.dll`;
+    // `IID_IDXGI_FACTORY4` matches `IDXGIFactory4`; `factory_raw` is writable.
+    let hr = unsafe { create_factory1(&IID_IDXGI_FACTORY4, &mut factory_raw) };
+    if hr < 0 || factory_raw.is_null() {
+        return None;
+    }
+    // SAFETY: `CreateDXGIFactory1` returned one owning reference to `IDXGIFactory4`.
+    let factory4 = unsafe { ComPtr::<IDXGIFactory4>::from_raw(factory_raw as *mut IDXGIFactory4) }?;
+    let luid = mh_d3d12_raw::types::Luid {
+        low_part: adapter_luid as u32,
+        high_part: (adapter_luid >> 32) as i32,
+    };
+    let mut adapter_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `factory4` owns a live `IDXGIFactory4`; `EnumAdapterByLuid` writes
+    // one owning `IDXGIAdapter1` reference when it succeeds.
+    let hr = unsafe {
+        ((*(*factory4.as_ptr()).vtbl).enum_adapter_by_luid)(
+            factory4.as_ptr(),
+            luid,
+            &mh_d3d12_raw::guids::IID_IDXGI_ADAPTER1,
+            &mut adapter_raw,
+        )
+    };
+    if hr < 0 || adapter_raw.is_null() {
+        return None;
+    }
+    // SAFETY: `EnumAdapterByLuid` succeeded with `IID_IDXGI_ADAPTER1`.
+    let adapter = unsafe { ComPtr::<IDXGIAdapter1>::from_raw(adapter_raw as *mut IDXGIAdapter1) }?;
+    query_adapter_video_memory(&adapter)
 }
 
 fn create_device_for_adapter(
@@ -470,6 +612,7 @@ pub(crate) fn probe_host_with_device(
             crate::dxil_validation::quiet_debug_layer(device.as_ptr().cast::<std::ffi::c_void>());
         }
         let desc = adapter_desc(&adapter).unwrap_or_default();
+        let video_memory = query_adapter_video_memory(&adapter);
         let caps = query_device_caps(&device);
         let driver_fingerprint = driver_fingerprint(
             desc.vendor_id,
@@ -489,6 +632,7 @@ pub(crate) fn probe_host_with_device(
                     adapter_luid: desc.adapter_luid.pack_u64(),
                     dedicated_vram_mb: bytes_to_mib(desc.dedicated_video_memory as u64),
                     shared_system_memory_mb: bytes_to_mib(desc.shared_system_memory as u64),
+                    video_memory,
                     driver_fingerprint,
                 },
                 feature_level,
@@ -543,6 +687,7 @@ mod tests {
         assert_eq!(size_of::<D3D12FeatureDataD3D12Options>(), 60);
         assert_eq!(size_of::<D3D12FeatureDataD3D12Options1>(), 24);
         assert_eq!(size_of::<D3D12FeatureDataShaderModel>(), 4);
+        assert_eq!(size_of::<DxgiQueryVideoMemoryInfo>(), 32);
     }
 
     #[test]
