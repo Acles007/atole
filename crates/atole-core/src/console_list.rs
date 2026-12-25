@@ -1544,6 +1544,23 @@ unsafe extern "system" fn list_rs_set_viewports(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        if trace_on() {
+            static LOGGED: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 && count > 0 && !viewports.is_null() {
+                // SAFETY: the title passes `count` readable console viewports.
+                let first = (viewports as *const [f32; 6]).read();
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=set_viewports count={count} first=[{}] pc=0x{:x}",
+                    first
+                        .iter()
+                        .map(|v| format!("{v}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    pc as usize
+                ));
+            }
+        }
         let _ = pc_call!(
             pc,
             21,
@@ -1565,6 +1582,18 @@ unsafe extern "system" fn list_rs_set_scissor_rects(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        if trace_on() {
+            static LOGGED: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 && count > 0 && !rects.is_null() {
+                // SAFETY: the title passes `count` readable console scissor rects.
+                let first = (rects as *const [i32; 4]).read();
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=set_scissor count={count} first=[{}, {}, {}, {}] pc=0x{:x}",
+                    first[0], first[1], first[2], first[3], pc as usize
+                ));
+            }
+        }
         let _ = pc_call!(
             pc,
             22,
@@ -1635,6 +1664,43 @@ unsafe extern "system" fn list_set_depth_bounds(
     });
 }
 
+static INDEX_SHADOW_RANGE_LOGGED: AtomicBool = AtomicBool::new(false);
+static VERTEX_SHADOW_RANGE_LOGGED: AtomicBool = AtomicBool::new(false);
+static INDEX_SHADOW_TRACE_LOGGED: AtomicU32 = AtomicU32::new(0);
+static VERTEX_SHADOW_TRACE_LOGGED: AtomicU32 = AtomicU32::new(0);
+static ROOT_SHADOW_TRACE_LOGGED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Shadows a title VA backing a vertex/index buffer view when the whole view
+/// range fits inside the registered title backing. Returns `None` so the
+/// caller keeps the existing translation path (and warning) on failure.
+// SAFETY: `location` is a title GPU virtual address provided by the title.
+unsafe fn shadow_buffer_view_va(location: u64, size_in_bytes: u32, kind: &str) -> Option<u64> {
+    if location == 0 || size_in_bytes == 0 {
+        return None;
+    }
+    let len = u64::from(size_in_bytes);
+    let fits = crate::mh_bridge::title_va_backing_remaining(location).is_some_and(|remaining| {
+        len <= remaining && location.checked_add(len).is_some()
+    });
+    if !fits {
+        let logged = if kind == "index" {
+            &INDEX_SHADOW_RANGE_LOGGED
+        } else {
+            &VERTEX_SHADOW_RANGE_LOGGED
+        };
+        if !logged.swap(true, Ordering::Relaxed) {
+            crate::logging::warn(format_args!(
+                "stage=console_{kind}_buffer_shadow_out_of_range location=0x{location:x} len={len}"
+            ));
+        }
+        return None;
+    }
+    // SAFETY: `location..location+len` lies inside the registered title
+    // backing (validated above); `shadow_title_buffer_va` re-validates process
+    // readability before copying into an owned upload buffer.
+    unsafe { crate::d3d12_host::shadow_title_buffer_va(location, len, kind) }
+}
+
 unsafe extern "system" fn list_ia_set_index_buffer(
     this: *mut ConsoleList,
     view: *const D3D12IndexBufferView,
@@ -1650,16 +1716,31 @@ unsafe extern "system" fn list_ia_set_index_buffer(
         atole_mh::track::on_cmd_index_buffer(pc as usize, value);
         let translated = value.map(|mut v| {
             if v.buffer_location != 0 {
-                match crate::mh_bridge::translate_title_va(v.buffer_location) {
-                    Some(va) => v.buffer_location = va,
-                    None => {
-                        if log_slot_once(152) {
-                            crate::logging::warn(format_args!(
-                                "stage=console_index_buffer_unmapped location=0x{:x}",
-                                v.buffer_location
-                            ));
+                let title_location = v.buffer_location;
+                // SAFETY: `title_location` is the title GPU VA for this index
+                // buffer view and `v.size_in_bytes` is the view byte length.
+                let shadowed = shadow_buffer_view_va(title_location, v.size_in_bytes, "index");
+                if let Some(shadow_va) = shadowed {
+                    if trace_on()
+                        && INDEX_SHADOW_TRACE_LOGGED.fetch_add(1, Ordering::Relaxed) < 16
+                    {
+                        crate::logging::info(format_args!(
+                            "stage=trace_cl op=ib_shadow title_va=0x{title_location:x} len={} shadow_va=0x{shadow_va:x}",
+                            v.size_in_bytes
+                        ));
+                    }
+                    v.buffer_location = shadow_va;
+                } else {
+                    match crate::mh_bridge::translate_title_va(title_location) {
+                        Some(va) => v.buffer_location = va,
+                        None => {
+                            if log_slot_once(152) {
+                                crate::logging::warn(format_args!(
+                                    "stage=console_index_buffer_unmapped location=0x{title_location:x}"
+                                ));
+                            }
+                            v.buffer_location = 0;
                         }
-                        v.buffer_location = 0;
                     }
                 }
             }
@@ -1694,18 +1775,35 @@ unsafe extern "system" fn list_ia_set_vertex_buffers(
             let slice = std::slice::from_raw_parts(views, count as usize);
             atole_mh::track::on_cmd_vertex_buffers(pc as usize, start_slot, slice);
             translated.reserve(slice.len());
-            for mut view in slice.iter().copied() {
+            for (index, mut view) in slice.iter().copied().enumerate() {
                 if view.buffer_location != 0 {
-                    match crate::mh_bridge::translate_title_va(view.buffer_location) {
-                        Some(va) => view.buffer_location = va,
-                        None => {
-                            if log_slot_once(153) {
-                                crate::logging::warn(format_args!(
-                                    "stage=console_vertex_buffer_unmapped location=0x{:x}",
-                                    view.buffer_location
-                                ));
+                    let title_location = view.buffer_location;
+                    // SAFETY: `title_location` is the title GPU VA for this
+                    // vertex buffer view and `view.size_in_bytes` is its length.
+                    let shadowed =
+                        shadow_buffer_view_va(title_location, view.size_in_bytes, "vertex");
+                    if let Some(shadow_va) = shadowed {
+                        if trace_on()
+                            && VERTEX_SHADOW_TRACE_LOGGED.fetch_add(1, Ordering::Relaxed) < 16
+                        {
+                            let slot = start_slot.wrapping_add(index as u32);
+                            crate::logging::info(format_args!(
+                                "stage=trace_cl op=vb_shadow slot={slot} title_va=0x{title_location:x} len={} shadow_va=0x{shadow_va:x}",
+                                view.size_in_bytes
+                            ));
+                        }
+                        view.buffer_location = shadow_va;
+                    } else {
+                        match crate::mh_bridge::translate_title_va(title_location) {
+                            Some(va) => view.buffer_location = va,
+                            None => {
+                                if log_slot_once(153) {
+                                    crate::logging::warn(format_args!(
+                                        "stage=console_vertex_buffer_unmapped location=0x{title_location:x}"
+                                    ));
+                                }
+                                view.buffer_location = 0;
                             }
-                            view.buffer_location = 0;
                         }
                     }
                 }
@@ -1869,6 +1967,17 @@ unsafe extern "system" fn list_clear_depth_stencil_view(
         let dsv = D3D12CpuDescriptorHandle {
             ptr: crate::console_heap::translate_cpu_handle(handle) as usize,
         };
+        if trace_on() {
+            static LOGGED: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=clear_dsv handle=0x{handle:x} pc_handle=0x{:x} flags=0x{flags:x} depth={depth} stencil={stencil} count={count} pc=0x{:x}",
+                    dsv.ptr,
+                    pc as usize
+                ));
+            }
+        }
         let _ = pc_call!(
             pc,
             PC_CL_CLEAR_DEPTH_STENCIL_VIEW,
@@ -1900,8 +2009,15 @@ unsafe extern "system" fn list_clear_render_target_view(
             ptr: crate::console_heap::translate_cpu_handle(handle) as usize,
         };
         if trace_on() {
+            let clear_color = if color.is_null() {
+                None
+            } else {
+                // SAFETY: non-null clear value points at the four color floats
+                // passed by the title for a render-target clear.
+                Some(*(color as *const [f32; 4]))
+            };
             crate::logging::info(format_args!(
-                "stage=trace_cl op=clear_rtv handle=0x{handle:x} pc_handle=0x{:x} valid={} pc=0x{:x}",
+                "stage=trace_cl op=clear_rtv handle=0x{handle:x} pc_handle=0x{:x} valid={} pc=0x{:x} color={clear_color:?}",
                 rtv.ptr,
                 crate::console_heap::is_valid_pc_cpu_handle(rtv.ptr as u64),
                 pc as usize
@@ -2424,8 +2540,28 @@ unsafe fn set_root_va_core(
     // Title GPU virtual addresses map to host PC buffer VAs through the
     // backing registered by CreateResourceAtAddress; passing the raw console
     // address fails D3D12 debug-layer validation (and raises 0x87d).
+    let shadowed = if address != 0 && va_kind <= 1 {
+        // SAFETY: `address` is a title VA; `shadow_root_va` derives the range
+        // from its registered title backing and validates process readability
+        // before copying into an owned upload buffer.
+        unsafe { crate::d3d12_host::shadow_root_va(address, va_kind) }
+    } else {
+        None
+    };
     let host_address = if address == 0 {
         0
+    } else if let Some(shadow_va) = shadowed {
+        if trace_on() {
+            let count =
+                ROOT_SHADOW_TRACE_LOGGED[va_kind as usize].fetch_add(1, Ordering::Relaxed);
+            if count < 16 {
+                let len = crate::d3d12_host::title_va_shadow_span(address, va_kind).unwrap_or(0);
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_va_shadow kind={va_kind} title_va=0x{address:x} shadow_va=0x{shadow_va:x} len={len}"
+                ));
+            }
+        }
+        shadow_va
     } else if let Some(translated) = crate::mh_bridge::translate_title_va(address) {
         translated
     } else {

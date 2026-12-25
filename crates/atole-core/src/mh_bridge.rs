@@ -1474,6 +1474,58 @@ pub fn translate_title_va(va: u64) -> Option<u64> {
     }
 }
 
+/// Remaining bytes in the title-VA backing covering `va` (without AddRef).
+/// Returns `None` when `va == 0` or no registered backing covers it.
+pub fn title_va_backing_remaining(va: u64) -> Option<u64> {
+    if va == 0 {
+        return None;
+    }
+    let map = title_va_map().read().ok()?;
+    title_va_backing_remaining_from(&map, va)
+}
+
+/// Pure registry lookup for the remaining bytes of the backing covering `va`,
+/// shared with tests.
+fn title_va_backing_remaining_from(
+    map: &std::collections::BTreeMap<u64, TitleVaBacking>,
+    va: u64,
+) -> Option<u64> {
+    if va == 0 {
+        return None;
+    }
+    let (&base, entry) = map.range(..=va).next_back()?;
+    let offset = va.checked_sub(base)?;
+    if offset >= entry.size {
+        return None;
+    }
+    entry.size.checked_sub(offset)
+}
+
+/// Title virtual-address base and backing size registered for `resource`
+/// (without AddRef). Used to shadow buffer views over title-backed resources.
+pub fn title_va_for_resource(resource: *mut c_void) -> Option<(u64, u64)> {
+    if resource.is_null() {
+        return None;
+    }
+    let map = title_va_map().read().ok()?;
+    title_va_for_resource_from(&map, resource)
+}
+
+/// Pure registry lookup mapping a resource pointer to its title base/size,
+/// shared with tests.
+fn title_va_for_resource_from(
+    map: &std::collections::BTreeMap<u64, TitleVaBacking>,
+    resource: *mut c_void,
+) -> Option<(u64, u64)> {
+    if resource.is_null() {
+        return None;
+    }
+    let ptr = resource as usize;
+    map.iter()
+        .find(|(_, entry)| entry.resource == ptr)
+        .map(|(&base, entry)| (base, entry.size))
+}
+
 pub fn title_va_backing_count() -> usize {
     title_va_map().read().map_or(0, |m| m.len())
 }
@@ -2012,6 +2064,52 @@ mod tests {
         let updated = title_va_backing_info_from(&map, 0x1_0000_0f00).expect("updated backing");
         assert_eq!(updated.resource, replacement);
         assert_eq!(updated.size, 4096);
+    }
+
+    #[test]
+    fn title_va_backing_remaining_and_resource_lookup() {
+        let mut map = std::collections::BTreeMap::new();
+        let desc = D3D12ResourceDesc::default();
+        let first = 0x2000_0000usize as *mut c_void;
+        let second = 0x2000_1000usize as *mut c_void;
+        insert_title_va_backing_into(&mut map, 0x1_0000_0000, 4096, first, 0, &desc);
+        insert_title_va_backing_into(&mut map, 0x2_0000_0000, 1024, second, 0, &desc);
+        assert_eq!(
+            title_va_backing_remaining_from(&map, 0x1_0000_0000),
+            Some(4096)
+        );
+        assert_eq!(
+            title_va_backing_remaining_from(&map, 0x1_0000_0f00),
+            Some(256)
+        );
+        assert_eq!(
+            title_va_backing_remaining_from(&map, 0x1_0000_0fff),
+            Some(1)
+        );
+        assert_eq!(
+            title_va_backing_remaining_from(&map, 0x1_0000_1000),
+            None
+        );
+        assert_eq!(title_va_backing_remaining_from(&map, 0), None);
+        assert_eq!(
+            title_va_backing_remaining_from(&map, 0x1_ffff_ffff),
+            None
+        );
+        assert_eq!(
+            title_va_for_resource_from(&map, first),
+            Some((0x1_0000_0000, 4096))
+        );
+        assert_eq!(
+            title_va_for_resource_from(&map, second),
+            Some((0x2_0000_0000, 1024))
+        );
+        assert_eq!(title_va_for_resource_from(&map, ptr::null_mut()), None);
+        assert_eq!(
+            title_va_for_resource_from(&map, 0xdead_usize as *mut c_void),
+            None
+        );
+        assert!(title_va_for_resource(ptr::null_mut()).is_none());
+        assert!(title_va_backing_remaining(0).is_none());
     }
 
     #[test]

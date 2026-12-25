@@ -10761,6 +10761,23 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // A view-heap descriptor load (`ResourceHeap`) the program uses only as
+            // numbers (a ray-tracing structure's 40-bit base address, for an inlined
+            // walk): on a host without DXR no structure view is bound and every query
+            // misses (`LARP_RT_MISS` / host no-RT), so the descriptor's address is 0.
+            if super::sites::missed()
+                && self
+                    .scalar
+                    .get(&site)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap)
+            {
+                let zero = self.s.m.i32(0);
+                for k in 0..count {
+                    self.write(inst, Reg::S(code + k as u8), zero, None);
+                }
+                return Ok(());
+            }
             // An image the program only measures (it reads the size bits of a descriptor
             // nothing samples): eight dwords are an image descriptor, taken here as 2D. Only
             // for programs refused otherwise ([`with_measured_descriptors`]).
@@ -20534,6 +20551,8 @@ mod s_buffer_load_tests {
         /// Literal row of each cbuffer load, or None for a computed row.
         rows: Vec<Option<i64>>,
         group_row_with_zero: bool,
+        /// Constant first dword of each raw buffer store.
+        stored: Vec<Option<i64>>,
     }
 
     fn inspect_loads(dxil: &[u8]) -> Loads {
@@ -20603,6 +20622,7 @@ mod s_buffer_load_tests {
         let mut symtab: HashMap<u32, String> = HashMap::new();
         let mut defs: HashMap<u32, Def> = HashMap::new();
         let mut raw_loads: Vec<(u32, u32)> = Vec::new();
+        let mut raw_stores: Vec<u32> = Vec::new();
         let mut cbuffer_rows: Vec<u32> = Vec::new();
         let mut inst_id = 0u32;
 
@@ -20695,6 +20715,9 @@ mod s_buffer_load_tests {
                                 }
                                 if name == "dx.op.cbufferLoadLegacy.i32" {
                                     cbuffer_rows.push(args[2]);
+                                }
+                                if name == "dx.op.rawBufferStore.i32" {
+                                    raw_stores.push(args[4]);
                                 }
                                 if !func_void.get(&callee).copied().unwrap_or(false) {
                                     defs.insert(inst_id, Def::Call(name, args));
@@ -20829,7 +20852,11 @@ mod s_buffer_load_tests {
             }
             false
         });
-        Loads { raw, rows, group_row_with_zero }
+        let stored = raw_stores
+            .into_iter()
+            .map(|id| const_int.get(&id).copied())
+            .collect();
+        Loads { raw, rows, group_row_with_zero, stored }
     }
 
     enum OffsetKind {
@@ -21201,5 +21228,172 @@ mod s_buffer_load_tests {
             loads.iter().all(|l| l.mask != 15),
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
+    }
+
+    mod descriptor_data_tests {
+        use super::*;
+        use crate::ShaderError;
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        use crate::{io, ir, resource, structure};
+
+        const CHILD: &str = "ATOLE_LOWER_DESCRIPTOR_DATA_TEST";
+        const RT_ENV: [&str; 2] = ["LARP_RT_MISS", "ATOLE_RT_MISS"];
+
+        /// A descriptor load from the view heap (or table, as control) used only as
+        /// numbers: its four dwords are copied into v0..v3 and stored to a UAV.
+        fn program_dxil(resource_heap: bool) -> Result<Vec<u8>, ShaderError> {
+            let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(&s_load_dwordx4(16, 6));
+            for k in 0..4u8 {
+                words.push(v_mov_b32(k, 16 + u16::from(k)));
+                words.extend_from_slice(&buffer_store_dword(k, 8, 0));
+            }
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    RootParam {
+                        root: if resource_heap {
+                            RootType::ResourceHeap
+                        } else {
+                            RootType::Table
+                        },
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container {
+                digest: [0; 16],
+                version: (0, 0),
+                size: 0,
+                parts: Vec::new(),
+                raw: &[],
+            };
+            let shader = super::super::super::emit(&c, &native, &p, &st, &stage_io, &res)?;
+            if let Ok(mut v) = super::super::super::validator::Validator::load(
+                super::super::super::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            Ok(shader.dxil)
+        }
+
+        fn run_child(mode: &str, rt_miss: bool) {
+            let test = "resource_heap_descriptor_data_policy";
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            for name in RT_ENV {
+                cmd.env_remove(name);
+            }
+            if rt_miss {
+                cmd.env("LARP_RT_MISS", "1");
+            }
+            let output = cmd
+                .args([test, "--nocapture"])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child {mode} failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn assert_only_data(result: Result<Vec<u8>, ShaderError>) {
+            let err = result.expect_err("expected the ONLY_DATA refusal");
+            assert!(
+                matches!(
+                    err,
+                    ShaderError::Unsupported { what, .. } if what == super::super::ONLY_DATA
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[test]
+        fn resource_heap_descriptor_data_policy() {
+            if let Ok(mode) = std::env::var(CHILD) {
+                match mode.as_str() {
+                    "miss" => {
+                        let dxil =
+                            program_dxil(true).expect("resource-heap data load under RT miss");
+                        let loads = inspect_loads(&dxil);
+                        assert!(loads.raw.is_empty(), "{loads:?}");
+                        assert_eq!(loads.stored, vec![Some(0); 4], "{loads:?}");
+                    }
+                    "no_miss" => {
+                        assert!(!super::super::super::sites::missed());
+                        assert_only_data(program_dxil(true));
+                    }
+                    "miss_table" => assert_only_data(program_dxil(false)),
+                    "miss_descriptor" => {
+                        let dxil = s_buffer_load_dxil(
+                            0x0a,
+                            4,
+                            0,
+                            OffsetKind::DynamicShifted(4),
+                            true,
+                            ResourceType::Srv,
+                        );
+                        assert_eq!(inspect_loads(&dxil).raw.len(), 1);
+                    }
+                    other => panic!("unknown child mode {other}"),
+                }
+                return;
+            }
+            run_child("miss", true);
+            run_child("no_miss", false);
+            run_child("miss_table", true);
+            run_child("miss_descriptor", true);
+        }
     }
 }

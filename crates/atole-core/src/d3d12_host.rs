@@ -3628,6 +3628,13 @@ const DYNAMIC_SAMPLER_BASE: u32 = NULL_ARRAY_SLOTS;
 const MAX_PLACED_SHADOW_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PLACED_SHADOW_ENTRIES: usize = 4096;
 const MAX_PLACED_BUFFER_VIEW_BYTES: u64 = 64 * 1024 * 1024;
+/// Bounded cache for CPU-title-memory shadows read by GPU buffers. Kept
+/// separate from `MAX_PLACED_SHADOW_*` so placed buffer views cannot exhaust
+/// the title-memory shadow budget.
+const MAX_TITLE_SHADOW_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TITLE_SHADOW_ENTRIES: usize = 1024;
+const MAX_TITLE_SHADOW_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TITLE_CBV_SHADOW_BYTES: u64 = 64 * 1024;
 /// Largest pseudo root buffer the translator can address (`SLOT_MEMORY` has
 /// `MEMORY_PAGES * 8` = 16 MiB; strides/shifts up to 8 MiB; fault/counter
 /// buffers are smaller). Root SRVs/UAVs carry no hardware bounds, so the
@@ -3652,9 +3659,86 @@ static PLACED_UAV_BOUND: AtomicU64 = AtomicU64::new(0);
 static PLACED_UAV_NULL: AtomicU64 = AtomicU64::new(0);
 static PLACED_BUFFER_CALLS: AtomicU64 = AtomicU64::new(0);
 static PLACED_TEXTURE_CALLS: AtomicU64 = AtomicU64::new(0);
+static PLACED_TEXTURE_REPLAYED: AtomicU64 = AtomicU64::new(0);
 static SAMPLER_X_CALLS: AtomicU64 = AtomicU64::new(0);
 static SAMPLER_X_BOUND: AtomicU64 = AtomicU64::new(0);
 static SAMPLER_X_UNMAPPED: AtomicU64 = AtomicU64::new(0);
+
+const MAX_PENDING_PLACED_TEXTURE_VIEWS: usize = 256;
+
+/// Placed texture view whose title virtual-address backing was not registered
+/// when the view was created. Replayed once a covering backing appears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPlacedTextureView {
+    address: u64,
+    unordered: bool,
+    resource_words: [u32; 14],
+    normalized: [u32; 16],
+    handle: u64,
+    dest_cpu: u64,
+}
+
+fn pending_placed_texture_views() -> &'static Mutex<Vec<PendingPlacedTextureView>> {
+    static PENDING: OnceLock<Mutex<Vec<PendingPlacedTextureView>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn placed_texture_replay_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Pure bounded pending-view insertion: replaces an earlier pending view for
+/// the same destination descriptor slot and refuses new entries at `cap`.
+fn enqueue_pending_placed_texture_view(
+    queue: &mut Vec<PendingPlacedTextureView>,
+    pending: PendingPlacedTextureView,
+    cap: usize,
+) -> bool {
+    if let Some(existing) = queue
+        .iter_mut()
+        .find(|entry| entry.dest_cpu == pending.dest_cpu)
+    {
+        *existing = pending;
+        return true;
+    }
+    if queue.len() >= cap {
+        return false;
+    }
+    queue.push(pending);
+    true
+}
+
+/// Restores pending views that could not be replayed yet without overwriting
+/// entries created while the replay ran, respecting the same `cap`.
+fn restore_pending_placed_texture_views(
+    queue: &mut Vec<PendingPlacedTextureView>,
+    pending: Vec<PendingPlacedTextureView>,
+    cap: usize,
+) {
+    for entry in pending {
+        if queue.len() >= cap {
+            break;
+        }
+        if queue
+            .iter()
+            .any(|existing| existing.dest_cpu == entry.dest_cpu)
+        {
+            continue;
+        }
+        queue.push(entry);
+    }
+}
+
+/// A registered record matches a pending placed texture view only when the
+/// resource base title address is identical and the resource is not a buffer.
+/// Matching by range would let an unrelated buffer's allocation range overlap
+/// later texture addresses and create a texture view on a buffer (invalid call).
+fn placed_texture_backing_matches(address: u64, title_va: u64, dimension: u32) -> bool {
+    address != 0
+        && address == title_va
+        && dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+}
 
 /// Internal descriptor heap view of a shader-visible PC descriptor heap.
 #[allow(dead_code)] // COM/GPU handles retained for process lifetime.
@@ -4977,7 +5061,7 @@ fn log_native_table_summary() {
 
 fn log_placed_summary() {
     logging::info(format_args!(
-        "stage=console_placed_view_summary calls={} srv_bound={} srv_null={} uav_bound={} uav_null={} buffer={} texture={} sampler_x_calls={} sampler_x_bound={} sampler_x_unmapped={}",
+        "stage=console_placed_view_summary calls={} srv_bound={} srv_null={} uav_bound={} uav_null={} buffer={} texture={} sampler_x_calls={} sampler_x_bound={} sampler_x_unmapped={} texture_replayed={}",
         PLACED_VIEW_CALLS.load(Ordering::Relaxed),
         PLACED_SRV_BOUND.load(Ordering::Relaxed),
         PLACED_SRV_NULL.load(Ordering::Relaxed),
@@ -4988,6 +5072,7 @@ fn log_placed_summary() {
         SAMPLER_X_CALLS.load(Ordering::Relaxed),
         SAMPLER_X_BOUND.load(Ordering::Relaxed),
         SAMPLER_X_UNMAPPED.load(Ordering::Relaxed),
+        PLACED_TEXTURE_REPLAYED.load(Ordering::Relaxed),
     ));
 }
 
@@ -5668,6 +5753,227 @@ unsafe fn placed_buffer_shadow(host: &HostState, source: u64, len: u64) -> Optio
     Some(resource)
 }
 
+/// Bounded cache of upload buffers mirroring title CPU memory for GPU reads
+/// (vertex/index buffers, CBV/SRV buffers and root CBV/SRV descriptors).
+#[derive(Default)]
+struct TitleShadowCache {
+    map: HashMap<(u64, u64), (usize, u64)>,
+    total_bytes: u64,
+}
+
+fn title_shadow_cache() -> &'static Mutex<TitleShadowCache> {
+    static CACHE: OnceLock<Mutex<TitleShadowCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TitleShadowCache::default()))
+}
+
+/// Logs the first title-shadow cap rejection only.
+fn log_title_shadow_capped(kind: &str, bytes: u64, cap: u64) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        logging::warn(format_args!(
+            "stage=title_shadow_capped kind={kind} bytes={bytes} cap={cap}"
+        ));
+    }
+}
+
+/// Maximum shadow length for a title buffer kind: CBVs stay within the
+/// hardware 64 KiB CBV window while other buffers use the per-entry cap.
+fn title_shadow_kind_cap(kind: &str) -> u64 {
+    if kind == "cbv" || kind == "root_cbv" {
+        MAX_TITLE_CBV_SHADOW_BYTES
+    } else {
+        MAX_TITLE_SHADOW_ENTRY_BYTES
+    }
+}
+
+/// Shadow length for a root descriptor binding. Returns `(len, truncated)`.
+/// `va_kind`: 0 = CBV (at most `cbv_cap`, rounded down to 256-byte CBV
+/// granularity), 1 = SRV (at most `entry_cap`), 2 = UAV (never shadowed: the
+/// GPU writes through the root view, so a CPU refresh would diverge).
+fn title_root_shadow_len(
+    va_kind: u32,
+    remaining: u64,
+    entry_cap: u64,
+    cbv_cap: u64,
+) -> Option<(u64, bool)> {
+    match va_kind {
+        0 => {
+            let len = remaining.min(cbv_cap) & !255;
+            (len != 0).then_some((len, false))
+        }
+        1 => {
+            if remaining == 0 || entry_cap == 0 {
+                return None;
+            }
+            let len = remaining.min(entry_cap);
+            Some((len, remaining > entry_cap))
+        }
+        _ => None,
+    }
+}
+
+// SAFETY: `source..source+len` is verified readable title memory before any
+// copy; cached upload buffers are owned by this module for process lifetime.
+unsafe fn shadow_title_va(host: &HostState, source: u64, len: u64, kind: &str) -> Option<u64> {
+    if source == 0 || len == 0 {
+        return None;
+    }
+    let cap = title_shadow_kind_cap(kind);
+    if len > cap || len > usize::MAX as u64 {
+        log_title_shadow_capped(kind, len, cap);
+        return None;
+    }
+    let len_usize = len as usize;
+    if !readable_range(source, len_usize) {
+        return None;
+    }
+    let key = (source, len);
+    let cached = {
+        let cache = title_shadow_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.map.get(&key).copied()
+    };
+    let (resource, gpu_va) = if let Some((ptr, va)) = cached {
+        (ptr as *mut c_void, va)
+    } else {
+        // SAFETY: creates an owned upload buffer on the live host device.
+        let created = unsafe {
+            create_internal_buffer(
+                host,
+                len,
+                true,
+                false,
+                mh_d3d12_raw::types::D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+        }?;
+        // SAFETY: `created` is the live buffer just created above.
+        let created_va = unsafe { resource_gpu_va(created) };
+        if created_va == 0 {
+            // This newly created resource is unreferenced.
+            release_com_resource(created);
+            return None;
+        }
+        let mut cache = title_shadow_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let over_cap = cache.map.len() >= MAX_TITLE_SHADOW_ENTRIES
+            || cache.total_bytes.saturating_add(len) > MAX_TITLE_SHADOW_BYTES;
+        if over_cap {
+            drop(cache);
+            log_title_shadow_capped(kind, len, MAX_TITLE_SHADOW_BYTES);
+            // This newly created resource is unreferenced.
+            release_com_resource(created);
+            return None;
+        }
+        if let Some(existing) = cache.map.get(&key).copied() {
+            drop(cache);
+            // Unreferenced duplicate resource.
+            release_com_resource(created);
+            (existing.0 as *mut c_void, existing.1)
+        } else {
+            cache.total_bytes = cache.total_bytes.saturating_add(len);
+            cache.map.insert(key, (created as usize, created_va));
+            (created, created_va)
+        }
+    };
+    // Serialize Map/Unmap of shared shadow resources: the cached upload
+    // buffers are keyed by (source, len) and D3D12 Map/Unmap is not
+    // thread-safe per resource. Title memory is re-uploaded on every bind so
+    // the GPU observes the title's latest CPU writes.
+    let _refresh = placed_shadow_refresh_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `source..source+len` was verified readable above and `resource`
+    // is the cached upload buffer owning `len` mapped bytes.
+    if !unsafe { refresh_shadow_bytes(resource, source, len_usize) } {
+        return None;
+    }
+    if trace_mesh_hooks() {
+        static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if DUMPED.fetch_add(1, Ordering::Relaxed) < 24 {
+            let sample = len_usize.min(32);
+            let mut bytes = [0u8; 32];
+            // SAFETY: `source..source+len` was validated readable above and
+            // `sample <= len`; `bytes` is a 32-byte local buffer.
+            unsafe { ptr::copy_nonoverlapping(source as *const u8, bytes.as_mut_ptr(), sample) };
+            let words: Vec<u32> = bytes[..sample]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            logging::info(format_args!(
+                "stage=title_shadow_sample kind={kind} source=0x{source:x} len={len} words={words:08x?}"
+            ));
+        }
+    }
+    Some(gpu_va)
+}
+
+/// Copies title-memory bytes into a bounded cached upload buffer and returns
+/// the shadow buffer's host GPU virtual address.
+///
+/// Root SRVs are capped at `MAX_TITLE_SHADOW_ENTRY_BYTES`, CBVs at
+/// `MAX_TITLE_CBV_SHADOW_BYTES`; every bind refreshes the shadow from title
+/// memory so repeated binds re-copy up to that cap.
+/// # Safety
+/// `source..source+len` must name title memory (CPU-readable in this process).
+pub(crate) unsafe fn shadow_title_buffer_va(source: u64, len: u64, kind: &str) -> Option<u64> {
+    if source == 0 || len == 0 {
+        return None;
+    }
+    let host = host().ok()?;
+    // SAFETY: caller contracts that `source..source+len` names title memory;
+    // `shadow_title_va` verifies process readability before copying.
+    unsafe { shadow_title_va(host, source, len, kind) }
+}
+
+/// Length that `shadow_root_va` would shadow for `address` at `va_kind`
+/// (used for trace logging without repeating the capped warning).
+pub(crate) fn title_va_shadow_span(address: u64, va_kind: u32) -> Option<u64> {
+    let remaining = crate::mh_bridge::title_va_backing_remaining(address)?;
+    title_root_shadow_len(
+        va_kind,
+        remaining,
+        MAX_TITLE_SHADOW_ENTRY_BYTES,
+        MAX_TITLE_CBV_SHADOW_BYTES,
+    )
+    .map(|(len, _)| len)
+}
+
+/// Shadows the title-memory range backing a root CBV (kind 0) or SRV (kind 1)
+/// into a cached host upload buffer. Root UAVs (kind 2) are never shadowed.
+/// # Safety
+/// `address` must be a title virtual address; the shadow range is derived
+/// from its registered title backing and re-validated as readable before any
+/// copy.
+pub(crate) unsafe fn shadow_root_va(address: u64, va_kind: u32) -> Option<u64> {
+    if address == 0 || va_kind > 1 {
+        return None;
+    }
+    let remaining = crate::mh_bridge::title_va_backing_remaining(address)?;
+    let (len, truncated) = title_root_shadow_len(
+        va_kind,
+        remaining,
+        MAX_TITLE_SHADOW_ENTRY_BYTES,
+        MAX_TITLE_CBV_SHADOW_BYTES,
+    )?;
+    if truncated {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            logging::warn(format_args!(
+                "stage=title_shadow_root_srv_capped address=0x{address:x} remaining={remaining} cap={MAX_TITLE_SHADOW_ENTRY_BYTES}"
+            ));
+        }
+    }
+    let host = host().ok()?;
+    let kind = if va_kind == 0 { "root_cbv" } else { "root_srv" };
+    // SAFETY: `address..address+len` lies inside the registered backing and
+    // `shadow_title_va` verifies readability before copying.
+    unsafe { shadow_title_va(host, address, len, kind) }
+}
+
 // SAFETY: `host` holds the live device/original vtable, `device` is the live
 // host device and `desc_words`/`dest_cpu` come from validated console descriptions.
 unsafe fn create_placed_view_descriptor(
@@ -5780,6 +6086,11 @@ unsafe fn handle_placed_view(
     desc_words.copy_from_slice(&normalized[..10]);
     desc_words = pc_placed_desc_words(desc_words);
     let is_buffer = resource_words[0] == 1;
+    let trace_address = if is_buffer {
+        0
+    } else {
+        u64::from(normalized[10]) | u64::from(normalized[11]) << 32
+    };
     let mut record_aux_va = 0u64;
     let mut record_aux_size = 0u32;
     let outcome = if is_buffer {
@@ -5880,7 +6191,9 @@ unsafe fn handle_placed_view(
     } else {
         let _ = PLACED_TEXTURE_CALLS.fetch_add(1, Ordering::Relaxed);
         let address = u64::from(normalized[10]) | u64::from(normalized[11]) << 32;
-        let backing = crate::mh_bridge::title_va_backing(address);
+        let backing = crate::mh_bridge::title_va_backing(address).filter(|backing| {
+            backing.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+        });
         if let Some(backing) = backing {
             if desc_words[0] == 0 {
                 desc_words[0] = pc_format(resource_words[8]);
@@ -5906,6 +6219,45 @@ unsafe fn handle_placed_view(
             }
             PlacedViewOutcome::BoundTexture
         } else {
+            if address != 0 {
+                let pending = PendingPlacedTextureView {
+                    address,
+                    unordered,
+                    resource_words: *resource_words,
+                    normalized,
+                    handle,
+                    dest_cpu,
+                };
+                let stored = {
+                    let mut queue = pending_placed_texture_views()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    enqueue_pending_placed_texture_view(
+                        &mut queue,
+                        pending,
+                        MAX_PENDING_PLACED_TEXTURE_VIEWS,
+                    )
+                };
+                if !stored {
+                    static LOGGED_CAP: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_CAP.swap(true, Ordering::Relaxed) {
+                        logging::warn(format_args!(
+                            "stage=console_placed_texture_view_pending_capped cap={}",
+                            MAX_PENDING_PLACED_TEXTURE_VIEWS
+                        ));
+                    }
+                }
+                if trace_mesh_hooks() && stored {
+                    static PENDING_LOGGED: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if PENDING_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        logging::info(format_args!(
+                            "stage=console_placed_view_pending address=0x{address:x} dim={} fmt={} dest=0x{dest_cpu:x}",
+                            resource_words[0], resource_words[8]
+                        ));
+                    }
+                }
+            }
             if desc_words[0] == 0 {
                 desc_words[0] = pc_format(resource_words[8]);
             }
@@ -5950,14 +6302,117 @@ unsafe fn handle_placed_view(
             PlacedViewOutcome::NullTexture => ("null", "texture"),
         };
         logging::info(format_args!(
-            "stage=console_placed_view kind={} resource={} result={} handle=0x{handle:x} dest=0x{dest_cpu:x}",
+            "stage=console_placed_view kind={} resource={} result={} handle=0x{handle:x} dest=0x{dest_cpu:x} address=0x{trace_address:x} dim={} fmt={}",
             if unordered { "uav" } else { "srv" },
             resource_kind,
-            result
+            result,
+            resource_words[0],
+            resource_words[8]
         ));
     }
     if total.is_multiple_of(1024) {
         log_placed_summary();
+    }
+}
+
+/// Replays placed texture views that were deferred because their title
+/// backing was registered after the view was created. Serialized by a
+/// dedicated lock; the pending queue lock is never held across backing
+/// lookups or descriptor creation.
+// SAFETY: `host` holds the live host device/original vtable and `device` is
+// the live PC `ID3D12Device*`; `title_va` is the base title address of the
+// non-buffer resource just registered by `register_title_va_backing`.
+unsafe fn replay_pending_placed_texture_views(
+    host: &HostState,
+    device: *mut c_void,
+    title_va: u64,
+    dimension: u32,
+) {
+    let _serial = placed_texture_replay_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pending = {
+        let mut queue = pending_placed_texture_views()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let mut keep = Vec::new();
+    for entry in pending {
+        if !placed_texture_backing_matches(entry.address, title_va, dimension) {
+            keep.push(entry);
+            continue;
+        }
+        if crate::console_heap::translate_cpu_handle_checked(entry.handle) != Some(entry.dest_cpu)
+            || !crate::console_heap::is_valid_pc_cpu_handle(entry.dest_cpu)
+        {
+            // The destination descriptor slot was repurposed or unmapped
+            // while pending; dropping avoids clobbering the new owner.
+            continue;
+        }
+        let Some(backing) = crate::mh_bridge::title_va_backing(entry.address) else {
+            // Another backing in this range may still register later.
+            keep.push(entry);
+            continue;
+        };
+        if backing.dimension == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER {
+            // A buffer can never back a placed texture view.
+            release_com_resource(backing.resource);
+            continue;
+        }
+        let mut desc_words = [0u32; 10];
+        desc_words.copy_from_slice(&entry.normalized[..10]);
+        desc_words = pc_placed_desc_words(desc_words);
+        if desc_words[0] == 0 {
+            desc_words[0] = pc_format(entry.resource_words[8]);
+        }
+        // SAFETY: `backing.resource` is the live host resource behind the
+        // owning reference returned by `title_va_backing`, `device` is the
+        // live PC device and `dest_cpu` was validated as a live PC CPU
+        // descriptor handle above. The reference is released right below.
+        unsafe {
+            create_placed_view_descriptor(
+                host,
+                device,
+                entry.unordered,
+                backing.resource,
+                &desc_words,
+                entry.dest_cpu,
+            );
+        }
+        release_com_resource(backing.resource);
+        register_descriptor_record(
+            entry.handle,
+            entry.dest_cpu,
+            HostRecord {
+                kind: if entry.unordered {
+                    RECORD_KIND_UAV
+                } else {
+                    RECORD_KIND_SRV
+                },
+                src_pc_cpu: entry.dest_cpu,
+                aux_va: 0,
+                aux_size: 0,
+            },
+        );
+        let replayed = PLACED_TEXTURE_REPLAYED.fetch_add(1, Ordering::Relaxed) + 1;
+        if trace_mesh_hooks() && replayed <= 8 {
+            logging::info(format_args!(
+                "stage=console_placed_view_replay address=0x{:x} kind={} dest=0x{:x} result=bound",
+                entry.address,
+                if entry.unordered { "uav" } else { "srv" },
+                entry.dest_cpu
+            ));
+        }
+    }
+    if !keep.is_empty() {
+        let mut queue = pending_placed_texture_views()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        restore_pending_placed_texture_views(&mut queue, keep, MAX_PENDING_PLACED_TEXTURE_VIEWS);
     }
 }
 
@@ -7865,6 +8320,13 @@ unsafe extern "system" fn hook_console_create_at_address(
             created,
             &final_desc,
         );
+        // SAFETY: `host` is the live host state, `this` is the live PC device
+        // and `created` is the live resource registered above. Replay only
+        // matches pending placed texture views when the exact base address
+        // belongs to a non-buffer resource.
+        unsafe {
+            replay_pending_placed_texture_views(host, this, address, final_desc.dimension);
+        }
         if trace_mesh_hooks() {
             logging::info(format_args!(
                 "stage=console_create_at_address_ok address=0x{address:x} width={} height={} mips={} fmt={} dim={} flags=0x{console_flags:x} layout={layout} out=0x{:x} gpu_va=0x{:x} heap={}",
@@ -9113,7 +9575,17 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     }
     let translated_location = crate::mh_bridge::translate_title_va(raw_location);
     let direct_location = translated_location.filter(|location| location % 256 == 0);
-    let location = if let Some(translated) = direct_location {
+    // SAFETY: `raw_location..raw_location+size` is the title CBV range;
+    // `shadow_title_buffer_va` verifies process readability before copying
+    // into an owned upload buffer and stays within the CBV cap.
+    let shadowed_location = if raw_location != 0 && size != 0 {
+        unsafe { shadow_title_buffer_va(raw_location, u64::from(size), "cbv") }
+    } else {
+        None
+    };
+    let location = if let Some(shadowed) = shadowed_location {
+        shadowed
+    } else if let Some(translated) = direct_location {
         translated
     } else if raw_location != 0 && size != 0 {
         match unsafe { shadow_cbv_buffer(host, raw_location, u64::from(size)) } {
@@ -9145,8 +9617,9 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     // SAFETY: forwarded with a translated destination descriptor handle and
     // a 256-byte-aligned CBV size/address.
     unsafe { original(this, local.as_ptr().cast(), translate_descriptor(dest)) };
-    let record_va = if raw_location != 0
-        && (location != raw_location || translated_location == Some(raw_location))
+    let record_va = if shadowed_location.is_some()
+        || (raw_location != 0
+            && (location != raw_location || translated_location == Some(raw_location)))
     {
         location
     } else {
@@ -9258,21 +9731,39 @@ unsafe fn buffer_view_record_aux(
     if fields.num_elements == 0 || fields.element_bytes == 0 {
         return (0, 0);
     }
-    // SAFETY: `resource` is a live PC resource.
-    let resource_va = unsafe { resource_gpu_va(resource) };
-    if resource_va == 0 {
-        return (0, 0);
-    }
     let Some(offset) = fields.first_element.checked_mul(fields.element_bytes) else {
-        return (0, 0);
-    };
-    let Some(va) = resource_va.checked_add(offset) else {
         return (0, 0);
     };
     let Some(bytes) = u64::from(fields.num_elements).checked_mul(fields.element_bytes) else {
         return (0, 0);
     };
-    (va, bytes.min(u64::from(u32::MAX)) as u32)
+    let aux_size = bytes.min(u64::from(u32::MAX)) as u32;
+    if !unordered {
+        if let Some((base, size)) = crate::mh_bridge::title_va_for_resource(resource) {
+            if offset.checked_add(bytes).is_some_and(|end| end <= size) {
+                if let Some(source) = base.checked_add(offset) {
+                    // SAFETY: `source..source+bytes` lies inside the registered
+                    // title backing (validated above); `shadow_title_buffer_va`
+                    // verifies process readability before copying into an
+                    // owned upload buffer and respects the per-entry cap.
+                    if let Some(shadow_va) =
+                        unsafe { shadow_title_buffer_va(source, bytes, "srv") }
+                    {
+                        return (shadow_va, aux_size);
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: `resource` is a live PC resource.
+    let resource_va = unsafe { resource_gpu_va(resource) };
+    if resource_va == 0 {
+        return (0, 0);
+    }
+    let Some(va) = resource_va.checked_add(offset) else {
+        return (0, 0);
+    };
+    (va, aux_size)
 }
 
 unsafe extern "system" fn hook_create_shader_resource_view(
@@ -11379,6 +11870,68 @@ mod tests {
     }
 
     #[test]
+    fn pending_placed_texture_views_dedup_by_dest_and_respect_cap() {
+        let entry = |address: u64, dest_cpu: u64| PendingPlacedTextureView {
+            address,
+            unordered: false,
+            resource_words: [0; 14],
+            normalized: [0; 16],
+            handle: 1,
+            dest_cpu,
+        };
+        let mut queue = Vec::new();
+        assert!(enqueue_pending_placed_texture_view(
+            &mut queue,
+            entry(0x1000, 0x10),
+            2
+        ));
+        assert!(enqueue_pending_placed_texture_view(
+            &mut queue,
+            entry(0x2000, 0x20),
+            2
+        ));
+        assert_eq!(queue.len(), 2);
+        // Same destination slot replaces the earlier pending view.
+        assert!(enqueue_pending_placed_texture_view(
+            &mut queue,
+            entry(0x3000, 0x10),
+            2
+        ));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].address, 0x3000);
+        assert_eq!(queue[1].address, 0x2000);
+        // A new slot is dropped once the bounded queue is full.
+        assert!(!enqueue_pending_placed_texture_view(
+            &mut queue,
+            entry(0x4000, 0x30),
+            2
+        ));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(
+            queue.iter().map(|v| v.dest_cpu).collect::<Vec<_>>(),
+            vec![0x10, 0x20]
+        );
+    }
+
+    #[test]
+    fn pending_placed_texture_view_backing_requires_exact_non_buffer_base() {
+        const BUFFER: u32 = mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER;
+        const TEXTURE2D: u32 = 3;
+        // Exact base of a texture resource matches.
+        assert!(placed_texture_backing_matches(0x1000, 0x1000, TEXTURE2D));
+        // A later address inside a buffer's allocation range must not match.
+        assert!(!placed_texture_backing_matches(0x1100, 0x1000, BUFFER));
+        // A texture registered at a different base must not match either.
+        assert!(!placed_texture_backing_matches(0x1100, 0x1000, TEXTURE2D));
+        assert!(!placed_texture_backing_matches(0x0fff, 0x1000, TEXTURE2D));
+        // Exact-base buffers never back placed texture views.
+        assert!(!placed_texture_backing_matches(0x1000, 0x1000, BUFFER));
+        // Address zero never matches.
+        assert!(!placed_texture_backing_matches(0, 0, TEXTURE2D));
+        assert!(placed_texture_backing_matches(u64::MAX, u64::MAX, TEXTURE2D));
+    }
+
+    #[test]
     fn console_sampler_desc_conversion_matches_reference_values() {
         let mut words = [0u32; 27];
         words[1] = 1; // mag linear
@@ -11542,5 +12095,72 @@ mod tests {
             (RECORD_KIND_SRV, 0x3333_0000, 64)
         );
         crate::console_heap::unregister_test_heap(key);
+    }
+
+    #[test]
+    fn title_root_shadow_len_caps_rounds_and_rejects_uav() {
+        let entry_cap = MAX_TITLE_SHADOW_ENTRY_BYTES;
+        let cbv_cap = MAX_TITLE_CBV_SHADOW_BYTES;
+        // CBV: capped at 64 KiB and rounded down to 256-byte granularity.
+        assert_eq!(
+            title_root_shadow_len(0, 64 * 1024, entry_cap, cbv_cap),
+            Some((64 * 1024, false))
+        );
+        assert_eq!(
+            title_root_shadow_len(0, 64 * 1024 + 1, entry_cap, cbv_cap),
+            Some((64 * 1024, false))
+        );
+        assert_eq!(
+            title_root_shadow_len(0, 1000, entry_cap, cbv_cap),
+            Some((768, false))
+        );
+        assert_eq!(
+            title_root_shadow_len(0, 256, entry_cap, cbv_cap),
+            Some((256, false))
+        );
+        assert_eq!(title_root_shadow_len(0, 255, entry_cap, cbv_cap), None);
+        assert_eq!(title_root_shadow_len(0, 0, entry_cap, cbv_cap), None);
+        // SRV: capped at the per-entry limit and reports truncation.
+        assert_eq!(
+            title_root_shadow_len(1, 4096, entry_cap, cbv_cap),
+            Some((4096, false))
+        );
+        assert_eq!(
+            title_root_shadow_len(1, entry_cap + 1, entry_cap, cbv_cap),
+            Some((entry_cap, true))
+        );
+        assert_eq!(title_root_shadow_len(1, 0, entry_cap, cbv_cap), None);
+        assert_eq!(
+            title_root_shadow_len(1, u64::MAX, entry_cap, cbv_cap),
+            Some((entry_cap, true))
+        );
+        // UAVs are never shadowed; unknown kinds are rejected too.
+        assert_eq!(title_root_shadow_len(2, 4096, entry_cap, cbv_cap), None);
+        assert_eq!(title_root_shadow_len(3, 4096, entry_cap, cbv_cap), None);
+    }
+
+    #[test]
+    fn title_shadow_kind_cap_separates_cbv_and_buffer_limits() {
+        assert_eq!(title_shadow_kind_cap("cbv"), MAX_TITLE_CBV_SHADOW_BYTES);
+        assert_eq!(
+            title_shadow_kind_cap("root_cbv"),
+            MAX_TITLE_CBV_SHADOW_BYTES
+        );
+        assert_eq!(
+            title_shadow_kind_cap("srv"),
+            MAX_TITLE_SHADOW_ENTRY_BYTES
+        );
+        assert_eq!(
+            title_shadow_kind_cap("root_srv"),
+            MAX_TITLE_SHADOW_ENTRY_BYTES
+        );
+        assert_eq!(
+            title_shadow_kind_cap("vertex"),
+            MAX_TITLE_SHADOW_ENTRY_BYTES
+        );
+        assert_eq!(
+            title_shadow_kind_cap("index"),
+            MAX_TITLE_SHADOW_ENTRY_BYTES
+        );
     }
 }

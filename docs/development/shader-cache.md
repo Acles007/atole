@@ -61,6 +61,16 @@ Because entries are content-addressed by the full key, a warm restart
 `HostShader`/DXIL without retranslating; changing any key component produces a
 miss and a new entry without touching unrelated entries.
 
+Translator behavior change (Hito 4C): `descriptor_data` in
+`crates/atole-shader/src/emit/lower.rs` now zeroes the destination SGPRs for
+`ResourceHeap` descriptor-data loads without descriptor use when the RT-miss
+policy (`sites::missed()` / no-DXR host) is active, instead of returning
+`a_descriptor_read_only_as_data_is_not_supported`. This only changes shaders
+that previously failed and were therefore never stored in the cache, so
+existing `HSH1` entries remain valid and `TRANSLATOR_VERSION` is unchanged
+(`atole-shader-v0.9.2+miss1+wave32cap1`). The `CS_TraceShadowRays*` variants
+that now translate are cached on their next request; failures are never cached.
+
 Changing any switch, policy, replacement folder or translator version therefore
 invalidates affected keys automatically. Caches from builds before `HSH1`
 payload support fail `HSH1` magic validation and are retranslated safely.
