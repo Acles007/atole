@@ -667,6 +667,50 @@ fn drain_info_queue_errors(queue: &ComPtr<ID3D12InfoQueue>) -> u64 {
     errors
 }
 
+/// Keeps the debug layer from raising break exceptions or calling
+/// `OutputDebugString` for every validation message. Stored messages remain
+/// available through [`info_queue_messages`].
+pub(crate) fn quiet_debug_layer(device: *mut c_void) {
+    if device.is_null() {
+        return;
+    }
+    // SAFETY: `device` is a live ID3D12Device pointer; slot 0 is QueryInterface.
+    let raw_queue = unsafe {
+        let vtbl = *(device as *const *const usize);
+        if vtbl.is_null() {
+            return;
+        }
+        let query_interface: unsafe extern "system" fn(
+            *mut c_void,
+            *const windows_sys::core::GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(*vtbl);
+        let mut raw = ptr::null_mut();
+        let hr = query_interface(device, &IID_ID3D12_INFO_QUEUE, &mut raw);
+        if hr < 0 || raw.is_null() {
+            return;
+        }
+        raw
+    };
+    // SAFETY: QueryInterface succeeded with IID_ID3D12_INFO_QUEUE.
+    let Some(queue) = (unsafe { ComPtr::<ID3D12InfoQueue>::from_raw(raw_queue.cast()) }) else {
+        return;
+    };
+    // SAFETY: `queue` owns a live ID3D12InfoQueue; slots 31/36 are
+    // SetBreakOnSeverity and SetMuteDebugOutput.
+    unsafe {
+        let vtbl = &*(*queue.as_ptr()).vtbl;
+        let set_break: unsafe extern "system" fn(*mut c_void, u32, i32) =
+            std::mem::transmute(vtbl.set_break_on_severity);
+        for severity in 1..=5u32 {
+            set_break(queue.as_ptr().cast::<c_void>(), severity, 0);
+        }
+        let set_mute: unsafe extern "system" fn(*mut c_void, i32) =
+            std::mem::transmute(vtbl.set_mute_debug_output);
+        set_mute(queue.as_ptr().cast::<c_void>(), 1);
+    }
+}
+
 /// Drains diagnostic text from a live debug device's `ID3D12InfoQueue`
 /// (used when `ATOLE_D3D12_DEBUG` is set to diagnose host PSO failures).
 pub(crate) fn info_queue_messages(device: *mut c_void) -> Vec<String> {

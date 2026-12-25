@@ -466,6 +466,9 @@ pub(crate) fn probe_host_with_device(
         else {
             continue;
         };
+        if std::env::var_os("ATOLE_D3D12_DEBUG").is_some() {
+            crate::dxil_validation::quiet_debug_layer(device.as_ptr().cast::<std::ffi::c_void>());
+        }
         let desc = adapter_desc(&adapter).unwrap_or_default();
         let caps = query_device_caps(&device);
         let driver_fingerprint = driver_fingerprint(

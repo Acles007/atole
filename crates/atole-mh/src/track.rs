@@ -41,6 +41,30 @@ pub enum RootArg {
     Uav(u64),
 }
 
+/// Delta-binding cache entry for one emulated root parameter. Stores both the
+/// tracked game argument and the effective shrunk-CBV GPU VA (0 for non-shrunk
+/// parameters) so a changed upload-slot VA always re-emits the setter even when
+/// the tracked `RootArg` value is unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundRootArg {
+    pub arg: RootArg,
+    pub va: u64,
+}
+
+/// Per-CL cache of a 256-byte upload-ring slot holding one CBV-shrunk
+/// `RootArg::Consts` payload. Slots are immutable while referenced by recorded
+/// commands and only reused while still `UPLOAD_SLOT_RESERVED` for this CL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShrinkCbCacheEntry {
+    pub gfx_idx: u32,
+    pub num_dwords: u32,
+    /// Effective written dwords (zero-padded, length = min(num_dwords, 64)).
+    pub vals: Vec<u32>,
+    pub slot: u32,
+    pub reserva_id: u64,
+    pub va: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BindState {
     pub rs: usize,
@@ -138,6 +162,9 @@ pub struct ClState {
     pub emu_scratch_fallback_bases: Vec<u64>,
     /// `true` when this CL holds the exclusive AS scratch reservation (base 0).
     pub emu_scratch_as_owned: bool,
+    /// `true` when this CL owns at least one scratch owner (including
+    /// large/fallback index-only partitions) that must be sealed/cleaned up.
+    pub emu_scratch_has_owner: bool,
     /// Per-recording scratch generation/epoch. Incremented on reset/destroy
     /// cleanup (`emu_upload_reset`) and `on_cmd_reset` so new recordings never
     /// reuse or extend owners from an earlier (possibly still in-flight)
@@ -175,8 +202,10 @@ pub struct ClState {
     pub emu_bound_scratch_va: u64,
     /// Last root args emitted to the emulated GFX/Compute root signatures
     /// (delta-binding cache; cleared when the root signature changes).
-    pub emu_bound_gfx_args: Vec<RootArg>,
-    pub emu_bound_cmp_args: Vec<RootArg>,
+    pub emu_bound_gfx_args: Vec<BoundRootArg>,
+    pub emu_bound_cmp_args: Vec<BoundRootArg>,
+    /// Per-CL reusable CBV-shrink upload-slot cache (immutable slot contents).
+    pub emu_shrink_cb_cache: Vec<ShrinkCbCacheEntry>,
     /// Cached `'static Mutex<EmuPso>` pointer for the current PSO + global
     /// registration generation (hot-path lookup cache).
     pub emu_pso_key: usize,
@@ -245,6 +274,7 @@ impl ClState {
             emu_scratch_fast_slot: SCRATCH_NO_SLOT,
             emu_scratch_fallback_bases: Vec::new(),
             emu_scratch_as_owned: false,
+            emu_scratch_has_owner: false,
             emu_scratch_gen: 1,
             emu_norm_state_after: D3D12_RESOURCE_STATE_COMMON,
             emu_draw_rec_state_after: D3D12_RESOURCE_STATE_COMMON,
@@ -266,6 +296,7 @@ impl ClState {
             emu_bound_scratch_va: 0,
             emu_bound_gfx_args: Vec::new(),
             emu_bound_cmp_args: Vec::new(),
+            emu_shrink_cb_cache: Vec::new(),
             emu_pso_key: 0,
             emu_pso_cell: 0,
             emu_pso_gen: 0,
@@ -308,10 +339,12 @@ impl ClState {
         self.graphics_state_dirty = true;
     }
 
-    pub fn emu_dirty_reset(&mut self) {
-        set_emu_active(self, false);
-        self.compute_state_dirty = false;
-        self.graphics_state_dirty = false;
+    /// Invalidates every driver-binding cache tracked for emulated output
+    /// (delta root args, shrunk CBV VAs, PSO, RS, topology, IB and scratch).
+    /// Called whenever host/emulated driver state is (partially) restored or
+    /// replaced, so a later dispatch re-emits every setter it relies on even
+    /// when `emu_active` stays true due to the other stage still being dirty.
+    pub fn emu_invalidate_all_bindings(&mut self) {
         self.emu_bound_topo_tri = false;
         self.emu_bound_off_valid = false;
         self.emu_bound_ib_size = 0;
@@ -324,6 +357,14 @@ impl ClState {
         self.emu_bound_scratch_va = 0;
         self.emu_bound_gfx_args.clear();
         self.emu_bound_cmp_args.clear();
+    }
+
+    pub fn emu_dirty_reset(&mut self) {
+        set_emu_active(self, false);
+        self.compute_state_dirty = false;
+        self.graphics_state_dirty = false;
+        self.emu_invalidate_all_bindings();
+        self.emu_shrink_cb_cache.clear();
     }
 
     pub fn clear_pending_dispatches(&mut self) {
@@ -400,6 +441,8 @@ impl ClState {
         self.emu_scratch_fast_slot = SCRATCH_NO_SLOT;
         self.emu_scratch_fallback_bases.clear();
         self.emu_scratch_as_owned = false;
+        self.emu_scratch_has_owner = false;
+        self.emu_shrink_cb_cache.clear();
         self.emu_scratch_gen = self.emu_scratch_gen.wrapping_add(1).max(1);
         self.emu_norm_state_after = D3D12_RESOURCE_STATE_COMMON;
         self.emu_draw_rec_state_after = D3D12_RESOURCE_STATE_COMMON;
@@ -612,12 +655,19 @@ pub fn on_cmd_set_root_signature(cl: usize, graphics: bool, rs: usize) {
             s.emu_bound_gfx_rs = 0;
             s.emu_bound_args_ver = 0;
             s.emu_bound_off_valid = false;
+            s.emu_bound_off = [0; 6];
+            s.emu_bound_topo_tri = false;
+            s.emu_bound_ib_size = 0;
+            s.emu_bound_ib_fmt = 0;
+            s.emu_bound_scratch_va = 0;
+            s.emu_bound_gfx_pso = 0;
             s.emu_bound_gfx_args.clear();
         } else {
             s.cmp.reset(rs);
             s.compute_state_dirty = false;
             s.emu_bound_compute_rs = 0;
             s.emu_bound_off_valid = false;
+            s.emu_bound_off = [0; 6];
             s.emu_bound_cmp_args.clear();
         }
         if !s.graphics_state_dirty && !s.compute_state_dirty {
@@ -625,6 +675,42 @@ pub fn on_cmd_set_root_signature(cl: usize, graphics: bool, rs: usize) {
         }
         s.bump();
     });
+}
+
+/// Currently tracked title PSO pointer (`0` when untracked).
+pub fn tracked_pso(cl: usize) -> usize {
+    if cl == 0 {
+        return 0;
+    }
+    let Some(arc) = find_cl_state(cl) else {
+        return 0;
+    };
+    let Ok(s) = arc.lock() else {
+        return 0;
+    };
+    s.pso
+}
+
+/// True when emulation owns the requested stage (`graphics`/`compute` dirty)
+/// and the title is re-setting the same root signature. Such a call is a host
+/// no-op: bindings stay cached and the host root signature is not bounced.
+pub fn root_signature_unchanged_while_active(cl: usize, graphics: bool, rs: usize) -> bool {
+    if cl == 0 {
+        return false;
+    }
+    let Some(arc) = find_cl_state(cl) else {
+        return false;
+    };
+    let Ok(s) = arc.lock() else {
+        return false;
+    };
+    let active = if graphics {
+        s.graphics_state_dirty
+    } else {
+        s.compute_state_dirty
+    };
+    let tracked = if graphics { s.gfx.rs } else { s.cmp.rs };
+    active && tracked == rs
 }
 
 /// Marks compute-side emulation state dirty for `cl` (helper for external

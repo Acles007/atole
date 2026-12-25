@@ -61,15 +61,56 @@ Because entries are content-addressed by the full key, a warm restart
 `HostShader`/DXIL without retranslating; changing any key component produces a
 miss and a new entry without touching unrelated entries.
 
+### Append-only journal for large caches
+
+The v1 main-file format is unchanged, so existing `atole_shaders.bin` caches
+remain valid and readable. To keep inserting one new shader O(entry) instead of
+O(cache), the cache switches adaptively to an append-only journal next to the
+main file, `<cache>.journal` (i.e. `atole_shaders.bin.journal` in the same
+already-policy-validated directory). While the estimated serialized size of
+all entries is at most 8 MiB (`JOURNAL_THRESHOLD_BYTES`), `put` keeps rewriting
+the whole main file atomically as before, which also repairs a corrupt main
+file on the next write. When a valid main file is already larger than the
+threshold at open, or when an insert crosses the threshold, the main file is
+persisted in full once (atomic replace) and subsequent puts append to the
+journal. If the main file was missing or corrupt at open, the first write is
+forced to rewrite the main file in full before journal mode can be used.
+
+The journal is little-endian and uses header magic `ATSHJRNL\0` (9 bytes) +
+format version `u32` (= 1), followed by records with exactly the same layout as
+a v1 entry: `key_digest[32] | key_len u32 | canonical_key_bytes | stage u8 |
+payload_len u32 | payload | payload_digest[32]`. Each record is self-verifying
+(canonical key -> key digest, payload -> payload digest). `put` validates the
+payload size and the logical serialized cache total (still capped at 1 GiB with
+`CacheTooLarge`, plus the journal file size cap), appends the record, flushes
+and `sync_data`s it, and only then commits the entry to the in-memory map
+(append failure leaves the map unchanged). On open the main file is loaded as
+before and the journal is replayed afterwards so later records win, including
+same-key replacements. A trailing record truncated by a crash is ignored and
+trimmed without marking the main file corrupt; a complete record with a bad
+digest is discarded, counted in `corrupt_entries`, and stops replay of the rest
+of the journal (the corrupt suffix is trimmed). `file_corrupt` continues to
+reflect only the main file. When the main file is valid and the journal has
+records, reaching 16 MiB or 256 records (`COMPACT_JOURNAL_BYTES` /
+`COMPACT_JOURNAL_RECORDS`) compacts it during open by folding all entries into
+a single atomic rewrite of the main file and removing the journal; below those
+thresholds open leaves the journal in place to avoid startup cost.
+`invalidate_all` writes an empty valid main file and removes the journal.
+
 Translator behavior change (Hito 4C): `descriptor_data` in
 `crates/atole-shader/src/emit/lower.rs` now zeroes the destination SGPRs for
 `ResourceHeap` descriptor-data loads without descriptor use when the RT-miss
 policy (`sites::missed()` / no-DXR host) is active, instead of returning
-`a_descriptor_read_only_as_data_is_not_supported`. This only changes shaders
-that previously failed and were therefore never stored in the cache, so
-existing `HSH1` entries remain valid and `TRANSLATOR_VERSION` is unchanged
-(`atole-shader-v0.9.2+miss1+wave32cap1`). The `CS_TraceShadowRays*` variants
-that now translate are cached on their next request; failures are never cached.
+`a_descriptor_read_only_as_data_is_not_supported`. Under the same RT-miss
+policy, and only for programs with an inlined ray-tracing walk
+(`Resources::bvh`), a retry after every form refused a lane mask holding lanes
+outside EXEC read as data (`MASK_ELSEWHERE`) now reads that mask as zero instead
+of returning `a_lane_mask_holding_lanes_elsewhere_read_as_data_is_not_supported`.
+Both changes only affect shaders that previously failed and were therefore
+never stored in the cache, so existing `HSH1` entries remain valid and
+`TRANSLATOR_VERSION` is unchanged (`atole-shader-v0.9.2+miss1+wave32cap1`). The
+`CS_TraceShadowRays*` variants that now translate are cached on their next
+request; failures are never cached.
 
 Changing any switch, policy, replacement folder or translator version therefore
 invalidates affected keys automatically. Caches from builds before `HSH1`

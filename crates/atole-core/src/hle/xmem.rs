@@ -24,8 +24,10 @@ use super::host;
 use super::{HleExport, HleModule};
 use crate::logging;
 use crate::memory::{
-    check_global_allocation, check_global_reservation, release_global_reservation, MemoryDecision,
-    DEFAULT_UMA_LIMIT_MIB,
+    admit_global_allocation_with_kind, admit_global_reservation_with_kind,
+    apply_watchdog_decision, check_global_allocation, check_global_reservation,
+    is_lazy_commit_range, register_lazy_commit_range, release_global_reservation,
+    unregister_lazy_commit_ranges, DEFAULT_UMA_LIMIT_MIB, PAGE_4K,
 };
 
 /// Console physical page size used by `XMemAllocatePhysicalPages` and friends.
@@ -58,14 +60,6 @@ const ALLOC_LARGE_BYTES: usize = 64 * 1024;
 static VIRTUAL_ALLOC_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
 static XMEM_ALLOC_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
 static XMEM_ALLOC_DEFAULT_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
-static LARGE_POOL_BASE: AtomicUsize = AtomicUsize::new(0);
-
-/// Base of the 1.2 GiB title memory pool (`XMemVirtualAlloc` 0x20003000/0x183),
-/// for diagnostics that compare title addresses against pool offsets.
-pub(crate) fn large_pool_base() -> Option<usize> {
-    let base = LARGE_POOL_BASE.load(Ordering::Relaxed);
-    (base != 0).then_some(base)
-}
 static XMEM_FREE_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
 static XMEM_FREE_DEFAULT_RESULT_LOGS: AtomicU64 = AtomicU64::new(0);
 
@@ -122,16 +116,6 @@ fn round_len(size: usize) -> Option<usize> {
 ///
 /// `Ok` proceeds; `TrimCaches` logs the trim boundary and still proceeds;
 /// `AbortClean` logs the abort boundary and refuses without crashing.
-fn process_commit_mb() -> Option<u64> {
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: queries our own process pseudo-handle into a correctly sized structure owned by this frame.
-    let ok = unsafe { K32GetProcessMemoryInfo(current_process(), &mut counters, counters.cb) };
-    (ok != 0).then_some(counters.PagefileUsage as u64 / (1024 * 1024))
-}
-
 fn admit(len: usize, site: &'static str, kind: u32, flags: u64, reserve_only: bool) -> bool {
     let decision = if reserve_only {
         check_global_reservation(len)
@@ -145,31 +129,7 @@ fn admit(len: usize, site: &'static str, kind: u32, flags: u64, reserve_only: bo
             "stage=xmem_request site={site} bytes={len} kind={kind:#x} flags={flags:#x} decision={decision:?} reserve_only={reserve_only} p2m={requested_2m} p64k={requested_64k}"
         ));
     }
-    match decision {
-        MemoryDecision::Ok => true,
-        MemoryDecision::TrimCaches => {
-            let pf = crate::memory::pagefile_info().ok();
-            logging::warn(format_args!(
-                "stage=boundary name=memory_watchdog_trim boundary=memory_watchdog_trim bytes={len} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
-                pf.map(|p| p.commit_used_mb),
-                pf.map(|p| p.commit_headroom_mb),
-                pf.map(|p| p.commit_limit_mb),
-                process_commit_mb()
-            ));
-            true
-        }
-        MemoryDecision::AbortClean => {
-            let pf = crate::memory::pagefile_info().ok();
-            logging::warn(format_args!(
-                "stage=boundary name=memory_watchdog_abort boundary=memory_watchdog_abort bytes={len} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
-                pf.map(|p| p.commit_used_mb),
-                pf.map(|p| p.commit_headroom_mb),
-                pf.map(|p| p.commit_limit_mb),
-                process_commit_mb()
-            ));
-            false
-        }
-    }
+    apply_watchdog_decision(decision, len, site, kind)
 }
 
 /// Tracks a fresh block, or accepts a commit inside an already tracked reservation.
@@ -270,6 +230,9 @@ fn xmem_free(address: *mut c_void, attributes: u64, site: &'static str, counter:
     log_free_result(site, key, attributes, true, allocation.reserved, counter);
     if allocation.reserved {
         release_global_reservation(allocation.len);
+    }
+    for charged in unregister_lazy_commit_ranges(allocation.base, allocation.len) {
+        release_global_reservation(charged);
     }
     // SAFETY: the registry entry is removed exactly once and records a block created by VirtualAlloc at `allocation.base`; MEM_RELEASE with size 0 frees the whole reservation.
     let ok = unsafe { VirtualFree(allocation.base as *mut c_void, 0, MEM_RELEASE) };
@@ -602,9 +565,6 @@ pub extern "system" fn XMemVirtualAlloc(
             host::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return null_mut();
         }
-        if size == 1_228_931_072 {
-            LARGE_POOL_BASE.store(at as usize, Ordering::Relaxed);
-        }
         log_result(at as usize, 0);
         return at;
     }
@@ -655,14 +615,25 @@ pub extern "system" fn XMemVirtualQuery(
     if written == 0 {
         return 0;
     }
+    let lazy = is_lazy_commit_range(address as usize);
     // SAFETY: VirtualQueryEx succeeded and initialized the leading MEMORY_BASIC_INFORMATION of `out`.
     unsafe {
         let info = &mut *out;
-        info.flags = if info.host.State == MEM_COMMIT {
-            GRAPHICS_FLAGS
+        if lazy && (info.host.State & MEM_COMMIT) == 0 {
+            // Lazily mapped pages report the committed/graphics state the
+            // console expects even while the host keeps them PAGE_NOACCESS
+            // until first touch.
+            info.host.State = MEM_COMMIT;
+            info.host.Protect = PAGE_READWRITE;
+            info.host.AllocationProtect = PAGE_READWRITE;
+            info.flags = GRAPHICS_FLAGS;
         } else {
-            0
-        };
+            info.flags = if info.host.State == MEM_COMMIT {
+                GRAPHICS_FLAGS
+            } else {
+                0
+            };
+        }
         info.tag_code = 0;
         info.tag = [0; 4];
     }
@@ -718,7 +689,46 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
-/// Maps physical pages at `address`; commits read-write pages there if needed.
+/// Ranges at or above this size use reserve + commit-on-demand (the ~6.2 GiB
+/// title block must not be committed up front). Smaller ranges keep the eager
+/// commit path because the GPU/driver may touch them without a CPU fault.
+const LAZY_COMMIT_MIN_BYTES: usize = 1 << 30;
+
+#[cfg(test)]
+static LAZY_COMMIT_THRESHOLD_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn lazy_commit_min_bytes() -> usize {
+    #[cfg(test)]
+    {
+        let override_value = LAZY_COMMIT_THRESHOLD_OVERRIDE.load(Ordering::Relaxed);
+        if override_value != usize::MAX {
+            return override_value;
+        }
+    }
+    LAZY_COMMIT_MIN_BYTES
+}
+
+#[cfg(test)]
+struct LazyCommitThresholdGuard;
+
+#[cfg(test)]
+impl Drop for LazyCommitThresholdGuard {
+    fn drop(&mut self) {
+        LAZY_COMMIT_THRESHOLD_OVERRIDE.store(usize::MAX, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+fn set_lazy_commit_threshold_for_test(bytes: usize) -> LazyCommitThresholdGuard {
+    LAZY_COMMIT_THRESHOLD_OVERRIDE.store(bytes, Ordering::Relaxed);
+    LazyCommitThresholdGuard
+}
+
+/// Maps physical pages at `address`. Large ranges (>= 1 GiB) are reserved
+/// immediately and each page is committed read-write on demand through the VEH
+/// or an explicit GPU resource commit, so the ~6.2 GiB title block does not
+/// commit its whole size up front. Smaller ranges commit eagerly with watchdog
+/// admission.
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -738,45 +748,115 @@ pub extern "system" fn XMemMapPhysicalPages(
         )
     };
     let committed = queried != 0 && (info.State & MEM_COMMIT) != 0;
-    if committed || pages.is_null() {
+    if committed || pages.is_null() || is_lazy_commit_range(address as usize) {
         return address;
     }
     let Some(bytes) = n.max(1).checked_mul(PAGE) else {
         return null_mut();
     };
     let requested = address as *const c_void;
-    // Placeholder-backed reservation: isolate [address, address + bytes) with
-    // MEM_PRESERVE_PLACEHOLDER, then replace that placeholder with normal
-    // reserved+committed read/write pages so the CPU can access it.
-    let _ = unsafe {
-        VirtualFree(
-            address,
+    if bytes < lazy_commit_min_bytes() {
+        if !admit_global_allocation_with_kind(bytes, "XMemMapPhysicalPages", 0) {
+            return null_mut();
+        }
+        // SAFETY: `address` is the title's placeholder reservation; freeing
+        // only the requested subrange with MEM_PRESERVE_PLACEHOLDER isolates it.
+        let _ = unsafe { VirtualFree(address, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        let replaced = host_virtual_alloc2(
+            requested,
             bytes,
-            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        )
-    };
+            MEM_COMMIT | MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            None,
+        );
+        if !replaced.is_null() {
+            let _ = register_allocation(replaced as usize, bytes, false);
+            return address;
+        }
+        // SAFETY: `requested` is a previously reserved range supplied by the
+        // title; committing read-write makes it accessible.
+        let at = unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT, PAGE_READWRITE) };
+        if !at.is_null() {
+            let _ = register_allocation(at as usize, bytes, false);
+            return address;
+        }
+        // SAFETY: fallback reserves and commits the fixed range if it is free.
+        let at =
+            unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        if !at.is_null() {
+            let _ = register_allocation(at as usize, bytes, false);
+            return address;
+        }
+        return null_mut();
+    }
+    // Reserve-only admission: the commit charge is checked per page by the VEH
+    // when the title first touches each page.
+    if !admit_global_reservation_with_kind(bytes, "XMemMapPhysicalPages", 0) {
+        return null_mut();
+    }
+    let charge_bytes = bytes;
+
+    // Placeholder-backed reservation: isolate [address, address + bytes) with
+    // MEM_PRESERVE_PLACEHOLDER, then replace that placeholder with a reserved
+    // (not committed) PAGE_NOACCESS range that the VEH commits lazily.
+    // SAFETY: `address` is the title's placeholder reservation; releasing the
+    // subrange with MEM_PRESERVE_PLACEHOLDER keeps the rest intact.
+    let _ = unsafe { VirtualFree(address, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
     let replaced = host_virtual_alloc2(
         requested,
         bytes,
-        MEM_COMMIT | MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
-        PAGE_READWRITE,
+        MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+        PAGE_NOACCESS,
         None,
     );
-    if !replaced.is_null() {
-        let _ = register_allocation(replaced as usize, bytes, false);
-        return address;
-    }
-    // SAFETY: `requested` is supplied by the title, and VirtualAlloc validates it instead of dereferencing; only MEM_COMMIT is requested here.
-    let first = unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT, PAGE_READWRITE) };
-    let mut at = first;
-    if at.is_null() {
-        // SAFETY: same fixed-address request, reserving and committing when the range is still free.
-        at = unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-    }
-    if at.is_null() {
+    let (reserved_base, created_new_reservation) = if !replaced.is_null() {
+        (replaced as usize, true)
+    } else {
+        // The title may have reserved this range already (for example via
+        // XMemVirtualAlloc with MEM_RESERVE); reuse that reservation instead of
+        // reserving over it.
+        let mut existing = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries the current process address space into an owned sized structure; `requested` is only a query key.
+        let existing_written = unsafe {
+            VirtualQuery(
+                requested,
+                &mut existing,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if existing_written != 0
+            && (existing.State & MEM_RESERVE) != 0
+            && (existing.State & MEM_COMMIT) == 0
+            && existing.RegionSize >= bytes
+        {
+            (address as usize, false)
+        } else {
+            // SAFETY: `requested` is supplied by the title, and VirtualAlloc
+            // validates it instead of dereferencing; only MEM_RESERVE is
+            // requested here on a free (split or unreserved) range.
+            let at = unsafe { VirtualAlloc(requested, bytes, MEM_RESERVE, PAGE_NOACCESS) };
+            if at.is_null() {
+                release_global_reservation(charge_bytes);
+                return null_mut();
+            }
+            (at as usize, true)
+        }
+    };
+    let lazy_page_size = if reserved_base.is_multiple_of(PAGE) {
+        PAGE
+    } else {
+        PAGE_4K
+    };
+    if register_lazy_commit_range(reserved_base, bytes, lazy_page_size, charge_bytes).is_err() {
+        if created_new_reservation {
+            // SAFETY: `reserved_base` was just created above as a reserved
+            // range and is not tracked in any registry, so release it.
+            let _ = unsafe { VirtualFree(reserved_base as *mut c_void, 0, MEM_RELEASE) };
+        }
+        release_global_reservation(charge_bytes);
         return null_mut();
     }
-    let _ = register_allocation(at as usize, bytes, false);
+    let _ = register_allocation(reserved_base, bytes, false);
     address
 }
 
@@ -1133,5 +1213,124 @@ mod tests {
             XMemMapPhysicalPagesScatter(std::ptr::null(), 0, std::ptr::null()),
             0
         );
+    }
+
+    fn host_query(address: *const c_void) -> MEMORY_BASIC_INFORMATION {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries the current process address space into an owned,
+        // correctly sized structure; `address` is only a query key.
+        let written = unsafe {
+            VirtualQuery(address, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        assert_eq!(written, size_of::<MEMORY_BASIC_INFORMATION>());
+        info
+    }
+
+    #[test]
+    fn map_physical_pages_commits_lazily_on_first_access_and_free_clears_ranges() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _threshold = set_lazy_commit_threshold_for_test(0);
+        let len = 2 * PAGE;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        assert!(is_tracked(ptr));
+        let pages = [FRAMES_PER_PAGE, 2 * FRAMES_PER_PAGE];
+        assert_eq!(XMemMapPhysicalPages(ptr, 2, pages.as_ptr()), ptr);
+        assert_eq!(crate::memory::lazy_commit_range_count(), 1);
+
+        let base = ptr.cast::<u8>();
+        let before = host_query(base.cast());
+        assert_eq!(before.State & MEM_RESERVE, MEM_RESERVE);
+        assert_eq!(before.State & MEM_COMMIT, 0);
+        assert!(
+            before.Protect == PAGE_NOACCESS || before.Protect == 0,
+            "reserved lazy page protect was {:#x}",
+            before.Protect
+        );
+
+        let mut view = BasicInformation {
+            host: MEMORY_BASIC_INFORMATION::default(),
+            flags: 0,
+            tag_code: 1,
+            tag: [1; 4],
+        };
+        assert_eq!(
+            XMemVirtualQuery(current_process(), ptr as *const c_void, &mut view),
+            1
+        );
+        assert_eq!(view.host.State & MEM_COMMIT, MEM_COMMIT);
+        assert_eq!(view.flags, GRAPHICS_FLAGS);
+
+        // SAFETY: the first page lies in the live reserved range and the VEH
+        // commits it read-write on this first access.
+        unsafe { base.add(0x10).write_volatile(0x5a) };
+        // SAFETY: the page was committed by the handler above.
+        assert_eq!(unsafe { base.add(0x10).read_volatile() }, 0x5a);
+
+        let first = host_query(base.cast());
+        assert_eq!(first.State & MEM_COMMIT, MEM_COMMIT);
+        assert_eq!(first.Protect, PAGE_READWRITE);
+        // SAFETY: the second page is one 64 KiB page past the tracked base.
+        let second = host_query(unsafe { base.add(PAGE) }.cast());
+        assert_eq!(second.State & MEM_RESERVE, MEM_RESERVE);
+        assert_eq!(second.State & MEM_COMMIT, 0);
+
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+        assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+    }
+
+    #[test]
+    fn map_physical_pages_admission_denial_returns_null_and_keeps_reservation() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _threshold = set_lazy_commit_threshold_for_test(0);
+        let len = PAGE;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        let pages = [FRAMES_PER_PAGE];
+        {
+            let _deny = crate::memory::deny_global_watchdog_for_test();
+            assert!(XMemMapPhysicalPages(ptr, 1, pages.as_ptr()).is_null());
+            let addrs = [ptr];
+            assert_eq!(
+                XMemMapPhysicalPagesScatter(addrs.as_ptr(), 1, pages.as_ptr()),
+                0
+            );
+        }
+        assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+        let state = host_query(ptr.cast());
+        assert_eq!(state.State & MEM_RESERVE, MEM_RESERVE);
+        assert_eq!(state.State & MEM_COMMIT, 0);
+
+        assert_eq!(XMemMapPhysicalPages(ptr, 1, pages.as_ptr()), ptr);
+        assert_eq!(crate::memory::lazy_commit_range_count(), 1);
+        XMemFree(ptr, 0);
+        assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+    }
+
+    #[test]
+    fn map_physical_pages_commits_small_ranges_eagerly_with_admission() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let len = 2 * PAGE;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        let pages = [FRAMES_PER_PAGE, 2 * FRAMES_PER_PAGE];
+        {
+            let _deny = crate::memory::deny_global_watchdog_for_test();
+            assert!(XMemMapPhysicalPages(ptr, 2, pages.as_ptr()).is_null());
+            let state = host_query(ptr.cast());
+            assert_eq!(state.State & MEM_RESERVE, MEM_RESERVE);
+            assert_eq!(state.State & MEM_COMMIT, 0);
+        }
+        assert_eq!(XMemMapPhysicalPages(ptr, 2, pages.as_ptr()), ptr);
+        assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+        let state = host_query(ptr.cast());
+        assert_eq!(state.State & MEM_COMMIT, MEM_COMMIT);
+        // SAFETY: the eager map committed both pages read-write.
+        unsafe { ptr.cast::<u8>().add(PAGE).write_volatile(0x7c) };
+        // SAFETY: same live committed range.
+        assert_eq!(unsafe { ptr.cast::<u8>().add(PAGE).read_volatile() }, 0x7c);
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
     }
 }

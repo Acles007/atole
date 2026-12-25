@@ -44,7 +44,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use atole_amd_fallback::AmdPolicy;
+use atole_amd_fallback::{AmdPolicy, ShadowSkip};
 use atole_shader_replace::{ApplyOptions, ApplyOutcome, Replacements, WAVE32_UNSUPPORTED_REASON};
 use larp_shader::emit::{
     HostShader, StaticSampler, UserData, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE,
@@ -322,6 +322,9 @@ struct ShaderBytecode {
 /// Strips console-only resource flags and converts console swizzle layout
 /// encodings (`0x100 | mode`) into a PC `D3D12_TEXTURE_LAYOUT` value.
 fn sanitize_resource_desc(d: &mut mh_d3d12_raw::types::D3D12ResourceDesc) {
+    // Console-only DXGI format codes (118..120) must be translated before the
+    // PC runtime sees the description, or allocation/resource calls fail.
+    d.format = pc_format(d.format);
     d.flags &= 0x3f;
     // PC rejects a resource that is both depth/stencil and UAV.
     if d.flags & 0x6 == 0x6 {
@@ -802,6 +805,261 @@ unsafe fn wrap_mapped_texture(
     unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
 }
 
+// ---------------------------------------------------------------------------
+// Tracked resource `Release` hook (TopologyCache tracking + future cleanup)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct TrackedResourceReleaseState {
+    /// Release implementation that was installed before our hook (the real
+    /// `IUnknown::Release`, or `mapped_texture_release` when the resource was
+    /// already wrapped by [`wrap_mapped_texture`]).
+    prev_release: usize,
+}
+
+fn tracked_resource_release_states() -> &'static Mutex<HashMap<usize, TrackedResourceReleaseState>> {
+    static STATES: OnceLock<Mutex<HashMap<usize, TrackedResourceReleaseState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tracked_resource_vtables() -> &'static Mutex<HashMap<usize, usize>> {
+    static TABLES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    TABLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static TEST_TRACKED_RELEASE_FINALIZATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Final cleanup for the exact `Release -> 0` transition of a tracked
+/// resource: drops its TopologyCache buffer range, frees the title allocator
+/// memory reserved for the resource and discards leftover title-VA entries.
+pub(crate) fn on_tracked_resource_last_release(resource: usize) {
+    atole_mh::unregister_tracked_buffer(resource);
+    free_title_resource_allocations_for(resource);
+    let stale = crate::mh_bridge::remove_title_va_backings_for_resource(resource as *mut c_void);
+    debug_assert_eq!(
+        stale, 0,
+        "title-VA registry reference leaked for released resource"
+    );
+    #[cfg(test)]
+    TEST_TRACKED_RELEASE_FINALIZATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+// SAFETY: invoked through the patched COM vtable of a live resource; null
+// `this` is rejected, the saved previous Release runs exactly once per call,
+// registry-owned references are balanced through that same original Release,
+// and final cleanup (`on_tracked_resource_last_release`) runs once when the
+// chained Release reports zero remaining references.
+unsafe extern "system" fn tracked_resource_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let key = this as usize;
+    let prev_release = {
+        let states = tracked_resource_release_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        states.get(&key).map(|state| state.prev_release)
+    };
+    let Some(prev_release) = prev_release else {
+        // Already finalized (or not one of ours): never touch a destroyed object.
+        return 0;
+    };
+    if prev_release == 0 {
+        return 0;
+    }
+    // SAFETY: `prev_release` was read from this live resource's incoming
+    // vtable slot 2 before patching and matches `IUnknown::Release`.
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(prev_release) };
+    // SAFETY: `this` is the live resource the caller is releasing.
+    let mut result = unsafe { release(this) };
+    if result != 0 {
+        // The title-VA registry owns one reference per registered entry. Once
+        // only those registry references remain, remove the entries and drop
+        // their references through the original Release so the final cleanup
+        // runs as soon as the title releases the resource.
+        let map_refs = crate::mh_bridge::title_va_ref_count_for_resource(this);
+        if map_refs > 0 && result as usize == map_refs {
+            let removed = crate::mh_bridge::remove_title_va_backings_for_resource(this);
+            for _ in 0..removed {
+                if result == 0 {
+                    break;
+                }
+                // SAFETY: the removed registry entries each owned one reference
+                // on this still-live resource.
+                result = unsafe { release(this) };
+            }
+        }
+    }
+    if result == 0 {
+        let removed = tracked_resource_release_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if removed.is_some() {
+            on_tracked_resource_last_release(key);
+        }
+    }
+    result
+}
+
+/// Installs the shared tracked-resource `Release` hook (slot 2) on a live
+/// resource. The patched vtable is cached once per original vtable and copies
+/// every slot, so chain order with [`wrap_mapped_texture`] preserves
+/// Map/Unmap/WriteToSubresource and the previous Release exactly once.
+///
+/// # Safety
+/// `resource` must be null or a live `ID3D12Resource*` whose first word is its
+/// vtable pointer.
+pub(crate) unsafe fn install_tracked_resource_release_hook(resource: *mut c_void) {
+    if resource.is_null() {
+        return;
+    }
+    let key = resource as usize;
+    {
+        let states = tracked_resource_release_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if states.contains_key(&key) {
+            return;
+        }
+    }
+    // SAFETY: `resource` is a live COM resource whose first word is its vtable.
+    let vtbl = unsafe { *(resource as *const *const usize) };
+    if vtbl.is_null() {
+        return;
+    }
+    // SAFETY: `vtbl` is a live resource vtable; slot 2 is IUnknown::Release.
+    let prev_release = unsafe { *vtbl.add(2) };
+    if prev_release == 0 {
+        return;
+    }
+    let table_ptr = {
+        let mut tables = tracked_resource_vtables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = tables.get(&(vtbl as usize)) {
+            cached
+        } else {
+            // SAFETY: Agility 1.620.2 implements ID3D12Resource2 (17 vtable
+            // slots); both the real table and our cached mapped-texture table
+            // provide that many entries.
+            let mut table = [0usize; RESOURCE_VTABLE_SLOTS];
+            unsafe { ptr::copy_nonoverlapping(vtbl, table.as_mut_ptr(), RESOURCE_VTABLE_SLOTS) };
+            table[2] = tracked_resource_release as *const () as usize;
+            let leaked = Box::into_raw(Box::new(table)) as *const usize as usize;
+            tables.insert(vtbl as usize, leaked);
+            leaked
+        }
+    };
+    let inserted = tracked_resource_release_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            TrackedResourceReleaseState {
+                prev_release,
+            },
+        )
+        .is_none();
+    if !inserted {
+        return;
+    }
+    // SAFETY: the object's first word is its vtable pointer; the cached table
+    // copies every slot (including mapped-texture slots 8/9/12) and only
+    // replaces slot 2 with our chained Release.
+    unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
+}
+
+#[inline]
+fn is_tracked_buffer_desc(desc: &mh_d3d12_raw::types::D3D12ResourceDesc) -> bool {
+    desc.dimension == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER && desc.width > 0
+}
+
+/// Registers a title-visible buffer with the TopologyCache and installs the
+/// chained Release hook. `gpu_va` is the resource VA (or the title VA for
+/// `CreateResourceAtAddress`), `is_upload_heap` the final heap classification.
+///
+/// # Safety
+/// `resource` must be a live `ID3D12Resource*` created for the title.
+unsafe fn register_title_tracked_buffer(
+    resource: *mut c_void,
+    gpu_va: u64,
+    size_bytes: u64,
+    is_upload_heap: bool,
+) {
+    if resource.is_null() || gpu_va == 0 || size_bytes == 0 {
+        return;
+    }
+    atole_mh::register_tracked_buffer(resource as usize, gpu_va, size_bytes, is_upload_heap);
+    // SAFETY: `resource` is a live title resource; the hook chains any prior
+    // wrapper (for example `wrap_mapped_texture`).
+    unsafe { install_tracked_resource_release_hook(resource) };
+}
+
+/// Heap type of a placed-resource heap via `ID3D12Heap::GetDesc` (slot 8).
+///
+/// # Safety
+/// `heap` must be null or a live `ID3D12Heap*`.
+unsafe fn heap_type_from_heap(heap: *mut c_void) -> mh_d3d12_raw::types::D3D12HeapType {
+    if heap.is_null() {
+        return mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT;
+    }
+    // SAFETY: `heap` is a live COM object whose first word is its vtable.
+    let vtbl = unsafe { *(heap as *const *const usize) };
+    if vtbl.is_null() {
+        return mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT;
+    }
+    // SAFETY: `ID3D12Heap::GetDesc` is slot 8 and returns via hidden out-ptr.
+    let entry = unsafe { *vtbl.add(8) };
+    if entry == 0 {
+        return mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT;
+    }
+    let get_desc: unsafe extern "system" fn(
+        *mut c_void,
+        *mut mh_d3d12_raw::types::D3D12HeapDesc,
+    ) -> *mut mh_d3d12_raw::types::D3D12HeapDesc = unsafe { std::mem::transmute(entry) };
+    let mut desc = mh_d3d12_raw::types::D3D12HeapDesc::default();
+    // SAFETY: `heap` is live and `desc` is a writable D3D12_HEAP_DESC.
+    let ret = unsafe { get_desc(heap, &mut desc) };
+    if ret.is_null() {
+        mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT
+    } else {
+        desc.properties.typ
+    }
+}
+
+/// Snapshot of a live resource description (`ID3D12Resource::GetDesc`, slot 10).
+///
+/// # Safety
+/// `resource` must be null or a live `ID3D12Resource*`.
+unsafe fn query_resource_desc(
+    resource: *mut c_void,
+) -> Option<mh_d3d12_raw::types::D3D12ResourceDesc> {
+    if resource.is_null() {
+        return None;
+    }
+    // SAFETY: `resource` is live and its first word is its vtable.
+    let vtbl = unsafe { *(resource as *const *const usize) };
+    if vtbl.is_null() {
+        return None;
+    }
+    // SAFETY: `ID3D12Resource::GetDesc` is slot 10 and uses a hidden out-ptr.
+    let entry = unsafe { *vtbl.add(10) };
+    if entry == 0 {
+        return None;
+    }
+    let get_desc: unsafe extern "system" fn(
+        *mut c_void,
+        *mut mh_d3d12_raw::types::D3D12ResourceDesc,
+    ) -> *mut mh_d3d12_raw::types::D3D12ResourceDesc = unsafe { std::mem::transmute(entry) };
+    let mut desc = mh_d3d12_raw::types::D3D12ResourceDesc::default();
+    // SAFETY: `resource` is live and `desc` is a writable description.
+    let ret = unsafe { get_desc(resource, &mut desc) };
+    (!ret.is_null()).then_some(desc)
+}
+
 type CreateCommittedResourceFn = unsafe extern "system" fn(
     *mut c_void,
     *const mh_d3d12_raw::types::D3D12HeapProperties,
@@ -836,7 +1094,7 @@ unsafe fn create_committed_resource_cpu_mappable(
     out: *mut *mut c_void,
     path: &'static str,
     logged: &AtomicBool,
-) -> HRESULT {
+) -> (HRESULT, bool) {
     // SAFETY: caller guarantees `sanitized_desc` is readable.
     let mut upload_desc = unsafe { *sanitized_desc };
     // SAFETY: caller guarantees `heap` is null or a readable properties struct.
@@ -845,18 +1103,21 @@ unsafe fn create_committed_resource_cpu_mappable(
         choose_console_resource_heap_with_state(&mut upload_desc, requested_heap, initial_state);
     let Some((transfer_heap, transfer_state, kind)) = cpu_mappable_heap(choice) else {
         // SAFETY: forwarded unchanged under the caller's D3D12 contract.
-        return unsafe {
-            original(
-                this,
-                heap,
-                heap_flags,
-                sanitized_desc,
-                initial_state,
-                clear,
-                iid,
-                out,
-            )
-        };
+        return (
+            unsafe {
+                original(
+                    this,
+                    heap,
+                    heap_flags,
+                    sanitized_desc,
+                    initial_state,
+                    clear,
+                    iid,
+                    out,
+                )
+            },
+            false,
+        );
     };
     if !logged.swap(true, Ordering::Relaxed) {
         logging::info(format_args!(
@@ -889,7 +1150,7 @@ unsafe fn create_committed_resource_cpu_mappable(
             // mapped-texture access pattern.
             unsafe { wrap_mapped_texture(resource, &upload_desc) };
         }
-        return hr;
+        return (hr, true);
     }
     logging::warn(format_args!(
         "stage=console_committed_fallback path={path} hr=0x{:08x} dim={} width={}",
@@ -901,7 +1162,7 @@ unsafe fn create_committed_resource_cpu_mappable(
     }
     // SAFETY: fall back to the caller's original heap/state/description with a
     // cleared out pointer under the same D3D12 contract.
-    unsafe {
+    let hr = unsafe {
         original(
             this,
             heap,
@@ -912,7 +1173,8 @@ unsafe fn create_committed_resource_cpu_mappable(
             iid,
             out,
         )
-    }
+    };
+    (hr, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1251,39 @@ pub(crate) fn rewrite_console_topology_subobject(raw: &mut [u8]) -> bool {
     true
 }
 
+/// Rewrites console-only DXGI format codes (`pc_format`) in pipeline-stream
+/// format subobjects: `RENDER_TARGET_FORMATS` (type 15, eight formats from
+/// offset 4) and `DEPTH_STENCIL_FORMAT` (type 16, one format at offset 4).
+/// Returns whether any word changed.
+pub(crate) fn rewrite_console_format_subobject(raw: &mut [u8]) -> bool {
+    if raw.len() < 8 {
+        return false;
+    }
+    let typ = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+    let mut changed = false;
+    if typ == 15 {
+        let end = raw.len().min(4 + 8 * 4);
+        let mut at = 4;
+        while at + 4 <= end {
+            let old = u32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
+            let new = pc_format(old);
+            if new != old {
+                raw[at..at + 4].copy_from_slice(&new.to_le_bytes());
+                changed = true;
+            }
+            at += 4;
+        }
+    } else if typ == 16 {
+        let old = u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+        let new = pc_format(old);
+        if new != old {
+            raw[4..8].copy_from_slice(&new.to_le_bytes());
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn graphics_pso_topology_type(desc: &GraphicsPipelineStateDesc) -> u32 {
     let at = GRAPHICS_PIPELINE_STATE_TOPOLOGY_TYPE_OFFSET - GRAPHICS_PIPELINE_STATE_STAGE_PREFIX;
     u32::from_le_bytes(desc.tail[at..at + 4].try_into().expect("4 bytes"))
@@ -997,6 +1292,28 @@ fn graphics_pso_topology_type(desc: &GraphicsPipelineStateDesc) -> u32 {
 fn set_graphics_pso_topology_type(desc: &mut GraphicsPipelineStateDesc, value: u32) {
     let at = GRAPHICS_PIPELINE_STATE_TOPOLOGY_TYPE_OFFSET - GRAPHICS_PIPELINE_STATE_STAGE_PREFIX;
     desc.tail[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Remaps console-only formats in `RTVFormats[8]` and `DSVFormat` of the
+/// classic graphics pipeline description (SDK offsets 580 and 612).
+fn rewrite_graphics_pso_formats(desc: &mut GraphicsPipelineStateDesc) {
+    const RTV_FORMATS_OFFSET: usize = 580;
+    const DSV_FORMAT_OFFSET: usize = 612;
+    let rtv_at = RTV_FORMATS_OFFSET - GRAPHICS_PIPELINE_STATE_STAGE_PREFIX;
+    for index in 0..8usize {
+        let at = rtv_at + index * 4;
+        let old = u32::from_le_bytes(desc.tail[at..at + 4].try_into().expect("4 bytes"));
+        let new = pc_format(old);
+        if new != old {
+            desc.tail[at..at + 4].copy_from_slice(&new.to_le_bytes());
+        }
+    }
+    let dsv_at = DSV_FORMAT_OFFSET - GRAPHICS_PIPELINE_STATE_STAGE_PREFIX;
+    let old = u32::from_le_bytes(desc.tail[dsv_at..dsv_at + 4].try_into().expect("4 bytes"));
+    let new = pc_format(old);
+    if new != old {
+        desc.tail[dsv_at..dsv_at + 4].copy_from_slice(&new.to_le_bytes());
+    }
 }
 
 #[repr(C)]
@@ -1673,6 +1990,7 @@ struct RuntimeState {
 
 struct HostState {
     device: ComPtr<ID3D12Device>,
+    barycentrics_supported: bool,
     real_d3d12: &'static RealD3D12,
     probe: HostGpuProbe,
     policy: AmdPolicy,
@@ -1984,8 +2302,14 @@ fn init_host() -> Result<HostState, String> {
         *(device_ptr as *mut *const usize) = patched_vtable.as_ptr();
     }
 
+    // SAFETY: `device` is the live host device; the capability query is cached
+    // per device inside atole-mh.
+    let barycentrics_supported =
+        unsafe { atole_mh::engine::device_barycentrics_supported(device.as_ptr()) };
+
     let state = HostState {
         device,
+        barycentrics_supported,
         real_d3d12,
         probe,
         policy,
@@ -2047,6 +2371,17 @@ fn host() -> Result<&'static HostState, String> {
         Ok(host) => Ok(host),
         Err(err) => Err(err.clone()),
     }
+}
+
+/// Far-shadow mesh skip policy parsed once at host setup (or a one-time
+/// `RuntimeConfig` fallback when no host is active). Never re-parses env per
+/// draw.
+pub(crate) fn runtime_shadow_skip() -> ShadowSkip {
+    if let Ok(host) = host() {
+        return host.policy.skip_shadow_mesh;
+    }
+    static FALLBACK: OnceLock<ShadowSkip> = OnceLock::new();
+    *FALLBACK.get_or_init(|| crate::RuntimeConfig::from_env().skip_shadow_mesh)
 }
 
 /// Saved original PC device vtable entry, for callers that must dispatch a
@@ -2249,6 +2584,11 @@ struct TableRange {
     base: u32,
     count: u32,
     flags: u32,
+    /// `D3D12_SHADER_VISIBILITY` of the stage whose promotion produced this
+    /// range. Ranges from different stages may cover the same synthetic
+    /// registers (each stage reads its own mapping); D3D12 allows overlapping
+    /// table ranges when their shader visibilities are disjoint.
+    visibility: u32,
 }
 
 fn add_table_range(
@@ -2256,6 +2596,7 @@ fn add_table_range(
     base: u32,
     count: u32,
     flags: u32,
+    visibility: u32,
     what: &str,
 ) -> Result<(), String> {
     if count == 0 {
@@ -2264,23 +2605,40 @@ fn add_table_range(
     let end = base
         .checked_add(count)
         .ok_or_else(|| format!("{what} range overflows"))?;
+    let mut merged_flags: Option<u32> = None;
     for existing in ranges.iter() {
+        if existing.visibility != visibility {
+            continue;
+        }
         let existing_end = existing.base + existing.count;
         let overlaps = base < existing_end && existing.base < end;
         if overlaps {
-            if existing.base == base && existing.count == count && existing.flags == flags {
-                return Ok(());
+            if existing.base == base && existing.count == count {
+                // Same register range promoted twice for one visibility with
+                // different shapes: keep one range with the union of the
+                // conservative flags (e.g. bounds checks for buffer views).
+                merged_flags = Some(existing.flags | flags);
+                continue;
             }
             return Err(format!(
-                "{what} descriptor ranges overlap at registers {base}..{end} and {}..{existing_end}",
+                "{what} descriptor ranges overlap at registers {base}..{end} and {}..{existing_end} (visibility {visibility})",
                 existing.base
             ));
         }
+    }
+    if let Some(flags) = merged_flags {
+        if let Some(existing) = ranges.iter_mut().find(|existing| {
+            existing.base == base && existing.count == count && existing.visibility == visibility
+        }) {
+            existing.flags = flags;
+        }
+        return Ok(());
     }
     ranges.push(TableRange {
         base,
         count,
         flags,
+        visibility,
     });
     Ok(())
 }
@@ -2527,9 +2885,13 @@ fn build_root_signature_plan(
     layout.table_list_counts = table_list_hints;
     layout.dynamic_table_lists = dynamic_table_lists;
 
-    // Promoted table SRVs in PROMOTED_TABLE_SRV_SPACE (space2).
+    // Promoted table SRVs in PROMOTED_TABLE_SRV_SPACE (space2). Ranges are
+    // per stage with that stage's visibility (matching upstream `host.rs`):
+    // two stages can promote different mappings for the same synthetic
+    // registers, and D3D12 only allows the ranges to overlap when their
+    // shader visibilities are disjoint.
     let mut promoted_srv_ranges: Vec<TableRange> = Vec::new();
-    for (stage, _) in stages {
+    for (stage, visibility) in stages {
         let (own_tables, bundled) = stage.table_srv_split();
         for &(t_reg, _, _, encoded_shape) in own_tables {
             add_table_range(
@@ -2537,6 +2899,7 @@ fn build_root_signature_plan(
                 u32::from(t_reg),
                 1,
                 table_srv_range_flags(std::iter::once(encoded_shape)),
+                *visibility,
                 "promoted table SRV",
             )?;
         }
@@ -2546,6 +2909,7 @@ fn build_root_signature_plan(
                 u32::from(first_reg),
                 u32::from(count),
                 table_srv_range_flags(bundled.iter().map(|entry| entry.3)),
+                *visibility,
                 "promoted bundle SRV",
             )?;
         }
@@ -2561,22 +2925,20 @@ fn build_root_signature_plan(
             offset_in_descriptors_from_table_start: 0,
         }));
         let range_ptr: *const DescriptorRange1 = &**ranges.last().expect("range pushed");
-        params.push(root_table_parameter(
-            range_ptr,
-            D3D12_SHADER_VISIBILITY_ALL,
-        ));
+        params.push(root_table_parameter(range_ptr, range.visibility));
     }
     let record_unique = |list: &mut Vec<PromotedTableBinding>, binding: PromotedTableBinding| {
         if !list.contains(&binding) {
             list.push(binding);
         }
     };
-    for (stage, _) in stages {
+    for (stage, visibility) in stages {
         let (own_tables, bundled) = stage.table_srv_split();
-        for &(t_reg, table_slot, entry_index, encoded_shape) in own_tables {
-            let flags = table_srv_range_flags(std::iter::once(encoded_shape));
+        for &(t_reg, table_slot, entry_index, _encoded_shape) in own_tables {
             if let Some(index) = promoted_srv_ranges.iter().position(|range| {
-                range.base == u32::from(t_reg) && range.count == 1 && range.flags == flags
+                range.base == u32::from(t_reg)
+                    && range.count == 1
+                    && range.visibility == *visibility
             }) {
                 record_unique(
                     &mut layout.promoted_table_srvs,
@@ -2590,11 +2952,10 @@ fn build_root_signature_plan(
             }
         }
         if let Some((first_reg, count)) = stage.bundle_range() {
-            let flags = table_srv_range_flags(bundled.iter().map(|entry| entry.3));
             if let Some(index) = promoted_srv_ranges.iter().position(|range| {
                 range.base == u32::from(first_reg)
                     && range.count == u32::from(count)
-                    && range.flags == flags
+                    && range.visibility == *visibility
             }) {
                 let host_param = promoted_srv_param_base + index as u32;
                 let mut by_slot: BTreeMap<u8, Vec<(u32, u32)>> = BTreeMap::new();
@@ -2620,13 +2981,14 @@ fn build_root_signature_plan(
     }
     // Promoted sampler tables in space2 (volatile descriptors).
     let mut promoted_sampler_ranges: Vec<TableRange> = Vec::new();
-    for (stage, _) in stages {
+    for (stage, visibility) in stages {
         for &(s_reg, _, _, count) in &stage.promoted_samplers {
             add_table_range(
                 &mut promoted_sampler_ranges,
                 u32::from(s_reg),
                 u32::from(count),
                 D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                *visibility,
                 "promoted sampler table",
             )?;
         }
@@ -2642,17 +3004,15 @@ fn build_root_signature_plan(
             offset_in_descriptors_from_table_start: 0,
         }));
         let range_ptr: *const DescriptorRange1 = &**ranges.last().expect("range pushed");
-        params.push(root_table_parameter(
-            range_ptr,
-            D3D12_SHADER_VISIBILITY_ALL,
-        ));
+        params.push(root_table_parameter(range_ptr, range.visibility));
     }
-    for (stage, _) in stages {
+    for (stage, visibility) in stages {
         for &(s_reg, table_slot, first_entry, count) in &stage.promoted_samplers {
-            if let Some(index) = promoted_sampler_ranges
-                .iter()
-                .position(|range| range.base == u32::from(s_reg) && range.count == u32::from(count))
-            {
+            if let Some(index) = promoted_sampler_ranges.iter().position(|range| {
+                range.base == u32::from(s_reg)
+                    && range.count == u32::from(count)
+                    && range.visibility == *visibility
+            }) {
                 let binding = PromotedSamplerBinding {
                     host_param: promoted_sampler_param_base + index as u32,
                     table_slot,
@@ -2669,7 +3029,7 @@ fn build_root_signature_plan(
     // Promoted table UAVs in space2: one contiguous range per stage when
     // multiple entries exist, matching upstream `host.rs`.
     let mut promoted_uav_ranges: Vec<TableRange> = Vec::new();
-    for (stage, _) in stages {
+    for (stage, visibility) in stages {
         if stage.promoted_table_uavs.is_empty() {
             continue;
         }
@@ -2705,6 +3065,7 @@ fn build_root_signature_plan(
             u32::from(first_u),
             count,
             flags,
+            *visibility,
             "promoted table UAV",
         )?;
     }
@@ -2719,12 +3080,9 @@ fn build_root_signature_plan(
             offset_in_descriptors_from_table_start: 0,
         }));
         let range_ptr: *const DescriptorRange1 = &**ranges.last().expect("range pushed");
-        params.push(root_table_parameter(
-            range_ptr,
-            D3D12_SHADER_VISIBILITY_ALL,
-        ));
+        params.push(root_table_parameter(range_ptr, range.visibility));
     }
-    for (stage, _) in stages {
+    for (stage, visibility) in stages {
         if stage.promoted_table_uavs.is_empty() {
             continue;
         }
@@ -2741,10 +3099,11 @@ fn build_root_signature_plan(
             .max()
             .unwrap_or(0);
         let count = u32::from(last_u.saturating_sub(first_u)) + 1;
-        if let Some(index) = promoted_uav_ranges
-            .iter()
-            .position(|range| range.base == u32::from(first_u) && range.count == count)
-        {
+        if let Some(index) = promoted_uav_ranges.iter().position(|range| {
+            range.base == u32::from(first_u)
+                && range.count == count
+                && range.visibility == *visibility
+        }) {
             let host_param = promoted_uav_param_base + index as u32;
             let mut by_slot: BTreeMap<u8, Vec<(u32, u32)>> = BTreeMap::new();
             for &(u_reg, table_slot, entry_index, _) in &stage.promoted_table_uavs {
@@ -3635,6 +3994,10 @@ const MAX_TITLE_SHADOW_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TITLE_SHADOW_ENTRIES: usize = 1024;
 const MAX_TITLE_SHADOW_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TITLE_CBV_SHADOW_BYTES: u64 = 64 * 1024;
+/// Root SRV shadow window size and per-bind refresh span. Root SRVs rotate
+/// through a large title backing in small offsets; a short 1 MiB window lets
+/// all binds inside one aligned block share a single upload buffer.
+const MAX_TITLE_ROOT_SRV_SHADOW_BYTES: u64 = 1024 * 1024;
 /// Largest pseudo root buffer the translator can address (`SLOT_MEMORY` has
 /// `MEMORY_PAGES * 8` = 16 MiB; strides/shifts up to 8 MiB; fault/counter
 /// buffers are smaller). Root SRVs/UAVs carry no hardware bounds, so the
@@ -3738,6 +4101,286 @@ fn placed_texture_backing_matches(address: u64, title_va: u64, dimension: u32) -
     address != 0
         && address == title_va
         && dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+}
+
+/// Bounded cache of host textures copied from title memory for placed texture
+/// views whose title virtual address never passes through
+/// `CreateResourceAtAddress`. Kept separate from the buffer/root shadow caches
+/// and from `PlacedShadowCache`. Entries are retained for the process lifetime
+/// (descriptors may reference a live resource) with no eviction.
+const MAX_PLACED_TEXTURE_SHADOW_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PLACED_TEXTURE_SHADOW_ENTRIES: usize = 256;
+const MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Normalizes the two padding words of the console resource description so
+/// identical textures share one cache entry.
+fn placed_texture_desc_key(resource_words: &[u32; 14]) -> [u32; 14] {
+    let mut key = *resource_words;
+    key[1] = 0;
+    key[13] = 0;
+    key
+}
+
+enum PlacedTextureShadowReserve {
+    Hit(usize),
+    Reserved,
+    Capped,
+}
+
+#[derive(Default)]
+struct PlacedTextureShadowCache {
+    map: HashMap<(u64, [u32; 14]), usize>,
+    total_bytes: u64,
+}
+
+impl PlacedTextureShadowCache {
+    fn lookup(&self, key: &(u64, [u32; 14])) -> Option<usize> {
+        self.map.get(key).copied()
+    }
+
+    fn reserve(
+        &mut self,
+        key: (u64, [u32; 14]),
+        bytes: u64,
+    ) -> PlacedTextureShadowReserve {
+        if let Some(&ptr) = self.map.get(&key) {
+            return PlacedTextureShadowReserve::Hit(ptr);
+        }
+        if bytes == 0
+            || bytes > MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES
+            || self.map.len() >= MAX_PLACED_TEXTURE_SHADOW_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > MAX_PLACED_TEXTURE_SHADOW_BYTES
+        {
+            return PlacedTextureShadowReserve::Capped;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        PlacedTextureShadowReserve::Reserved
+    }
+
+    fn commit(&mut self, key: (u64, [u32; 14]), ptr: usize) {
+        self.map.insert(key, ptr);
+    }
+
+    fn cancel(&mut self, bytes: u64) {
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+    }
+}
+
+fn placed_texture_shadow_cache() -> &'static Mutex<PlacedTextureShadowCache> {
+    static CACHE: OnceLock<Mutex<PlacedTextureShadowCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PlacedTextureShadowCache::default()))
+}
+
+fn placed_texture_shadow_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn log_placed_texture_shadow_capped(kind: &str, bytes: u64, cap: u64) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        logging::warn(format_args!(
+            "stage=console_placed_texture_shadow_capped kind={kind} bytes={bytes} cap={cap}"
+        ));
+    }
+}
+
+fn cancel_placed_texture_shadow_reservation(bytes: u64) {
+    placed_texture_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel(bytes);
+}
+
+// Releases the unreferenced resource created for one shadow entry and undoes
+// its reserved budget after a failure.
+unsafe fn abandon_placed_texture_shadow(resource: *mut c_void, bytes: u64) {
+    // SAFETY: caller owns the freshly created resource and no view references
+    // it yet; releasing the initial COM reference is valid.
+    release_com_resource(resource);
+    cancel_placed_texture_shadow_reservation(bytes);
+}
+
+/// Creates (or reuses) a bounded host texture for a placed texture view whose
+/// title virtual address has no registered `CreateResourceAtAddress` backing.
+/// Copies the tiled plane from title memory, detiles every subresource to
+/// 256-byte-pitch linear rows and writes them with `WriteToSubresource`.
+///
+/// # Safety
+/// `host` must hold the live host device and original vtable; `address` must
+/// be a title virtual address checked readable before any copy; `shape` must
+/// have been parsed from the same `resource_words`.
+unsafe fn ensure_placed_texture_shadow(
+    host: &HostState,
+    address: u64,
+    resource_words: &[u32; 14],
+    shape: &crate::hle::xg::PlacedTextureShape,
+) -> Option<*mut c_void> {
+    if address == 0 || shape.plane_bytes == 0 {
+        return None;
+    }
+    let key = (address, placed_texture_desc_key(resource_words));
+    if let Some(ptr) = placed_texture_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup(&key)
+    {
+        return Some(ptr as *mut c_void);
+    }
+    let _serial = placed_texture_shadow_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ptr) = placed_texture_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup(&key)
+    {
+        return Some(ptr as *mut c_void);
+    }
+    let bytes = shape.plane_bytes;
+    if bytes > MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES {
+        log_placed_texture_shadow_capped(
+            "entry",
+            bytes,
+            MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES,
+        );
+        return None;
+    }
+    let Ok(len) = usize::try_from(bytes) else {
+        log_placed_texture_shadow_capped("entry", bytes, MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES);
+        return None;
+    };
+    if !readable_range(address, len) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            logging::warn(format_args!(
+                "stage=console_placed_texture_shadow_unreadable address=0x{address:x} bytes={bytes}"
+            ));
+        }
+        return None;
+    }
+    let reserved_bytes = match placed_texture_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve(key, bytes)
+    {
+        PlacedTextureShadowReserve::Hit(ptr) => return Some(ptr as *mut c_void),
+        PlacedTextureShadowReserve::Reserved => bytes,
+        PlacedTextureShadowReserve::Capped => {
+            log_placed_texture_shadow_capped(
+                "budget",
+                bytes,
+                MAX_PLACED_TEXTURE_SHADOW_BYTES,
+            );
+            return None;
+        }
+    };
+    let heap = custom_uma_heap_properties();
+    // SAFETY: original_vtable[27] is the real CreateCommittedResource.
+    let original: CreateCommittedResourceFn = unsafe {
+        std::mem::transmute(host.original_vtable[SLOT_CREATE_COMMITTED_RESOURCE])
+    };
+    let mut resource: *mut c_void = ptr::null_mut();
+    // SAFETY: live device, valid UMA heap and PC resource description, null
+    // optimized clear value, writable out pointer.
+    let hr = unsafe {
+        original(
+            host.device.as_ptr().cast::<c_void>(),
+            &heap,
+            0,
+            &shape.pc_desc,
+            mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COMMON,
+            ptr::null(),
+            &mh_d3d12_raw::guids::IID_ID3D12_RESOURCE,
+            &mut resource,
+        )
+    };
+    if hr < 0 || resource.is_null() {
+        cancel_placed_texture_shadow_reservation(reserved_bytes);
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            logging::warn(format_args!(
+                "stage=console_placed_texture_shadow_create_failed hr=0x{:08x} address=0x{address:x} bytes={bytes}",
+                hr as u32
+            ));
+        }
+        return None;
+    }
+    let mut tiled = vec![0u8; len];
+    // SAFETY: `readable_range(address, len)` validated the title range as
+    // committed readable process memory above; `tiled` owns `len` bytes.
+    unsafe { ptr::copy_nonoverlapping(address as *const u8, tiled.as_mut_ptr(), len) };
+    // SAFETY: `resource` is the live COM resource just created above.
+    let vtbl = unsafe { *(resource as *const *const usize) };
+    if vtbl.is_null() {
+        // SAFETY: freshly created unreferenced resource and reserved budget.
+        unsafe { abandon_placed_texture_shadow(resource, reserved_bytes) };
+        return None;
+    }
+    // SAFETY: slot 12 of ID3D12ResourceVtbl is WriteToSubresource.
+    let write: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        *const c_void,
+        u32,
+        u32,
+    ) -> HRESULT = unsafe { std::mem::transmute(*vtbl.add(12)) };
+    let mut linear = Vec::new();
+    let subresources = shape.mips.saturating_mul(shape.slices);
+    for subresource in 0..subresources {
+        let Ok((row_pitch, depth_pitch)) =
+            crate::hle::xg::detile_placed_texture_subresource(shape, &tiled, subresource, &mut linear)
+        else {
+            // SAFETY: freshly created unreferenced resource and reserved budget.
+            unsafe { abandon_placed_texture_shadow(resource, reserved_bytes) };
+            return None;
+        };
+        // SAFETY: `resource` is the live CPU-visible custom-heap texture,
+        // `linear` holds this subresource's rows at `row_pitch`/`depth_pitch`,
+        // and `subresource` is within `mips * slices`.
+        let hr = unsafe {
+            write(
+                resource,
+                subresource,
+                ptr::null(),
+                linear.as_ptr().cast::<c_void>(),
+                row_pitch,
+                depth_pitch,
+            )
+        };
+        if hr < 0 {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                logging::warn(format_args!(
+                    "stage=console_placed_texture_shadow_write_failed hr=0x{:08x} sub={subresource} subresources={subresources}",
+                    hr as u32
+                ));
+            }
+            // SAFETY: unreferenced resource not yet published in the cache.
+            unsafe { abandon_placed_texture_shadow(resource, reserved_bytes) };
+            return None;
+        }
+    }
+    placed_texture_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .commit(key, resource as usize);
+    if trace_mesh_hooks() {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            logging::info(format_args!(
+                "stage=console_placed_texture_shadow_created address=0x{address:x} dim={} fmt={} bytes={} mips={} slices={} subresources={}",
+                shape.pc_desc.dimension,
+                shape.pc_desc.format,
+                shape.plane_bytes,
+                shape.mips,
+                shape.slices,
+                subresources
+            ));
+        }
+    }
+    Some(resource)
 }
 
 /// Internal descriptor heap view of a shader-visible PC descriptor heap.
@@ -5667,14 +6310,33 @@ fn placed_shadow_refresh_lock() -> &'static Mutex<()> {
 // SAFETY: `resource` is a live upload buffer created by this module and the
 // caller verified `source..source+len` is readable title memory.
 unsafe fn refresh_shadow_bytes(resource: *mut c_void, source: u64, len: usize) -> bool {
+    // SAFETY: refreshing the full buffer is the `offset = 0` case.
+    unsafe { refresh_shadow_bytes_range(resource, 0, source, len) }
+}
+
+// SAFETY: `resource` is a live upload buffer created by this module and
+// `offset..offset+len` lies inside its mapped size; the caller verified
+// `source..source+len` is readable title memory.
+unsafe fn refresh_shadow_bytes_range(
+    resource: *mut c_void,
+    offset: u64,
+    source: u64,
+    len: usize,
+) -> bool {
+    let Ok(offset) = usize::try_from(offset) else {
+        return false;
+    };
+    if offset.checked_add(len).is_none() {
+        return false;
+    }
     // SAFETY: `resource` is a live upload buffer created by this module.
     let Some(data) = (unsafe { map_upload_write(resource) }) else {
         return false;
     };
     // SAFETY: caller verified `source..source+len` is readable title memory
-    // and `data` maps `len` bytes of the upload resource.
+    // and `offset..offset+len` lies inside the mapped upload resource.
     unsafe {
-        ptr::copy_nonoverlapping(source as *const u8, data, len);
+        ptr::copy_nonoverlapping(source as *const u8, data.add(offset), len);
         unmap_upload(resource);
     }
     true
@@ -5753,17 +6415,195 @@ unsafe fn placed_buffer_shadow(host: &HostState, source: u64, len: u64) -> Optio
     Some(resource)
 }
 
+/// One live title-memory shadow upload buffer in `TitleShadowCache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TitleShadowEntry {
+    ptr: usize,
+    va: u64,
+    bytes: u64,
+    last_use: u64,
+}
+
+/// Upload buffer evicted from the live cache but not yet released. Retired
+/// buffers still count against the shadow budget and are released only after
+/// all GPU queues are confirmed idle (`harvest_retired_title_shadows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetiredTitleShadow {
+    ptr: usize,
+    bytes: u64,
+}
+
+/// Outcome of a cache lookup/reservation attempt.
+enum ShadowReserve {
+    Hit(TitleShadowEntry),
+    Reserved,
+    Capped,
+}
+
 /// Bounded cache of upload buffers mirroring title CPU memory for GPU reads
 /// (vertex/index buffers, CBV/SRV buffers and root CBV/SRV descriptors).
+///
+/// Budget invariant (always, including pending reservations and retired
+/// buffers waiting for harvest):
+/// `live_bytes + retired_bytes + pending_bytes <= MAX_TITLE_SHADOW_BYTES` and
+/// `live_entries + retired_entries + pending_entries <= MAX_TITLE_SHADOW_ENTRIES`.
+/// All methods here are plain bookkeeping with no COM calls so they are unit
+/// testable; the caller creates/releases COM resources outside the lock.
 #[derive(Default)]
 struct TitleShadowCache {
-    map: HashMap<(u64, u64), (usize, u64)>,
-    total_bytes: u64,
+    map: HashMap<(u64, u64), TitleShadowEntry>,
+    live_bytes: u64,
+    retired: Vec<RetiredTitleShadow>,
+    retired_bytes: u64,
+    pending_bytes: u64,
+    pending_entries: usize,
+    tick: u64,
+}
+
+impl TitleShadowCache {
+    fn lookup(&mut self, key: (u64, u64)) -> Option<TitleShadowEntry> {
+        let next = self.tick.wrapping_add(1);
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.last_use = next;
+            self.tick = next;
+            Some(*entry)
+        } else {
+            None
+        }
+    }
+
+    fn within_budget(&self, add_bytes: u64, add_entries: usize) -> bool {
+        self.live_bytes
+            .saturating_add(self.retired_bytes)
+            .saturating_add(self.pending_bytes)
+            .saturating_add(add_bytes)
+            <= MAX_TITLE_SHADOW_BYTES
+            && self
+                .map
+                .len()
+                .saturating_add(self.retired.len())
+                .saturating_add(self.pending_entries)
+                .saturating_add(add_entries)
+                <= MAX_TITLE_SHADOW_ENTRIES
+    }
+
+    fn lru_victim_key(&self) -> Option<(u64, u64)> {
+        self.map
+            .iter()
+            .min_by_key(|(&key, entry)| (entry.last_use, key))
+            .map(|(&key, _)| key)
+    }
+
+    fn reserve_or_hit(&mut self, key: (u64, u64), bytes: u64) -> ShadowReserve {
+        if let Some(entry) = self.lookup(key) {
+            return ShadowReserve::Hit(entry);
+        }
+        if bytes == 0 || bytes > MAX_TITLE_SHADOW_BYTES || MAX_TITLE_SHADOW_ENTRIES == 0 {
+            return ShadowReserve::Capped;
+        }
+        if self.within_budget(bytes, 1) {
+            self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+            self.pending_entries = self.pending_entries.saturating_add(1);
+            return ShadowReserve::Reserved;
+        }
+        // Over budget: move least-recently-used live entries to `retired` so
+        // the next idle harvest frees room for this key. Retired bytes still
+        // count against the budget, so this call cannot reserve now.
+        let target_live_bytes = MAX_TITLE_SHADOW_BYTES
+            .saturating_sub(bytes)
+            .saturating_sub(self.pending_bytes);
+        let target_live_entries = MAX_TITLE_SHADOW_ENTRIES
+            .saturating_sub(1)
+            .saturating_sub(self.pending_entries);
+        while self.live_bytes > target_live_bytes || self.map.len() > target_live_entries {
+            let Some(victim_key) = self.lru_victim_key() else {
+                break;
+            };
+            let Some(victim) = self.map.remove(&victim_key) else {
+                break;
+            };
+            self.live_bytes = self.live_bytes.saturating_sub(victim.bytes);
+            self.retired_bytes = self.retired_bytes.saturating_add(victim.bytes);
+            self.retired.push(RetiredTitleShadow {
+                ptr: victim.ptr,
+                bytes: victim.bytes,
+            });
+        }
+        ShadowReserve::Capped
+    }
+
+    fn cancel_reservation(&mut self, bytes: u64) {
+        self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+        self.pending_entries = self.pending_entries.saturating_sub(1);
+    }
+
+    /// Commits a reservation created by `reserve_or_hit`. Returns `Ok` with
+    /// the new entry, or `Err(existing)` if another thread inserted the same
+    /// key while the COM buffer was being created.
+    fn commit_reservation(
+        &mut self,
+        key: (u64, u64),
+        bytes: u64,
+        ptr: usize,
+        va: u64,
+    ) -> Result<TitleShadowEntry, TitleShadowEntry> {
+        self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+        self.pending_entries = self.pending_entries.saturating_sub(1);
+        if let Some(entry) = self.lookup(key) {
+            return Err(entry);
+        }
+        let next = self.tick.wrapping_add(1);
+        self.tick = next;
+        let entry = TitleShadowEntry {
+            ptr,
+            va,
+            bytes,
+            last_use: next,
+        };
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        self.map.insert(key, entry);
+        Ok(entry)
+    }
+
+    /// Removes and returns every retired entry, subtracting its bytes from
+    /// the retired accounting. The caller releases the COM resources after
+    /// dropping the cache lock.
+    fn take_retired(&mut self) -> Vec<RetiredTitleShadow> {
+        let retired = std::mem::take(&mut self.retired);
+        for entry in &retired {
+            self.retired_bytes = self.retired_bytes.saturating_sub(entry.bytes);
+        }
+        retired
+    }
 }
 
 fn title_shadow_cache() -> &'static Mutex<TitleShadowCache> {
     static CACHE: OnceLock<Mutex<TitleShadowCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(TitleShadowCache::default()))
+}
+
+/// Releases every retired title shadow buffer after the caller confirms all
+/// GPU queues are idle.
+pub(crate) unsafe fn harvest_retired_title_shadows() {
+    // Serialize with in-flight Map/Unmap refreshes so no buffer can be
+    // released while a shadow refresh could still reference it.
+    let _refresh = placed_shadow_refresh_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let retired = {
+        let mut cache = title_shadow_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.take_retired()
+    };
+    for entry in retired {
+        if entry.ptr != 0 {
+            // SAFETY: `entry.ptr` is an upload buffer created by this module
+            // and retired from the cache; all GPU queues are idle at harvest
+            // so it is no longer referenced by any submit.
+            release_com_resource(entry.ptr as *mut c_void);
+        }
+    }
 }
 
 /// Logs the first title-shadow cap rejection only.
@@ -5777,10 +6617,13 @@ fn log_title_shadow_capped(kind: &str, bytes: u64, cap: u64) {
 }
 
 /// Maximum shadow length for a title buffer kind: CBVs stay within the
-/// hardware 64 KiB CBV window while other buffers use the per-entry cap.
+/// hardware 64 KiB CBV window, root SRVs use the short root window cap, and
+/// other buffers use the per-entry cap.
 fn title_shadow_kind_cap(kind: &str) -> u64 {
     if kind == "cbv" || kind == "root_cbv" {
         MAX_TITLE_CBV_SHADOW_BYTES
+    } else if kind == "root_srv" {
+        MAX_TITLE_ROOT_SRV_SHADOW_BYTES
     } else {
         MAX_TITLE_SHADOW_ENTRY_BYTES
     }
@@ -5788,12 +6631,12 @@ fn title_shadow_kind_cap(kind: &str) -> u64 {
 
 /// Shadow length for a root descriptor binding. Returns `(len, truncated)`.
 /// `va_kind`: 0 = CBV (at most `cbv_cap`, rounded down to 256-byte CBV
-/// granularity), 1 = SRV (at most `entry_cap`), 2 = UAV (never shadowed: the
+/// granularity), 1 = SRV (at most `srv_cap`), 2 = UAV (never shadowed: the
 /// GPU writes through the root view, so a CPU refresh would diverge).
 fn title_root_shadow_len(
     va_kind: u32,
     remaining: u64,
-    entry_cap: u64,
+    srv_cap: u64,
     cbv_cap: u64,
 ) -> Option<(u64, bool)> {
     match va_kind {
@@ -5802,14 +6645,208 @@ fn title_root_shadow_len(
             (len != 0).then_some((len, false))
         }
         1 => {
-            if remaining == 0 || entry_cap == 0 {
+            if remaining == 0 || srv_cap == 0 {
                 return None;
             }
-            let len = remaining.min(entry_cap);
-            Some((len, remaining > entry_cap))
+            let len = remaining.min(srv_cap);
+            Some((len, remaining > srv_cap))
         }
         _ => None,
     }
+}
+
+/// Layout of a reusable root SRV shadow window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RootShadowWindow {
+    resource_base: u64,
+    resource_len: u64,
+    delta: u64,
+    copy_len: u64,
+}
+
+/// Pure layout math for a root SRV shadow window.
+///
+/// The window aligns down to `cap` (1 MiB) but never before the registered
+/// backing base, and is sized to a fixed `2 * cap` extent (clamped to the
+/// backing end) so every bind rotating inside the same 1 MiB block shares one
+/// upload buffer and cache key `(resource_base, resource_len)`. The bound
+/// root SRV gets `resource_base + delta`; only `copy_len` bytes starting at
+/// the bound address are refreshed from title memory.
+fn root_shadow_window(
+    address: u64,
+    backing_base: u64,
+    backing_size: u64,
+    cap: u64,
+) -> Option<RootShadowWindow> {
+    if address == 0 || backing_base == 0 || backing_size == 0 || cap == 0 {
+        return None;
+    }
+    let backing_end = backing_base.checked_add(backing_size)?;
+    if address < backing_base || address >= backing_end {
+        return None;
+    }
+    let aligned = address - (address % cap);
+    let resource_base = aligned.max(backing_base);
+    let delta = address.checked_sub(resource_base)?;
+    if delta >= cap {
+        return None;
+    }
+    let remaining = backing_end.checked_sub(address)?;
+    let copy_len = remaining.min(cap);
+    let max_span = cap.checked_mul(2)?;
+    let resource_len = backing_end.checked_sub(resource_base)?.min(max_span);
+    if copy_len == 0 || delta.checked_add(copy_len)? > resource_len {
+        return None;
+    }
+    Some(RootShadowWindow {
+        resource_base,
+        resource_len,
+        delta,
+        copy_len,
+    })
+}
+
+struct TitleShadowLease {
+    key: (u64, u64),
+    resource: *mut c_void,
+    gpu_va: u64,
+}
+
+// SAFETY: `host` holds the live host device; a new upload buffer is created
+// only after the budget reserved its bytes and entry, and duplicates are
+// released immediately while still unreferenced.
+unsafe fn acquire_title_shadow_resource(
+    host: &HostState,
+    key: (u64, u64),
+    bytes: u64,
+    kind: &str,
+) -> Option<TitleShadowLease> {
+    let step = {
+        let mut cache = title_shadow_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.reserve_or_hit(key, bytes)
+    };
+    let (resource, gpu_va) = match step {
+        ShadowReserve::Hit(entry) => (entry.ptr as *mut c_void, entry.va),
+        ShadowReserve::Capped => {
+            log_title_shadow_capped(kind, bytes, MAX_TITLE_SHADOW_BYTES);
+            return None;
+        }
+        ShadowReserve::Reserved => {
+            // SAFETY: creates an owned upload buffer on the live host device;
+            // budget bytes/entry were reserved before this COM call.
+            let created = match unsafe {
+                create_internal_buffer(
+                    host,
+                    bytes,
+                    true,
+                    false,
+                    mh_d3d12_raw::types::D3D12_RESOURCE_STATE_GENERIC_READ,
+                )
+            } {
+                Some(created) => created,
+                None => {
+                    let mut cache = title_shadow_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cache.cancel_reservation(bytes);
+                    return None;
+                }
+            };
+            // SAFETY: `created` is the live buffer just created above.
+            let created_va = unsafe { resource_gpu_va(created) };
+            if created_va == 0 {
+                let mut cache = title_shadow_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.cancel_reservation(bytes);
+                // This newly created resource is unreferenced.
+                release_com_resource(created);
+                return None;
+            }
+            let committed = {
+                let mut cache = title_shadow_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.commit_reservation(key, bytes, created as usize, created_va)
+            };
+            match committed {
+                Ok(entry) => (entry.ptr as *mut c_void, entry.va),
+                Err(existing) => {
+                    // Another thread inserted the same key while this buffer
+                    // was being created; this duplicate was never bound.
+                    release_com_resource(created);
+                    (existing.ptr as *mut c_void, existing.va)
+                }
+            }
+        }
+    };
+    Some(TitleShadowLease {
+        key,
+        resource,
+        gpu_va,
+    })
+}
+
+// SAFETY: `source..source+copy_len` must be readable title memory inside the
+// cache window; only the requested subrange is refreshed and the lease is
+// re-validated after serializing Map/Unmap so retired buffers cannot be
+// released while in use.
+unsafe fn shadow_title_range(
+    host: &HostState,
+    key: (u64, u64),
+    resource_bytes: u64,
+    kind: &str,
+    source: u64,
+    offset: u64,
+    copy_len: u64,
+) -> Option<u64> {
+    let copy_usize = usize::try_from(copy_len).ok()?;
+    if copy_usize == 0
+        || copy_len > resource_bytes
+        || offset.checked_add(copy_len)? > resource_bytes
+    {
+        return None;
+    }
+    if !readable_range(source, copy_usize) {
+        return None;
+    }
+    for _ in 0..8 {
+        // SAFETY: `host` is the live host device and the budget/caps were
+        // validated by the caller before this acquisition.
+        let lease = unsafe { acquire_title_shadow_resource(host, key, resource_bytes, kind) }?;
+        // Serialize Map/Unmap of shared shadow resources: D3D12 Map/Unmap is
+        // not thread-safe per resource and title memory is re-uploaded on
+        // every bind so the GPU observes the latest CPU writes.
+        let refresh = placed_shadow_refresh_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let still_live = {
+            let cache = title_shadow_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache
+                .map
+                .get(&lease.key)
+                .is_some_and(|entry| entry.ptr == lease.resource as usize)
+        };
+        if !still_live {
+            drop(refresh);
+            continue;
+        }
+        // SAFETY: `lease.resource` is the live cached upload buffer for
+        // `resource_bytes`, `offset..offset+copy_len` lies inside it and
+        // `source..source+copy_len` was verified readable above. Retired
+        // buffers cannot be released while `refresh` is held.
+        if !unsafe {
+            refresh_shadow_bytes_range(lease.resource, offset, source, copy_usize)
+        } {
+            return None;
+        }
+        return lease.gpu_va.checked_add(offset);
+    }
+    None
 }
 
 // SAFETY: `source..source+len` is verified readable title memory before any
@@ -5824,71 +6861,10 @@ unsafe fn shadow_title_va(host: &HostState, source: u64, len: u64, kind: &str) -
         return None;
     }
     let len_usize = len as usize;
-    if !readable_range(source, len_usize) {
-        return None;
-    }
     let key = (source, len);
-    let cached = {
-        let cache = title_shadow_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.map.get(&key).copied()
-    };
-    let (resource, gpu_va) = if let Some((ptr, va)) = cached {
-        (ptr as *mut c_void, va)
-    } else {
-        // SAFETY: creates an owned upload buffer on the live host device.
-        let created = unsafe {
-            create_internal_buffer(
-                host,
-                len,
-                true,
-                false,
-                mh_d3d12_raw::types::D3D12_RESOURCE_STATE_GENERIC_READ,
-            )
-        }?;
-        // SAFETY: `created` is the live buffer just created above.
-        let created_va = unsafe { resource_gpu_va(created) };
-        if created_va == 0 {
-            // This newly created resource is unreferenced.
-            release_com_resource(created);
-            return None;
-        }
-        let mut cache = title_shadow_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let over_cap = cache.map.len() >= MAX_TITLE_SHADOW_ENTRIES
-            || cache.total_bytes.saturating_add(len) > MAX_TITLE_SHADOW_BYTES;
-        if over_cap {
-            drop(cache);
-            log_title_shadow_capped(kind, len, MAX_TITLE_SHADOW_BYTES);
-            // This newly created resource is unreferenced.
-            release_com_resource(created);
-            return None;
-        }
-        if let Some(existing) = cache.map.get(&key).copied() {
-            drop(cache);
-            // Unreferenced duplicate resource.
-            release_com_resource(created);
-            (existing.0 as *mut c_void, existing.1)
-        } else {
-            cache.total_bytes = cache.total_bytes.saturating_add(len);
-            cache.map.insert(key, (created as usize, created_va));
-            (created, created_va)
-        }
-    };
-    // Serialize Map/Unmap of shared shadow resources: the cached upload
-    // buffers are keyed by (source, len) and D3D12 Map/Unmap is not
-    // thread-safe per resource. Title memory is re-uploaded on every bind so
-    // the GPU observes the title's latest CPU writes.
-    let _refresh = placed_shadow_refresh_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    // SAFETY: `source..source+len` was verified readable above and `resource`
-    // is the cached upload buffer owning `len` mapped bytes.
-    if !unsafe { refresh_shadow_bytes(resource, source, len_usize) } {
-        return None;
-    }
+    // SAFETY: `source..source+len` names title memory; `shadow_title_range`
+    // verifies process readability before copying.
+    let gpu_va = unsafe { shadow_title_range(host, key, len, kind, source, 0, len) }?;
     if trace_mesh_hooks() {
         static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if DUMPED.fetch_add(1, Ordering::Relaxed) < 24 {
@@ -5914,7 +6890,7 @@ unsafe fn shadow_title_va(host: &HostState, source: u64, len: u64, kind: &str) -
 /// Copies title-memory bytes into a bounded cached upload buffer and returns
 /// the shadow buffer's host GPU virtual address.
 ///
-/// Root SRVs are capped at `MAX_TITLE_SHADOW_ENTRY_BYTES`, CBVs at
+/// Buffer views are capped at `MAX_TITLE_SHADOW_ENTRY_BYTES`, CBVs at
 /// `MAX_TITLE_CBV_SHADOW_BYTES`; every bind refreshes the shadow from title
 /// memory so repeated binds re-copy up to that cap.
 /// # Safety
@@ -5933,17 +6909,27 @@ pub(crate) unsafe fn shadow_title_buffer_va(source: u64, len: u64, kind: &str) -
 /// (used for trace logging without repeating the capped warning).
 pub(crate) fn title_va_shadow_span(address: u64, va_kind: u32) -> Option<u64> {
     let remaining = crate::mh_bridge::title_va_backing_remaining(address)?;
-    title_root_shadow_len(
-        va_kind,
-        remaining,
-        MAX_TITLE_SHADOW_ENTRY_BYTES,
-        MAX_TITLE_CBV_SHADOW_BYTES,
-    )
-    .map(|(len, _)| len)
+    if va_kind == 1 {
+        if remaining == 0 || MAX_TITLE_ROOT_SRV_SHADOW_BYTES == 0 {
+            return None;
+        }
+        Some(remaining.min(MAX_TITLE_ROOT_SRV_SHADOW_BYTES))
+    } else {
+        title_root_shadow_len(
+            va_kind,
+            remaining,
+            MAX_TITLE_ROOT_SRV_SHADOW_BYTES,
+            MAX_TITLE_CBV_SHADOW_BYTES,
+        )
+        .map(|(len, _)| len)
+    }
 }
 
 /// Shadows the title-memory range backing a root CBV (kind 0) or SRV (kind 1)
 /// into a cached host upload buffer. Root UAVs (kind 2) are never shadowed.
+/// Root SRVs use a reusable 1 MiB-aligned window sized up to 2 MiB so binds
+/// rotating through the same block share one upload buffer; only the bound
+/// subrange is refreshed on each bind.
 /// # Safety
 /// `address` must be a title virtual address; the shadow range is derived
 /// from its registered title backing and re-validated as readable before any
@@ -5952,26 +6938,59 @@ pub(crate) unsafe fn shadow_root_va(address: u64, va_kind: u32) -> Option<u64> {
     if address == 0 || va_kind > 1 {
         return None;
     }
-    let remaining = crate::mh_bridge::title_va_backing_remaining(address)?;
-    let (len, truncated) = title_root_shadow_len(
-        va_kind,
-        remaining,
-        MAX_TITLE_SHADOW_ENTRY_BYTES,
-        MAX_TITLE_CBV_SHADOW_BYTES,
-    )?;
-    if truncated {
+    let host = host().ok()?;
+    if va_kind == 0 {
+        let remaining = crate::mh_bridge::title_va_backing_remaining(address)?;
+        let (len, _truncated) = title_root_shadow_len(
+            0,
+            remaining,
+            MAX_TITLE_ROOT_SRV_SHADOW_BYTES,
+            MAX_TITLE_CBV_SHADOW_BYTES,
+        )?;
+        // SAFETY: `address..address+len` lies inside the registered backing
+        // and `shadow_title_va` verifies readability before copying.
+        return unsafe { shadow_title_va(host, address, len, "root_cbv") };
+    }
+    // `title_va_backing` returns the covering backing's base/size and retains
+    // a temporary COM reference; only the numeric bounds are needed here.
+    let info = crate::mh_bridge::title_va_backing(address)?;
+    let backing_base = info.title_va;
+    let backing_size = info.size;
+    // SAFETY: `title_va_backing` retained one COM reference on the live
+    // resource in `info.resource`; balance it now.
+    release_com_resource(info.resource);
+    let remaining = backing_base
+        .checked_add(backing_size)?
+        .checked_sub(address)?;
+    if remaining > MAX_TITLE_ROOT_SRV_SHADOW_BYTES {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {
             logging::warn(format_args!(
-                "stage=title_shadow_root_srv_capped address=0x{address:x} remaining={remaining} cap={MAX_TITLE_SHADOW_ENTRY_BYTES}"
+                "stage=title_shadow_root_srv_capped address=0x{address:x} remaining={remaining} cap={MAX_TITLE_ROOT_SRV_SHADOW_BYTES}"
             ));
         }
     }
-    let host = host().ok()?;
-    let kind = if va_kind == 0 { "root_cbv" } else { "root_srv" };
-    // SAFETY: `address..address+len` lies inside the registered backing and
-    // `shadow_title_va` verifies readability before copying.
-    unsafe { shadow_title_va(host, address, len, kind) }
+    let window = root_shadow_window(
+        address,
+        backing_base,
+        backing_size,
+        MAX_TITLE_ROOT_SRV_SHADOW_BYTES,
+    )?;
+    let key = (window.resource_base, window.resource_len);
+    // SAFETY: `address..address+window.copy_len` lies inside the registered
+    // title backing; `shadow_title_range` verifies readability and refreshes
+    // only the bound subrange of the shared window upload buffer.
+    unsafe {
+        shadow_title_range(
+            host,
+            key,
+            window.resource_len,
+            "root_srv",
+            address,
+            window.delta,
+            window.copy_len,
+        )
+    }
 }
 
 // SAFETY: `host` holds the live device/original vtable, `device` is the live
@@ -6219,65 +7238,125 @@ unsafe fn handle_placed_view(
             }
             PlacedViewOutcome::BoundTexture
         } else {
-            if address != 0 {
-                let pending = PendingPlacedTextureView {
-                    address,
-                    unordered,
-                    resource_words: *resource_words,
-                    normalized,
-                    handle,
-                    dest_cpu,
-                };
-                let stored = {
-                    let mut queue = pending_placed_texture_views()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    enqueue_pending_placed_texture_view(
-                        &mut queue,
-                        pending,
-                        MAX_PENDING_PLACED_TEXTURE_VIEWS,
-                    )
-                };
-                if !stored {
-                    static LOGGED_CAP: AtomicBool = AtomicBool::new(false);
-                    if !LOGGED_CAP.swap(true, Ordering::Relaxed) {
-                        logging::warn(format_args!(
-                            "stage=console_placed_texture_view_pending_capped cap={}",
-                            MAX_PENDING_PLACED_TEXTURE_VIEWS
-                        ));
+            let mut shadow_bound = false;
+            if !unordered && address != 0 {
+                if desc_words[0] == 0 {
+                    desc_words[0] = pc_format(resource_words[8]);
+                }
+                if let Some(shape) = crate::hle::xg::placed_texture_shape(resource_words) {
+                    if crate::hle::xg::placed_texture_view_fits(
+                        &shape,
+                        desc_words[1],
+                        &desc_words,
+                    ) {
+                        // SAFETY: `host` holds the live device/original vtable,
+                        // `resource_words`/`shape` match the title texture at
+                        // `address`, and the range is checked readable inside.
+                        let shadow = unsafe {
+                            ensure_placed_texture_shadow(
+                                host,
+                                address,
+                                resource_words,
+                                &shape,
+                            )
+                        };
+                        if let Some(resource) = shadow {
+                            // SAFETY: `resource` is the cached live host texture
+                            // created for this title texture and `desc_words` was
+                            // validated against its shape above.
+                            unsafe {
+                                create_placed_view_descriptor(
+                                    host,
+                                    device,
+                                    unordered,
+                                    resource,
+                                    &desc_words,
+                                    dest_cpu,
+                                );
+                            }
+                            PLACED_SRV_BOUND.fetch_add(1, Ordering::Relaxed);
+                            if trace_mesh_hooks() {
+                                static SHADOW_LOGGED: std::sync::atomic::AtomicU32 =
+                                    std::sync::atomic::AtomicU32::new(0);
+                                if SHADOW_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                                    logging::info(format_args!(
+                                        "stage=console_placed_view_shadow address=0x{address:x} dim={} fmt={} result=bound source=title_memory bytes={} mips={} slices={}",
+                                        resource_words[0],
+                                        resource_words[8],
+                                        shape.plane_bytes,
+                                        shape.mips,
+                                        shape.slices
+                                    ));
+                                }
+                            }
+                            shadow_bound = true;
+                        }
                     }
                 }
-                if trace_mesh_hooks() && stored {
-                    static PENDING_LOGGED: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    if PENDING_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
-                        logging::info(format_args!(
-                            "stage=console_placed_view_pending address=0x{address:x} dim={} fmt={} dest=0x{dest_cpu:x}",
-                            resource_words[0], resource_words[8]
-                        ));
-                    }
-                }
             }
-            if desc_words[0] == 0 {
-                desc_words[0] = pc_format(resource_words[8]);
-            }
-            // SAFETY: null-resource descriptor with the same description.
-            unsafe {
-                create_placed_view_descriptor(
-                    host,
-                    device,
-                    unordered,
-                    ptr::null_mut(),
-                    &desc_words,
-                    dest_cpu,
-                );
-            }
-            if unordered {
-                PLACED_UAV_NULL.fetch_add(1, Ordering::Relaxed);
+            if shadow_bound {
+                PlacedViewOutcome::BoundTexture
             } else {
-                PLACED_SRV_NULL.fetch_add(1, Ordering::Relaxed);
+                if address != 0 {
+                    let pending = PendingPlacedTextureView {
+                        address,
+                        unordered,
+                        resource_words: *resource_words,
+                        normalized,
+                        handle,
+                        dest_cpu,
+                    };
+                    let stored = {
+                        let mut queue = pending_placed_texture_views()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        enqueue_pending_placed_texture_view(
+                            &mut queue,
+                            pending,
+                            MAX_PENDING_PLACED_TEXTURE_VIEWS,
+                        )
+                    };
+                    if !stored {
+                        static LOGGED_CAP: AtomicBool = AtomicBool::new(false);
+                        if !LOGGED_CAP.swap(true, Ordering::Relaxed) {
+                            logging::warn(format_args!(
+                                "stage=console_placed_texture_view_pending_capped cap={}",
+                                MAX_PENDING_PLACED_TEXTURE_VIEWS
+                            ));
+                        }
+                    }
+                    if trace_mesh_hooks() && stored {
+                        static PENDING_LOGGED: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if PENDING_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                            logging::info(format_args!(
+                                "stage=console_placed_view_pending address=0x{address:x} dim={} fmt={} dest=0x{dest_cpu:x}",
+                                resource_words[0], resource_words[8]
+                            ));
+                        }
+                    }
+                }
+                if desc_words[0] == 0 {
+                    desc_words[0] = pc_format(resource_words[8]);
+                }
+                // SAFETY: null-resource descriptor with the same description.
+                unsafe {
+                    create_placed_view_descriptor(
+                        host,
+                        device,
+                        unordered,
+                        ptr::null_mut(),
+                        &desc_words,
+                        dest_cpu,
+                    );
+                }
+                if unordered {
+                    PLACED_UAV_NULL.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    PLACED_SRV_NULL.fetch_add(1, Ordering::Relaxed);
+                }
+                PlacedViewOutcome::NullTexture
             }
-            PlacedViewOutcome::NullTexture
         }
     };
     register_descriptor_record(
@@ -6589,6 +7668,30 @@ fn log_device_removed_reason(hr: i32) {
         "stage=device_removed_reason hr=0x{:08x}",
         reason as u32
     ));
+    if std::env::var_os("ATOLE_D3D12_DEBUG").is_some() {
+        for message in crate::dxil_validation::info_queue_messages(host.device.as_ptr().cast::<c_void>()) {
+            logging::warn(format_args!("stage=device_removed_iq {message}"));
+        }
+    }
+}
+
+/// Title `SFI0`/watchdog activity pulse byte (title RVA `0x71b6331`).
+///
+/// The title's hang detector treats this one-shot flag as progress and resets
+/// its 30-second no-progress watchdog. Console PSO creation is much slower on
+/// the host driver (amdxc compiles fresh pipeline variants for seconds), so
+/// the loader's own progress pulses can pause for >30 s while PSO workers are
+/// still completing work. Pulsing the flag after each *successful* PSO keeps
+/// the watchdog armed for real stalls (no successful PSOs -> no pulses).
+fn pulse_title_progress() {
+    const TITLE_WATCHDOG_PULSE_RVA: usize = 0x71b6331;
+    let Some(base) = crate::hle::runtime::main_image() else {
+        return;
+    };
+    let flag = base.wrapping_add(TITLE_WATCHDOG_PULSE_RVA);
+    // SAFETY: `main_image()` is only set while the title image is mapped for
+    // the process lifetime, and the pulse byte lives in its writable .data.
+    unsafe { std::ptr::write_volatile(flag as *mut u8, 1) };
 }
 
 fn log_pso_created_and_summary(host: &HostState, kind: &str) {
@@ -6597,6 +7700,7 @@ fn log_pso_created_and_summary(host: &HostState, kind: &str) {
         runtime.counters.pso_created += 1;
         runtime.counters.pso_created
     };
+    pulse_title_progress();
     logging::info(format_args!(
         "stage=pso_created kind={kind} count={count}"
     ));
@@ -6649,6 +7753,79 @@ fn translate_shader(stage: &str, bytes: &[u8], host: &HostState) -> Result<HostS
     translate_shader_hashed(stage, bytes, &hash, host)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PsBaryAction {
+    None,
+    /// Unused `SV_Barycentrics` declaration stripped; the sanitized DXIL is
+    /// safe to persist in the shader cache.
+    Sanitized,
+    /// Shader really reads `SV_Barycentrics` on a device without support; a
+    /// minimal fallback PS was substituted for this process only (the cache
+    /// keeps the original shader so a future emulation/policy can recover it).
+    Fallback,
+}
+
+/// Makes a pixel shader compatible with a host that lacks barycentrics
+/// support (Vega 8): strips an unused `SV_Barycentrics` declaration, or falls
+/// back to a minimal PS when the shader really reads it (D3D12 would reject
+/// the PSO with `E_INVALIDARG`).
+fn sanitize_pixel_shader_barycentrics(
+    host: &HostState,
+    hash: &[u8; 32],
+    hash_hex: &str,
+    stage: &str,
+    shader: &mut HostShader,
+    source: &str,
+) -> PsBaryAction {
+    if stage != "pixel" || host.barycentrics_supported {
+        return PsBaryAction::None;
+    }
+    if !atole_mh::cache::ps_requires_barycentrics(&shader.dxil) {
+        return PsBaryAction::None;
+    }
+    let tried = || {
+        static TRIED: OnceLock<Mutex<std::collections::HashSet<[u8; 32]>>> = OnceLock::new();
+        TRIED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    };
+    let already_tried = tried()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(hash);
+    if !already_tried {
+        if let Some(sanitized) = atole_mh::cache::sanitize_ps_barycentrics_bytes(&shader.dxil) {
+            let old_len = shader.dxil.len();
+            shader.dxil = sanitized.to_vec();
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
+                logging::info(format_args!(
+                    "stage=ps_barycentrics_sanitized hash={hash_hex} source={source} old_len={old_len} new_len={}",
+                    shader.dxil.len()
+                ));
+            }
+            return PsBaryAction::Sanitized;
+        }
+        // Remember used-barycentrics shaders (and sanitizer failures) so
+        // repeated PSO variants do not re-run the DXC round trip.
+        tried()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*hash);
+    }
+    if let Some(fallback) = atole_mh::cache::fallback_ps_barycentrics_bytes() {
+        let old_len = shader.dxil.len();
+        shader.dxil = fallback.to_vec();
+        static LOGGED_FALLBACK: AtomicU64 = AtomicU64::new(0);
+        if LOGGED_FALLBACK.fetch_add(1, Ordering::Relaxed) < 12 {
+            logging::warn(format_args!(
+                "stage=ps_barycentrics_fallback hash={hash_hex} source={source} old_len={old_len} new_len={}",
+                shader.dxil.len()
+            ));
+        }
+        return PsBaryAction::Fallback;
+    }
+    PsBaryAction::None
+}
+
 fn translate_shader_hashed(
     stage: &str,
     bytes: &[u8],
@@ -6691,7 +7868,30 @@ fn translate_shader_hashed(
             }
         }
     }
-    if let Some(shader) = cached_host {
+    if let Some(mut shader) = cached_host {
+        let bary_action = sanitize_pixel_shader_barycentrics(
+            host,
+            &hash_bytes,
+            &hash_hex,
+            stage,
+            &mut shader,
+            "cache",
+        );
+        if bary_action == PsBaryAction::Sanitized {
+            // Persist the sanitized DXIL so later runs do not redo the
+            // sanitize round trip for this shader. Fallback substitutions keep
+            // the original cached entry.
+            if let Some(cache) = cache.as_mut() {
+                let payload = encode_host_shader(&shader);
+                if cache.put(key.clone(), &payload).is_err() {
+                    counters.cache_store_failures =
+                        counters.cache_store_failures.saturating_add(1);
+                    logging::warn(format_args!(
+                        "stage=shader_cache_store_failed hash={hash_hex} stage={stage}"
+                    ));
+                }
+            }
+        }
         counters.cached += 1;
         logging::info(format_args!(
             "stage=shader_cached hash={hash_hex} stage={stage}"
@@ -6734,6 +7934,14 @@ fn translate_shader_hashed(
             if guarded {
                 counters.guarded += 1;
             }
+            let bary_action = sanitize_pixel_shader_barycentrics(
+                host,
+                &hash_bytes,
+                &hash_hex,
+                stage,
+                &mut shader,
+                "translated",
+            );
             counters.translated += 1;
             logging::info(format_args!(
                 "stage=shader_translated hash={hash_hex} stage={stage} translated=1 replaced={} guarded={} miss={} refused={}",
@@ -6742,10 +7950,14 @@ fn translate_shader_hashed(
                 u8::from(miss),
                 u8::from(refused),
             ));
-            let payload = encode_host_shader(&shader);
-            let store_failed = match cache.as_mut() {
-                Some(cache) => cache.put(key, &payload).is_err(),
-                None => false,
+            let store_failed = if bary_action == PsBaryAction::Fallback {
+                false
+            } else {
+                let payload = encode_host_shader(&shader);
+                match cache.as_mut() {
+                    Some(cache) => cache.put(key, &payload).is_err(),
+                    None => false,
+                }
             };
             if store_failed {
                 counters.cache_store_failures += 1;
@@ -6795,20 +8007,32 @@ fn translate_shader_hashed(
                     }
                 }
             }
-            if let Some((shader, miss)) = recovered {
+            if let Some((mut shader, miss)) = recovered {
                 if guarded {
                     counters.guarded += 1;
                 }
+                let bary_action = sanitize_pixel_shader_barycentrics(
+                    host,
+                    &hash_bytes,
+                    &hash_hex,
+                    stage,
+                    &mut shader,
+                    "without_translation",
+                );
                 counters.translated += 1;
                 logging::info(format_args!(
                     "stage=shader_translated hash={hash_hex} stage={stage} translated=1 replaced=1 guarded={} miss={} via=without_translation",
                     u8::from(guarded),
                     u8::from(miss),
                 ));
-                let payload = encode_host_shader(&shader);
-                let store_failed = match cache.as_mut() {
-                    Some(cache) => cache.put(key, &payload).is_err(),
-                    None => false,
+                let store_failed = if bary_action == PsBaryAction::Fallback {
+                    false
+                } else {
+                    let payload = encode_host_shader(&shader);
+                    match cache.as_mut() {
+                        Some(cache) => cache.put(key, &payload).is_err(),
+                        None => false,
+                    }
                 };
                 if store_failed {
                     counters.cache_store_failures += 1;
@@ -6897,6 +8121,7 @@ fn graphics_pso_impl(
     };
     // SAFETY: `desc` is a valid graphics PSO description for this call.
     let mut local = unsafe { ptr::read(desc) };
+    rewrite_graphics_pso_formats(&mut local);
     let console_topology = graphics_pso_topology_type(&local);
     let pc_topology = map_console_primitive_topology_type_logged(console_topology);
     if pc_topology != console_topology {
@@ -7305,6 +8530,8 @@ unsafe fn pipeline_stream_impl(
                 raw[0..4].copy_from_slice(&pc_type.to_le_bytes());
             } else if it.typ == 14 {
                 let _ = rewrite_console_topology_subobject(&mut raw);
+            } else if it.typ == 15 || it.typ == 16 {
+                let _ = rewrite_console_format_subobject(&mut raw);
             }
             append_stream_words(&mut words, &raw);
         }
@@ -7442,6 +8669,13 @@ unsafe fn pipeline_stream_impl(
             } else {
                 append_stream_words(&mut words, raw);
             }
+        } else if it.typ == 15 || it.typ == 16 {
+            let mut sub = raw.to_vec();
+            if rewrite_console_format_subobject(&mut sub) {
+                append_stream_words(&mut words, &sub);
+            } else {
+                append_stream_words(&mut words, raw);
+            }
         } else {
             append_stream_words(&mut words, raw);
         }
@@ -7470,6 +8704,71 @@ unsafe fn pipeline_stream_impl(
         if std::env::var_os("ATOLE_D3D12_DEBUG").is_some() {
             for message in crate::dxil_validation::info_queue_messages(this) {
                 logging::warn(format_args!("stage=pso_debug {message}"));
+            }
+        }
+        static STREAM_FAIL_DIAGS: AtomicU64 = AtomicU64::new(0);
+        if STREAM_FAIL_DIAGS.fetch_add(1, Ordering::Relaxed) < 6 {
+            if std::env::var_os("ATOLE_DUMP_FAILED_DXIL").is_some() {
+                for (idx, shader) in shaders.iter().enumerate() {
+                    let path = std::path::Path::new("logs").join(format!(
+                        "failed_{first_hash_hex}_{idx}_{:?}.dxil",
+                        shader.stage
+                    ));
+                    let _ = std::fs::write(&path, &shader.dxil);
+                }
+            }
+            logging::warn(format_args!(
+                "stage=pso_stream_diag hash={first_hash_hex} kind={kind} items={}",
+                items.len()
+            ));
+            for (idx, it) in items.iter().enumerate() {
+                // SAFETY: `it.ptr..it.ptr+it.size` is inside the caller's stream.
+                let raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) };
+                let max_words = if it.size <= 64 { 32 } else { 8 };
+                let words: Vec<String> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(max_words)
+                    .map(|chunk| format!("{:08x}", u32::from_le_bytes(*chunk)))
+                    .collect();
+                logging::warn(format_args!(
+                    "stage=pso_stream_item idx={idx} typ={} size={} words=[{}]",
+                    it.typ,
+                    it.size,
+                    words.join(",")
+                ));
+                if it.typ == 12 && it.size >= 24 {
+                    // Console input layout payload is at +8: pointer + count.
+                    let layout = unsafe { it.ptr.add(8) };
+                    let elements = unsafe { (layout as *const usize).read_unaligned() } as *const u8;
+                    let count = unsafe { (layout.add(8) as *const u32).read_unaligned() };
+                    for el in 0..count.min(8) {
+                        let raw_el = unsafe { elements.add(el as usize * 32) };
+                        let sem_ptr = unsafe { (raw_el as *const usize).read_unaligned() } as *const u8;
+                        let semantic = if sem_ptr.is_null() {
+                            String::new()
+                        } else {
+                            let mut len = 0usize;
+                            while len < 64 && unsafe { *sem_ptr.add(len) } != 0 {
+                                len += 1;
+                            }
+                            let bytes = unsafe { std::slice::from_raw_parts(sem_ptr, len) };
+                            String::from_utf8_lossy(bytes).into_owned()
+                        };
+                        let fields = unsafe { raw_el.add(8) as *const u32 };
+                        let field = |i: usize| unsafe { fields.add(i).read_unaligned() };
+                        logging::warn(format_args!(
+                            "stage=pso_stream_input idx={el} sem=\"{semantic}\" sem_index={} format={} slot={} offset={} class={} step={}",
+                            field(0), field(1), field(2), field(3), field(4), field(5)
+                        ));
+                    }
+                }
+            }
+            if let Ok(plan) = build_root_signature_plan(&stages, is_compute, host.probe.mesh_shader_tier != 0) {
+                for line in describe_root_signature_plan(&plan) {
+                    logging::warn(format_args!("stage=pso_stream_plan {line}"));
+                }
             }
         }
         log_pso_failure_and_summary(host, &first_hash_hex, kind, hr, "CreatePipelineState");
@@ -8053,7 +9352,7 @@ unsafe extern "system" fn hook_console_create_committed3(
     // Mask console-only heap flags to none for the PC runtime.
     let heap_flags_h = 0u32;
     let _ = heap_flags;
-    let mut hr = if let Some(sanitized) = sanitized.as_ref() {
+    let (mut hr, used_cpu_heap) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: forwarded to the PC CreateCommittedResource with sanitized
         // descriptions and a legacy initial state.
@@ -8075,15 +9374,52 @@ unsafe extern "system" fn hook_console_create_committed3(
     } else {
         // SAFETY: forwarded to the PC CreateCommittedResource with sanitized
         // descriptions and a legacy initial state.
-        unsafe { original(this, heap, heap_flags_h, desc_ptr, state, clear, iid, out) }
+        (
+            unsafe { original(this, heap, heap_flags_h, desc_ptr, state, clear, iid, out) },
+            false,
+        )
     };
     if hr >= 0 && !out.is_null() {
-        if let Err(error) = unsafe { allocate_title_resource_memory(this, heap, desc_ptr) } {
-            // SAFETY: original succeeded and returned a live host resource in `out`.
-            release_com_resource(unsafe { *out });
-            // SAFETY: out is writable.
-            unsafe { *out = ptr::null_mut() };
-            hr = error;
+        match unsafe { allocate_title_resource_memory(this, heap, desc_ptr) } {
+            Err(error) => {
+                // SAFETY: original succeeded and returned a live host resource in `out`.
+                release_com_resource(unsafe { *out });
+                // SAFETY: out is writable.
+                unsafe { *out = ptr::null_mut() };
+                hr = error;
+            }
+            Ok(allocation) => {
+                let created = unsafe { *out };
+                if !created.is_null() {
+                    if let Some(allocation) = allocation {
+                        record_title_resource_allocation(created as usize, allocation);
+                        // SAFETY: `created` is the live title resource created above.
+                        unsafe { install_tracked_resource_release_hook(created) };
+                    }
+                    if let Some(d) = sanitized.as_ref() {
+                        if is_tracked_buffer_desc(d) {
+                            let requested_heap = unsafe { heap.as_ref() }
+                                .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
+                            let final_heap = if used_cpu_heap {
+                                mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD
+                            } else {
+                                requested_heap
+                            };
+                            let gpu_va = unsafe { resource_gpu_va(created) };
+                            // SAFETY: `created` is the live resource created above.
+                            unsafe {
+                                register_title_tracked_buffer(
+                                    created,
+                                    gpu_va,
+                                    d.width,
+                                    final_heap
+                                        == mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if trace_mesh_hooks() || hr < 0 {
@@ -8214,6 +9550,16 @@ unsafe extern "system" fn hook_console_create_at_address(
     }
     // Host only accepts PC resource flags/layouts; drop console-only encodings.
     sanitize_resource_desc(&mut d);
+    // SAFETY: `this` is the live hooked host device for this call and `d` is
+    // a valid local resource description.
+    let lazy_commit_bytes = unsafe { resource_allocation_info(this, &d) }
+        .map_or(d.width as usize, |info| info.size_in_bytes as usize);
+    if !crate::memory::ensure_lazy_commit_range(address as usize, lazy_commit_bytes) {
+        logging::warn(format_args!(
+            "stage=console_at_address_lazy_commit_failed address=0x{address:x} bytes={lazy_commit_bytes}"
+        ));
+        return windows_sys::Win32::Foundation::E_OUTOFMEMORY;
+    }
     let mut upload_desc = d;
     let heap_choice = choose_console_resource_heap_with_state(
         &mut upload_desc,
@@ -8320,6 +9666,23 @@ unsafe extern "system" fn hook_console_create_at_address(
             created,
             &final_desc,
         );
+        // SAFETY: `created` is the live resource just created; the chained
+        // Release hook balances the registry reference once the title drops
+        // the resource, for textures as well as buffers.
+        unsafe { install_tracked_resource_release_hook(created) };
+        if is_tracked_buffer_desc(&final_desc) {
+            // Tracked buffers are keyed by the title VA (root args use it),
+            // with the final heap classification (possibly rewritten upload).
+            // SAFETY: `created` is the live buffer resource just created.
+            unsafe {
+                register_title_tracked_buffer(
+                    created,
+                    address,
+                    final_desc.width,
+                    used_kind == "upload",
+                );
+            }
+        }
         // SAFETY: `host` is the live host state, `this` is the live PC device
         // and `created` is the live resource registered above. Replay only
         // matches pending placed texture views when the exact base address
@@ -8401,6 +9764,7 @@ unsafe extern "system" fn hook_console_get_resource_allocation_info2(
                     .iter()
                     .map(|d| {
                         let mut d = *d;
+                        d.format = pc_format(d.format);
                         d.flags &= 0x3f;
                         if d.flags & 0x6 == 0x6 {
                             d.flags &= !0x4;
@@ -8540,13 +9904,70 @@ fn resource_allocator_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     GRAPHICS_ALLOCATOR | (pages << 14) | (alignment << 24) | (memory << 29)
 }
 
-/// Keeps title allocator pointers alive for this bring-up pass. Resource
-/// wrappers do not yet exist to call `XMemFree` when the title releases the
-/// corresponding `ID3D12Resource`.
-fn title_resource_allocations() -> &'static std::sync::Mutex<Vec<(usize, u64)>> {
-    static ALLOCATIONS: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, u64)>>> =
-        std::sync::OnceLock::new();
-    ALLOCATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+/// Title-allocator reservation still owned by a live title resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TitleResourceAllocation {
+    ptr: usize,
+    attributes: u64,
+}
+
+/// Maps each live title resource pointer to the title-allocator reservations
+/// created for it. Entries are removed and freed from the resource's chained
+/// `Release` hook when its final reference goes away.
+fn title_resource_allocations(
+) -> &'static std::sync::Mutex<HashMap<usize, Vec<TitleResourceAllocation>>> {
+    static ALLOCATIONS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<usize, Vec<TitleResourceAllocation>>>,
+    > = std::sync::OnceLock::new();
+    ALLOCATIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn insert_title_resource_allocation_into(
+    map: &mut HashMap<usize, Vec<TitleResourceAllocation>>,
+    resource: usize,
+    allocation: TitleResourceAllocation,
+) {
+    if resource == 0 || allocation.ptr == 0 {
+        return;
+    }
+    map.entry(resource).or_default().push(allocation);
+}
+
+fn take_title_resource_allocations_from(
+    map: &mut HashMap<usize, Vec<TitleResourceAllocation>>,
+    resource: usize,
+) -> Vec<TitleResourceAllocation> {
+    map.remove(&resource).unwrap_or_default()
+}
+
+fn record_title_resource_allocation(resource: usize, allocation: TitleResourceAllocation) {
+    if resource == 0 || allocation.ptr == 0 {
+        return;
+    }
+    insert_title_resource_allocation_into(
+        &mut title_resource_allocations()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        resource,
+        allocation,
+    );
+}
+
+/// Frees every title-allocator reservation associated with `resource` and
+/// returns how many were released. Called once from the chained `Release`
+/// finalization, outside all registry locks.
+fn free_title_resource_allocations_for(resource: usize) -> usize {
+    let taken = {
+        let mut map = title_resource_allocations()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        take_title_resource_allocations_from(&mut map, resource)
+    };
+    let count = taken.len();
+    for allocation in taken {
+        crate::hle::xmem::XMemFree(allocation.ptr as *mut c_void, allocation.attributes);
+    }
+    count
 }
 
 fn release_com_resource(resource: *mut c_void) {
@@ -8572,9 +9993,11 @@ unsafe fn allocate_title_resource_memory(
     this: *mut c_void,
     heap: *const mh_d3d12_raw::types::D3D12HeapProperties,
     desc: *const mh_d3d12_raw::types::D3D12ResourceDesc,
-) -> Result<(), HRESULT> {
+) -> Result<Option<TitleResourceAllocation>, HRESULT> {
+    // SAFETY: `this` is the live hooked host device and `desc` is the caller's
+    // readable resource description.
     let Some(info) = (unsafe { resource_allocation_info(this, desc) }) else {
-        return Ok(());
+        return Ok(None);
     };
     let heap_kind = unsafe { heap.as_ref() }.map_or(1, |p| p.typ);
     let attributes = resource_allocator_attributes(info, heap_kind);
@@ -8588,16 +10011,16 @@ unsafe fn allocate_title_resource_memory(
         ));
         return Err(windows_sys::Win32::Foundation::E_OUTOFMEMORY);
     }
-    if let Ok(mut list) = title_resource_allocations().lock() {
-        list.push((ptr as usize, attributes));
-    }
     if trace_mesh_hooks() {
         logging::info(format_args!(
             "stage=title_resource_memory ptr=0x{:x} size={} align=0x{:x} attributes=0x{attributes:x}",
             ptr as usize, info.size_in_bytes, info.alignment
         ));
     }
-    Ok(())
+    Ok(Some(TitleResourceAllocation {
+        ptr: ptr as usize,
+        attributes,
+    }))
 }
 
 use crate::hle::xmem::XMemAlloc as CrateXMemAlloc;
@@ -8776,7 +10199,7 @@ unsafe extern "system" fn hook_create_committed_resource(
         Some(d)
     };
     let desc_ptr = sanitized.as_ref().map_or(desc, std::ptr::from_ref);
-    let mut hr = if let Some(sanitized) = sanitized.as_ref() {
+    let (mut hr, used_cpu_heap) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: `original` is the real committed-resource method and all
         // pointers follow its contract.
@@ -8797,26 +10220,63 @@ unsafe extern "system" fn hook_create_committed_resource(
         }
     } else {
         // SAFETY: arguments are forwarded unchanged.
-        unsafe {
-            original(
-                this,
-                heap,
-                heap_flags,
-                desc_ptr,
-                initial_state,
-                clear,
-                iid,
-                out,
-            )
-        }
+        (
+            unsafe {
+                original(
+                    this,
+                    heap,
+                    heap_flags,
+                    desc_ptr,
+                    initial_state,
+                    clear,
+                    iid,
+                    out,
+                )
+            },
+            false,
+        )
     };
     if hr >= 0 && !out.is_null() {
-        if let Err(error) = unsafe { allocate_title_resource_memory(this, heap, desc_ptr) } {
-            // SAFETY: original succeeded and returned a live host resource in `out`.
-            release_com_resource(unsafe { *out });
-            // SAFETY: out is writable.
-            unsafe { *out = ptr::null_mut() };
-            hr = error;
+        match unsafe { allocate_title_resource_memory(this, heap, desc_ptr) } {
+            Err(error) => {
+                // SAFETY: original succeeded and returned a live host resource in `out`.
+                release_com_resource(unsafe { *out });
+                // SAFETY: out is writable.
+                unsafe { *out = ptr::null_mut() };
+                hr = error;
+            }
+            Ok(allocation) => {
+                let created = unsafe { *out };
+                if !created.is_null() {
+                    if let Some(allocation) = allocation {
+                        record_title_resource_allocation(created as usize, allocation);
+                        // SAFETY: `created` is the live title resource created above.
+                        unsafe { install_tracked_resource_release_hook(created) };
+                    }
+                    if let Some(d) = sanitized.as_ref() {
+                        if is_tracked_buffer_desc(d) {
+                            let requested_heap = unsafe { heap.as_ref() }
+                                .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
+                            let final_heap = if used_cpu_heap {
+                                mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD
+                            } else {
+                                requested_heap
+                            };
+                            let gpu_va = unsafe { resource_gpu_va(created) };
+                            // SAFETY: `created` is the live resource created above.
+                            unsafe {
+                                register_title_tracked_buffer(
+                                    created,
+                                    gpu_va,
+                                    d.width,
+                                    final_heap
+                                        == mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if trace_mesh_hooks() || hr < 0 {
@@ -8944,6 +10404,26 @@ unsafe extern "system" fn hook_create_placed_resource(
     // heap and sanitized description, and the remaining arguments match the
     // PC CreatePlacedResource contract.
     let hr = unsafe { original(this, heap, offset, desc_ptr, initial_state, clear, iid, out) };
+    if hr >= 0 && !out.is_null() {
+        if let Some(d) = sanitized.as_ref() {
+            if is_tracked_buffer_desc(d) {
+                // SAFETY: `heap` is the live placement heap and `out` holds
+                // the resource created on it.
+                let heap_type = unsafe { heap_type_from_heap(heap) };
+                let created = unsafe { *out };
+                let gpu_va = unsafe { resource_gpu_va(created) };
+                // SAFETY: `created` is the live placed buffer resource.
+                unsafe {
+                    register_title_tracked_buffer(
+                        created,
+                        gpu_va,
+                        d.width,
+                        heap_type == mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+                    );
+                }
+            }
+        }
+    }
     if trace_mesh_hooks() || hr < 0 {
         logging::info(format_args!(
             "stage=trace_resource op=create_placed_done hr=0x{:08x} out=0x{:x}",
@@ -9549,6 +11029,7 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     desc: *const c_void,
     dest: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -9695,6 +11176,48 @@ static NULL_DSV_DESC: NullDsvDesc = NullDsvDesc {
     mip_slice: 0,
 };
 
+/// Bounded map of DSV CPU descriptor handles (translated PC handles) to the
+/// backing resource dimensions, used by the far-shadow mesh guard to identify
+/// cascade atlases. Bounded so descriptor-heap churn cannot grow memory without
+/// limit; the guard simply treats an evicted handle as unknown (never skips).
+const MAX_DSV_DIMENSIONS: usize = 4096;
+
+fn dsv_dimensions_map() -> &'static Mutex<HashMap<u64, (u32, u32)>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, (u32, u32)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn dsv_dimensions(handle: u64) -> Option<(u32, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    dsv_dimensions_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .copied()
+}
+
+fn record_dsv_dimensions(handle: u64, dims: Option<(u32, u32)>) {
+    if handle == 0 {
+        return;
+    }
+    let mut map = dsv_dimensions_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match dims {
+        Some(value) => {
+            if map.len() >= MAX_DSV_DIMENSIONS && !map.contains_key(&handle) {
+                map.clear();
+            }
+            map.insert(handle, value);
+        }
+        None => {
+            map.remove(&handle);
+        }
+    }
+}
+
 /// True when the console caller passed a null/zero view description with a
 /// null resource (PC treats that as an illegal descriptor call).
 // SAFETY: `desc` is null or the caller's readable console view description;
@@ -9772,6 +11295,7 @@ unsafe extern "system" fn hook_create_shader_resource_view(
     mut desc: *const c_void,
     dest: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -9838,6 +11362,7 @@ unsafe extern "system" fn hook_create_unordered_access_view(
     mut desc: *const c_void,
     dest: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -9948,13 +11473,22 @@ unsafe extern "system" fn hook_create_depth_stencil_view(
     };
     let original: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) =
         unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_DEPTH_STENCIL_VIEW]) };
+    let translated_dest = translate_descriptor(dest);
+    let dims = if resource.is_null() {
+        None
+    } else {
+        // SAFETY: `resource` is the live depth resource backing this DSV.
+        unsafe { query_resource_desc(resource) }
+            .filter(|d| d.width > 0 && d.height > 0)
+            .map(|d| (d.width.min(u64::from(u32::MAX)) as u32, d.height))
+    };
     if trace_mesh_hooks() {
         logging::info(format_args!(
             "stage=trace_desc op=dsv this=0x{:x} resource=0x{:x} desc=0x{:x} dest=0x{dest:x}->0x{:x}",
             this as usize,
             resource as usize,
             desc as usize,
-            translate_descriptor(dest)
+            translated_dest
         ));
     }
     // SAFETY: `desc` is the caller's view description (or null), and
@@ -9966,7 +11500,8 @@ unsafe extern "system" fn hook_create_depth_stencil_view(
     };
     // SAFETY: forwarded with a translated destination descriptor handle and a
     // non-null PC description.
-    unsafe { original(this, resource, desc, translate_descriptor(dest)) };
+    unsafe { original(this, resource, desc, translated_dest) };
+    record_dsv_dimensions(translated_dest, dims);
 }
 
 unsafe extern "system" fn hook_create_sampler(
@@ -10018,6 +11553,7 @@ unsafe extern "system" fn hook_copy_descriptors(
     src_sizes: *const u32,
     heap_type: u32,
 ) {
+    atole_mh::notify_descriptor_mutated();
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -10113,6 +11649,7 @@ unsafe extern "system" fn hook_copy_descriptors_simple(
     src_start: u64,
     heap_type: u32,
 ) {
+    atole_mh::notify_descriptor_mutated();
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -10177,7 +11714,7 @@ unsafe extern "system" fn hook_create_committed_resource_x(
         .as_ref()
         .map_or(desc, |d| d as *const mh_d3d12_raw::types::D3D12ResourceDesc as *const c_void);
     let _ = heap_flags;
-    let mut hr = if let Some(sanitized) = sanitized.as_ref() {
+    let (mut hr, used_cpu_heap) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: slot 27 and the console `CreateCommittedResourceX` share the
         // heap-properties ABI apart from the untyped trailing pointer type.
@@ -10200,21 +11737,60 @@ unsafe extern "system" fn hook_create_committed_resource_x(
         }
     } else {
         // SAFETY: forwarded to the real slot 27 with sanitized description/flags.
-        unsafe { original(this, heap, 0, desc_ptr, state, clear, iid, out) }
+        (
+            unsafe { original(this, heap, 0, desc_ptr, state, clear, iid, out) },
+            false,
+        )
     };
     if hr >= 0 && !out.is_null() {
-        if let Err(error) = unsafe {
+        match unsafe {
             allocate_title_resource_memory(
                 this,
                 heap as *const mh_d3d12_raw::types::D3D12HeapProperties,
                 desc_ptr as *const mh_d3d12_raw::types::D3D12ResourceDesc,
             )
         } {
-            // SAFETY: original succeeded and returned a live host resource in `out`.
-            release_com_resource(unsafe { *out });
-            // SAFETY: out is writable.
-            unsafe { *out = ptr::null_mut() };
-            hr = error;
+            Err(error) => {
+                // SAFETY: original succeeded and returned a live host resource in `out`.
+                release_com_resource(unsafe { *out });
+                // SAFETY: out is writable.
+                unsafe { *out = ptr::null_mut() };
+                hr = error;
+            }
+            Ok(allocation) => {
+                let created = unsafe { *out };
+                if !created.is_null() {
+                    if let Some(allocation) = allocation {
+                        record_title_resource_allocation(created as usize, allocation);
+                        // SAFETY: `created` is the live title resource created above.
+                        unsafe { install_tracked_resource_release_hook(created) };
+                    }
+                    if let Some(d) = sanitized.as_ref() {
+                        if is_tracked_buffer_desc(d) {
+                            let requested_heap = unsafe {
+                                (heap as *const mh_d3d12_raw::types::D3D12HeapProperties).as_ref()
+                            }
+                            .map_or(mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT, |p| p.typ);
+                            let final_heap = if used_cpu_heap {
+                                mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD
+                            } else {
+                                requested_heap
+                            };
+                            let gpu_va = unsafe { resource_gpu_va(created) };
+                            // SAFETY: `created` is the live resource created above.
+                            unsafe {
+                                register_title_tracked_buffer(
+                                    created,
+                                    gpu_va,
+                                    d.width,
+                                    final_heap
+                                        == mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if hr < 0 || trace_mesh_hooks() {
@@ -10274,6 +11850,9 @@ unsafe extern "system" fn hook_frame_wait(
         // GPU queues are confirmed idle: table-list and dynamic descriptor
         // allocations from the completed frame can be recycled.
         reset_native_allocation_arenas();
+        // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is idle,
+        // so retired title shadow upload buffers are no longer referenced.
+        unsafe { harvest_retired_title_shadows() };
     }
     let value = FRAME_TOKEN.fetch_add(1, Ordering::Relaxed);
     if !token.is_null() {
@@ -10952,6 +12531,111 @@ mod tests {
     }
 
     #[test]
+    fn root_signature_plan_keeps_per_stage_overlapping_promoted_tables() {
+        let mut vs = synthetic_host_shader();
+        vs.stage = HwStage::Vs;
+        vs.promoted_table_srvs = vec![(0, 1, 8, 2), (1, 1, 6, 130)];
+        vs.promoted_bundle = 0;
+        vs.promoted_samplers.clear();
+        vs.promoted_table_uavs.clear();
+        let mut ps = synthetic_host_shader();
+        ps.stage = HwStage::Ps;
+        ps.promoted_table_srvs = vec![
+            (0, 0, 27, 11),
+            (1, 0, 10, 11),
+            (2, 0, 30, 11),
+            (3, 1, 3, 11),
+        ];
+        ps.promoted_bundle = 4;
+        ps.promoted_samplers.clear();
+        ps.promoted_table_uavs.clear();
+        let plan = build_root_signature_plan(
+            &[
+                (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ],
+            false,
+            false,
+        )
+        .expect("overlapping promoted tables across stages must plan");
+
+        let mut vs_table = false;
+        let mut ps_table = false;
+        for param in &plan.params {
+            if param.parameter_type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                continue;
+            }
+            // SAFETY: table parameters in the plan point at boxed ranges owned by
+            // the plan for its lifetime.
+            let range = unsafe { &*param.anonymous.descriptor_table.p_descriptor_ranges };
+            if range.register_space == PROMOTED_TABLE_SRV_SPACE
+                && range.range_type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                && range.base_shader_register == 0
+            {
+                if range.num_descriptors == 1
+                    && param.shader_visibility == D3D12_SHADER_VISIBILITY_VERTEX
+                {
+                    vs_table = true;
+                }
+                if range.num_descriptors == 4
+                    && param.shader_visibility == D3D12_SHADER_VISIBILITY_PIXEL
+                {
+                    ps_table = true;
+                }
+            }
+        }
+        assert!(vs_table, "VS own table range at t0 missing");
+        assert!(ps_table, "PS bundle range at t0..3 missing");
+
+        let vs_binding = plan
+            .layout
+            .promoted_table_srvs
+            .iter()
+            .find(|binding| binding.table_slot == 1 && binding.entries == vec![(0, 8)])
+            .expect("VS own t0 binding");
+        let ps_bundle_binding = plan
+            .layout
+            .promoted_table_srvs
+            .iter()
+            .find(|binding| binding.table_slot == 1 && binding.entries == vec![(3, 3)])
+            .expect("PS bundle table_slot 1 binding");
+        assert_eq!(vs_binding.count, 1);
+        assert_eq!(ps_bundle_binding.count, 4);
+        assert_ne!(vs_binding.host_param, ps_bundle_binding.host_param);
+        assert!(plan.layout.promoted_table_srvs.iter().any(|binding| {
+            binding.table_slot == 0
+                && binding.count == 4
+                && binding.entries == vec![(0, 27), (1, 10), (2, 30)]
+        }));
+    }
+
+    #[test]
+    fn add_table_range_merges_same_range_flags_and_rejects_partial_overlap() {
+        let mut ranges = Vec::new();
+        let texture_flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        let buffer_flags = texture_flags
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS;
+        let vs = D3D12_SHADER_VISIBILITY_VERTEX;
+        let ps = D3D12_SHADER_VISIBILITY_PIXEL;
+        add_table_range(&mut ranges, 0, 1, texture_flags, vs, "promoted table SRV")
+            .expect("first range");
+        add_table_range(&mut ranges, 0, 1, buffer_flags, vs, "promoted table SRV")
+            .expect("same range with different flags must merge");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].flags, buffer_flags);
+        assert!(add_table_range(&mut ranges, 0, 2, texture_flags, vs, "promoted table SRV").is_err());
+        assert!(add_table_range(&mut ranges, 1, 1, texture_flags, vs, "promoted table SRV").is_ok());
+        // A disjoint visibility may reuse the same registers with a different
+        // shape: D3D12 resolves the overlapping tables per shader stage.
+        add_table_range(&mut ranges, 0, 3, texture_flags, ps, "promoted bundle SRV")
+            .expect("overlap across visibilities is allowed");
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges[2].visibility, ps);
+        assert_eq!(ranges[2].count, 3);
+        assert!(add_table_range(&mut ranges, 0, 1, buffer_flags, vs, "promoted table SRV").is_ok());
+    }
+
+    #[test]
     fn root_signature_plan_rejects_conflicting_static_samplers() {
         let mut a = synthetic_host_shader();
         let mut b = synthetic_host_shader();
@@ -11393,6 +13077,62 @@ mod tests {
         assert_eq!(mapped, 3);
         set_graphics_pso_topology_type(&mut desc, mapped);
         assert_eq!(graphics_pso_topology_type(&desc), 3);
+    }
+
+    #[test]
+    fn console_format_codes_remap_in_pso_stream_and_legacy_desc() {
+        let mut rt = [15u32, 118, 119, 120, 10, 0, 0, 0, 0, 4]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        assert!(rewrite_console_format_subobject(&mut rt));
+        let words: Vec<u32> = rt
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(words, vec![15, 45, 46, 47, 10, 0, 0, 0, 0, 4]);
+
+        let mut ds = [16u32, 118]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        assert!(rewrite_console_format_subobject(&mut ds));
+        assert_eq!(u32::from_le_bytes(ds[4..8].try_into().unwrap()), 45);
+
+        let mut unchanged = [16u32, 20]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        assert!(!rewrite_console_format_subobject(&mut unchanged));
+        assert_eq!(
+            u32::from_le_bytes(unchanged[4..8].try_into().unwrap()),
+            20
+        );
+
+        // SAFETY: `GraphicsPipelineStateDesc` is a plain C struct of pointers,
+        // integers and a byte array; all-zero is a valid bit pattern.
+        let mut desc: GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
+        let rtv = 580usize;
+        let dsv = 612usize;
+        // SAFETY: the offsets are inside the 656-byte plain struct and are
+        // 4-byte aligned for u32 writes.
+        unsafe {
+            let base = (&mut desc as *mut GraphicsPipelineStateDesc).cast::<u8>();
+            for (index, format) in [118u32, 119, 120, 10].into_iter().enumerate() {
+                std::ptr::write_unaligned(base.add(rtv + index * 4).cast::<u32>(), format);
+            }
+            std::ptr::write_unaligned(base.add(dsv).cast::<u32>(), 118);
+            rewrite_graphics_pso_formats(&mut desc);
+            for (index, format) in [45u32, 46, 47, 10].into_iter().enumerate() {
+                assert_eq!(
+                    std::ptr::read_unaligned(base.add(rtv + index * 4).cast::<u32>()),
+                    format
+                );
+            }
+            assert_eq!(std::ptr::read_unaligned(base.add(dsv).cast::<u32>()), 45);
+        }
     }
 
     #[test]
@@ -12099,44 +13839,44 @@ mod tests {
 
     #[test]
     fn title_root_shadow_len_caps_rounds_and_rejects_uav() {
-        let entry_cap = MAX_TITLE_SHADOW_ENTRY_BYTES;
+        let srv_cap = MAX_TITLE_ROOT_SRV_SHADOW_BYTES;
         let cbv_cap = MAX_TITLE_CBV_SHADOW_BYTES;
         // CBV: capped at 64 KiB and rounded down to 256-byte granularity.
         assert_eq!(
-            title_root_shadow_len(0, 64 * 1024, entry_cap, cbv_cap),
+            title_root_shadow_len(0, 64 * 1024, srv_cap, cbv_cap),
             Some((64 * 1024, false))
         );
         assert_eq!(
-            title_root_shadow_len(0, 64 * 1024 + 1, entry_cap, cbv_cap),
+            title_root_shadow_len(0, 64 * 1024 + 1, srv_cap, cbv_cap),
             Some((64 * 1024, false))
         );
         assert_eq!(
-            title_root_shadow_len(0, 1000, entry_cap, cbv_cap),
+            title_root_shadow_len(0, 1000, srv_cap, cbv_cap),
             Some((768, false))
         );
         assert_eq!(
-            title_root_shadow_len(0, 256, entry_cap, cbv_cap),
+            title_root_shadow_len(0, 256, srv_cap, cbv_cap),
             Some((256, false))
         );
-        assert_eq!(title_root_shadow_len(0, 255, entry_cap, cbv_cap), None);
-        assert_eq!(title_root_shadow_len(0, 0, entry_cap, cbv_cap), None);
-        // SRV: capped at the per-entry limit and reports truncation.
+        assert_eq!(title_root_shadow_len(0, 255, srv_cap, cbv_cap), None);
+        assert_eq!(title_root_shadow_len(0, 0, srv_cap, cbv_cap), None);
+        // SRV: capped at the short root window span and reports truncation.
         assert_eq!(
-            title_root_shadow_len(1, 4096, entry_cap, cbv_cap),
+            title_root_shadow_len(1, 4096, srv_cap, cbv_cap),
             Some((4096, false))
         );
         assert_eq!(
-            title_root_shadow_len(1, entry_cap + 1, entry_cap, cbv_cap),
-            Some((entry_cap, true))
+            title_root_shadow_len(1, srv_cap + 1, srv_cap, cbv_cap),
+            Some((srv_cap, true))
         );
-        assert_eq!(title_root_shadow_len(1, 0, entry_cap, cbv_cap), None);
+        assert_eq!(title_root_shadow_len(1, 0, srv_cap, cbv_cap), None);
         assert_eq!(
-            title_root_shadow_len(1, u64::MAX, entry_cap, cbv_cap),
-            Some((entry_cap, true))
+            title_root_shadow_len(1, u64::MAX, srv_cap, cbv_cap),
+            Some((srv_cap, true))
         );
         // UAVs are never shadowed; unknown kinds are rejected too.
-        assert_eq!(title_root_shadow_len(2, 4096, entry_cap, cbv_cap), None);
-        assert_eq!(title_root_shadow_len(3, 4096, entry_cap, cbv_cap), None);
+        assert_eq!(title_root_shadow_len(2, 4096, srv_cap, cbv_cap), None);
+        assert_eq!(title_root_shadow_len(3, 4096, srv_cap, cbv_cap), None);
     }
 
     #[test]
@@ -12152,7 +13892,7 @@ mod tests {
         );
         assert_eq!(
             title_shadow_kind_cap("root_srv"),
-            MAX_TITLE_SHADOW_ENTRY_BYTES
+            MAX_TITLE_ROOT_SRV_SHADOW_BYTES
         );
         assert_eq!(
             title_shadow_kind_cap("vertex"),
@@ -12162,5 +13902,582 @@ mod tests {
             title_shadow_kind_cap("index"),
             MAX_TITLE_SHADOW_ENTRY_BYTES
         );
+    }
+
+    #[test]
+    fn root_shadow_window_reuses_rotating_offsets() {
+        let cap = MAX_TITLE_ROOT_SRV_SHADOW_BYTES;
+        assert_eq!(cap, 1024 * 1024);
+        let base = 0x0d80_0000u64;
+        let size = 0x0100_0000u64;
+        let first = root_shadow_window(0x0d83_ff80, base, size, cap).expect("first window");
+        let second = root_shadow_window(0x0d85_ff80, base, size, cap).expect("second window");
+        assert_eq!(first.resource_base, 0x0d80_0000);
+        assert_eq!(second.resource_base, first.resource_base);
+        assert_eq!(second.resource_len, first.resource_len);
+        assert_eq!(first.resource_len, 2 * cap);
+        assert_eq!(first.delta, 0x3_ff80);
+        assert_eq!(second.delta, 0x5_ff80);
+        assert_eq!(first.copy_len, cap);
+        assert_eq!(second.copy_len, cap);
+        for window in [first, second] {
+            assert_eq!(window.delta % 16, 0);
+            assert!(window.delta + window.copy_len <= window.resource_len);
+            assert_eq!(window.resource_base + window.delta, match window.delta {
+                0x3_ff80 => 0x0d83_ff80,
+                _ => 0x0d85_ff80,
+            });
+        }
+        // Four or more rotating binds inside one 1 MiB block share one window.
+        for address in [
+            0x0d83_ff80u64,
+            0x0d85_ff80,
+            0x0d87_ff80,
+            0x0d89_ff80,
+            0x0d8b_ff80,
+            0x0d8d_ff80,
+        ] {
+            let window = root_shadow_window(address, base, size, cap).expect("rotating window");
+            assert_eq!(window.resource_base, first.resource_base);
+            assert_eq!(window.resource_len, first.resource_len);
+            assert_eq!(window.delta % 16, 0);
+            assert_eq!(window.resource_base + window.delta, address);
+            assert!(window.delta + window.copy_len <= window.resource_len);
+        }
+        // Last aligned offset in a block and the first offset of the next.
+        let last = root_shadow_window(0x0d8f_fff0, base, size, cap).expect("block end");
+        assert_eq!(last.resource_base, 0x0d80_0000);
+        assert_eq!(last.delta, 0xf_fff0);
+        assert_eq!(last.delta % 16, 0);
+        assert!(last.delta + last.copy_len <= last.resource_len);
+        let next = root_shadow_window(0x0d90_0010, base, size, cap).expect("next block");
+        assert_eq!(next.resource_base, 0x0d90_0000);
+        assert_eq!(next.delta, 0x10);
+        // Clamped at the backing end.
+        let clamped = root_shadow_window(0x14_0000, 0x10_0000, 0x5_0000, cap).expect("clamp");
+        assert_eq!(clamped.resource_base, 0x10_0000);
+        assert_eq!(clamped.delta, 0x4_0000);
+        assert_eq!(clamped.copy_len, 0x1_0000);
+        assert_eq!(clamped.resource_len, 0x5_0000);
+        assert_eq!(clamped.delta + clamped.copy_len, clamped.resource_len);
+        // Backing base above the aligned window clamps the window to the base.
+        let base_clamp =
+            root_shadow_window(0x0d85_0000, 0x0d84_0000, size, cap).expect("base clamp");
+        assert_eq!(base_clamp.resource_base, 0x0d84_0000);
+        assert_eq!(base_clamp.delta, 0x1_0000);
+        assert_eq!(base_clamp.delta % 16, 0);
+        // Rejections: zero address, zero/small backing, out-of-range address,
+        // zero cap.
+        assert_eq!(root_shadow_window(0, base, size, cap), None);
+        assert_eq!(root_shadow_window(base, base, 0, cap), None);
+        assert_eq!(root_shadow_window(base, base, size, 0), None);
+        assert_eq!(root_shadow_window(base - 16, base, size, cap), None);
+        assert_eq!(root_shadow_window(base + size, base, size, cap), None);
+        assert_eq!(root_shadow_window(0x2000, 0x1000, 0x1000, cap), None);
+    }
+
+    fn test_reserve_commit(
+        cache: &mut TitleShadowCache,
+        key: (u64, u64),
+        bytes: u64,
+        ptr: usize,
+    ) -> Result<bool, TitleShadowEntry> {
+        match cache.reserve_or_hit(key, bytes) {
+            ShadowReserve::Hit(entry) => Ok(entry.ptr == ptr),
+            ShadowReserve::Reserved => {
+                cache
+                    .commit_reservation(key, bytes, ptr, ptr as u64 * 0x1000)
+                    .map(|_| true)
+            }
+            ShadowReserve::Capped => Ok(false),
+        }
+    }
+
+    #[test]
+    fn title_shadow_budget_dedups_and_counts_pending_entries() {
+        let mut cache = TitleShadowCache::default();
+        let key = (0x1000u64, 64 * 1024u64);
+        assert!(matches!(
+            cache.reserve_or_hit(key, 64 * 1024),
+            ShadowReserve::Reserved
+        ));
+        assert_eq!(cache.pending_bytes, 64 * 1024);
+        assert_eq!(cache.pending_entries, 1);
+        let committed = cache
+            .commit_reservation(key, 64 * 1024, 7, 0x7000)
+            .expect("commit");
+        assert_eq!(committed.ptr, 7);
+        assert_eq!(cache.pending_bytes, 0);
+        assert_eq!(cache.pending_entries, 0);
+        assert_eq!(cache.live_bytes, 64 * 1024);
+        assert_eq!(cache.map.len(), 1);
+        // Same key hits and refreshes LRU without allocating.
+        let hit = match cache.reserve_or_hit(key, 64 * 1024) {
+            ShadowReserve::Hit(entry) => entry,
+            _ => panic!("expected hit"),
+        };
+        assert_eq!(hit.ptr, 7);
+        assert_eq!(cache.pending_entries, 0);
+        assert_eq!(cache.map.len(), 1);
+        // Two concurrent reservations for the same new key: the first commit
+        // wins and the duplicate commit returns the existing entry while
+        // keeping the pending accounting balanced.
+        let key2 = (0x2000, 64 * 1024);
+        assert!(matches!(
+            cache.reserve_or_hit(key2, 64 * 1024),
+            ShadowReserve::Reserved
+        ));
+        assert!(matches!(
+            cache.reserve_or_hit(key2, 64 * 1024),
+            ShadowReserve::Reserved
+        ));
+        assert_eq!(cache.pending_entries, 2);
+        let committed = cache
+            .commit_reservation(key2, 64 * 1024, 8, 0x8000)
+            .expect("first commit");
+        assert_eq!(committed.ptr, 8);
+        assert_eq!(committed.va, 0x8000);
+        let duplicate = cache
+            .commit_reservation(key2, 64 * 1024, 9, 0x9000)
+            .expect_err("duplicate key");
+        assert_eq!(duplicate.ptr, 8);
+        assert_eq!(cache.pending_entries, 0);
+        assert_eq!(cache.pending_bytes, 0);
+        assert_eq!(cache.map.len(), 2);
+        // Pending reservations count against the byte budget.
+        let mut pending = TitleShadowCache::default();
+        let big = MAX_TITLE_SHADOW_BYTES / 2;
+        assert!(matches!(
+            pending.reserve_or_hit((1, big), big),
+            ShadowReserve::Reserved
+        ));
+        assert!(matches!(
+            pending.reserve_or_hit((2, big), big),
+            ShadowReserve::Reserved
+        ));
+        assert!(matches!(
+            pending.reserve_or_hit((3, big), big),
+            ShadowReserve::Capped
+        ));
+        assert_eq!(pending.pending_bytes, MAX_TITLE_SHADOW_BYTES);
+        pending.cancel_reservation(big);
+        assert_eq!(pending.pending_bytes, big);
+        assert_eq!(pending.pending_entries, 1);
+    }
+
+    #[test]
+    fn title_shadow_budget_evicts_lru_into_retired_until_harvest() {
+        let mut cache = TitleShadowCache::default();
+        let chunk = MAX_TITLE_SHADOW_ENTRY_BYTES;
+        for index in 0..4u64 {
+            let key = (0x1000 + index, chunk);
+            assert_eq!(
+                test_reserve_commit(&mut cache, key, chunk, index as usize + 1),
+                Ok(true)
+            );
+        }
+        assert_eq!(cache.live_bytes, MAX_TITLE_SHADOW_BYTES);
+        assert_eq!(cache.retired_bytes, 0);
+        assert!(cache.retired.is_empty());
+        // Touch entry 0 so entry 1 is the least recently used.
+        assert!(matches!(
+            cache.reserve_or_hit((0x1000, chunk), chunk),
+            ShadowReserve::Hit(entry) if entry.ptr == 1
+        ));
+        // Over budget: the LRU entry is retired, but retired bytes still count
+        // so the new key cannot be committed until harvest.
+        assert_eq!(
+            test_reserve_commit(&mut cache, (0x2000, chunk), chunk, 5),
+            Ok(false)
+        );
+        assert_eq!(
+            cache.live_bytes + cache.retired_bytes,
+            MAX_TITLE_SHADOW_BYTES
+        );
+        assert_eq!(cache.retired.len(), 1);
+        assert_eq!(cache.retired[0].ptr, 2);
+        assert_eq!(cache.retired[0].bytes, chunk);
+        assert!(!cache.map.contains_key(&(0x1001, chunk)));
+        assert!(cache.map.contains_key(&(0x1000, chunk)));
+        assert!(cache.map.contains_key(&(0x1002, chunk)));
+        assert!(cache.map.contains_key(&(0x1003, chunk)));
+        assert!(!cache.map.contains_key(&(0x2000, chunk)));
+        // Retired buffers are not released until harvest.
+        let retired = cache.take_retired();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].ptr, 2);
+        assert_eq!(cache.retired_bytes, 0);
+        assert!(cache.retired.is_empty());
+        // After harvest the freed bytes allow the pending key to fit.
+        assert_eq!(
+            test_reserve_commit(&mut cache, (0x2000, chunk), chunk, 5),
+            Ok(true)
+        );
+        assert_eq!(cache.live_bytes, MAX_TITLE_SHADOW_BYTES);
+        assert_eq!(
+            cache.live_bytes + cache.retired_bytes + cache.pending_bytes,
+            MAX_TITLE_SHADOW_BYTES
+        );
+        // A request that cannot fit even after emptying everything is
+        // rejected without over-committing or evicting live entries.
+        let mut empty = TitleShadowCache::default();
+        assert_eq!(
+            test_reserve_commit(
+                &mut empty,
+                (1, MAX_TITLE_SHADOW_BYTES + 1),
+                MAX_TITLE_SHADOW_BYTES + 1,
+                1,
+            ),
+            Ok(false)
+        );
+        assert_eq!(empty.pending_bytes, 0);
+        assert_eq!(empty.pending_entries, 0);
+        assert!(empty.map.is_empty());
+        assert!(empty.retired.is_empty());
+    }
+
+    #[test]
+    fn title_shadow_budget_enforces_entry_limit() {
+        let mut cache = TitleShadowCache::default();
+        for index in 0..MAX_TITLE_SHADOW_ENTRIES as u64 {
+            let key = (index + 1, 1);
+            assert_eq!(test_reserve_commit(&mut cache, key, 1, index as usize + 1), Ok(true));
+        }
+        assert_eq!(cache.map.len(), MAX_TITLE_SHADOW_ENTRIES);
+        assert_eq!(cache.pending_entries, 0);
+        // Touch entry 0 so entry 1 (key 2) is the LRU victim.
+        assert!(matches!(
+            cache.reserve_or_hit((1, 1), 1),
+            ShadowReserve::Hit(entry) if entry.ptr == 1
+        ));
+        assert_eq!(
+            test_reserve_commit(&mut cache, (10_000, 1), 1, 99),
+            Ok(false)
+        );
+        assert_eq!(cache.map.len(), MAX_TITLE_SHADOW_ENTRIES - 1);
+        assert_eq!(cache.retired.len(), 1);
+        assert_eq!(cache.retired[0].ptr, 2);
+        assert!(cache.map.contains_key(&(1, 1)));
+        assert_eq!(
+            cache.map.len() + cache.retired.len() + cache.pending_entries,
+            MAX_TITLE_SHADOW_ENTRIES
+        );
+        let retired = cache.take_retired();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(
+            test_reserve_commit(&mut cache, (10_000, 1), 1, 99),
+            Ok(true)
+        );
+        assert_eq!(cache.map.len(), MAX_TITLE_SHADOW_ENTRIES);
+        assert!(cache.retired.is_empty());
+    }
+
+    #[test]
+    fn placed_texture_desc_key_ignores_padding_words() {
+        let mut a = [0u32; 14];
+        a[0] = 3;
+        a[1] = 0xdead_beef;
+        a[4] = 64;
+        a[6] = 64;
+        a[8] = 28;
+        a[11] = 0x105;
+        a[13] = 0xfeed_face;
+        let mut b = a;
+        b[1] = 0;
+        b[13] = 0x1234_5678;
+        let key_a = placed_texture_desc_key(&a);
+        let key_b = placed_texture_desc_key(&b);
+        assert_eq!(key_a, key_b);
+        assert_eq!((key_a[1], key_a[13]), (0, 0));
+        let mut c = a;
+        c[4] = 128;
+        assert_ne!(placed_texture_desc_key(&a), placed_texture_desc_key(&c));
+    }
+
+    #[test]
+    fn placed_texture_shadow_budget_enforces_entry_total_and_count_caps() {
+        let words = [0u32; 14];
+        let key = |address: u64| (address, words);
+        let half = MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES;
+        assert_eq!(
+            2 * MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES,
+            MAX_PLACED_TEXTURE_SHADOW_BYTES
+        );
+        let mut cache = PlacedTextureShadowCache::default();
+        assert!(matches!(
+            cache.reserve(key(1), MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES + 1),
+            PlacedTextureShadowReserve::Capped
+        ));
+        assert!(matches!(
+            cache.reserve(key(1), 0),
+            PlacedTextureShadowReserve::Capped
+        ));
+        assert_eq!(cache.total_bytes, 0);
+        assert!(matches!(
+            cache.reserve(key(1), half),
+            PlacedTextureShadowReserve::Reserved
+        ));
+        assert_eq!(cache.total_bytes, half);
+        assert_eq!(cache.lookup(&key(1)), None);
+        cache.commit(key(1), 0x100);
+        assert_eq!(cache.lookup(&key(1)), Some(0x100));
+        assert!(matches!(
+            cache.reserve(key(1), 16),
+            PlacedTextureShadowReserve::Hit(ptr) if ptr == 0x100
+        ));
+        assert_eq!(cache.total_bytes, half);
+        assert!(matches!(
+            cache.reserve(key(2), half),
+            PlacedTextureShadowReserve::Reserved
+        ));
+        cache.commit(key(2), 0x200);
+        assert_eq!(cache.total_bytes, MAX_PLACED_TEXTURE_SHADOW_BYTES);
+        assert!(matches!(
+            cache.reserve(key(3), 1),
+            PlacedTextureShadowReserve::Capped
+        ));
+        assert_eq!(cache.total_bytes, MAX_PLACED_TEXTURE_SHADOW_BYTES);
+        assert_eq!(cache.map.len(), 2);
+        // Cancelling a failed reservation frees the budget again.
+        cache.cancel(half);
+        assert_eq!(cache.total_bytes, half);
+        assert!(matches!(
+            cache.reserve(key(3), 1),
+            PlacedTextureShadowReserve::Reserved
+        ));
+        cache.cancel(1);
+
+        let mut entries = PlacedTextureShadowCache::default();
+        for index in 0..MAX_PLACED_TEXTURE_SHADOW_ENTRIES {
+            let entry_key = (index as u64 + 1, [index as u32; 14]);
+            assert!(matches!(
+                entries.reserve(entry_key, 1),
+                PlacedTextureShadowReserve::Reserved
+            ));
+            entries.commit(entry_key, index + 1);
+        }
+        assert_eq!(entries.map.len(), MAX_PLACED_TEXTURE_SHADOW_ENTRIES);
+        assert!(matches!(
+            entries.reserve((9_999, [0x55; 14]), 1),
+            PlacedTextureShadowReserve::Capped
+        ));
+        assert_eq!(entries.map.len(), MAX_PLACED_TEXTURE_SHADOW_ENTRIES);
+    }
+
+    static TRACKED_RELEASE_PREV_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// Serializes the two tests that share `TEST_TRACKED_RELEASE_FINALIZATIONS`
+    /// and install the process-wide tracked Release hook.
+    static TRACKED_RELEASE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // SAFETY: test stub for a previous COM Release; `_this` is never dereferenced.
+    unsafe extern "system" fn fake_prev_release(_this: *mut c_void) -> u32 {
+        TRACKED_RELEASE_PREV_CALLS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    #[repr(C)]
+    struct FakeTrackedResource {
+        vtbl: *const usize,
+        marker: usize,
+    }
+
+    #[test]
+    fn tracked_release_hook_chains_preserves_slots_and_finalizes_once() {
+        let _serial = TRACKED_RELEASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut vtbl = [0usize; RESOURCE_VTABLE_SLOTS];
+        vtbl[2] = fake_prev_release as *const () as usize;
+        vtbl[8] = 0x8888;
+        vtbl[9] = 0x9999;
+        vtbl[12] = 0xC0C0;
+        let mut fake = FakeTrackedResource {
+            vtbl: vtbl.as_ptr(),
+            marker: 0x1234,
+        };
+        let obj = &mut fake as *mut FakeTrackedResource as *mut c_void;
+        TRACKED_RELEASE_PREV_CALLS.store(0, Ordering::SeqCst);
+        let before_final = TEST_TRACKED_RELEASE_FINALIZATIONS.load(Ordering::SeqCst);
+        // SAFETY: `obj` is a live fake COM object whose first word is a
+        // 17-slot vtable; the hook only reads/caches the vtable and rewrites
+        // the first word.
+        unsafe { install_tracked_resource_release_hook(obj) };
+        assert_ne!(fake.vtbl, vtbl.as_ptr(), "vtable must be patched");
+        // SAFETY: `fake.vtbl` points to our cached 17-slot table.
+        let slots = unsafe { std::slice::from_raw_parts(fake.vtbl, RESOURCE_VTABLE_SLOTS) };
+        assert_eq!(slots[2], tracked_resource_release as *const () as usize);
+        assert_eq!(slots[8], 0x8888);
+        assert_eq!(slots[9], 0x9999);
+        assert_eq!(slots[12], 0xC0C0);
+        // Installing again on the same live object is a no-op.
+        let patched = fake.vtbl;
+        // SAFETY: same live fake object, already in the release-state map.
+        unsafe { install_tracked_resource_release_hook(obj) };
+        assert_eq!(fake.vtbl, patched);
+        // SAFETY: slot 2 is our tracked release trampoline.
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(slots[2]) };
+        // SAFETY: `obj` is the live fake resource.
+        assert_eq!(unsafe { release(obj) }, 0);
+        assert_eq!(TRACKED_RELEASE_PREV_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            TEST_TRACKED_RELEASE_FINALIZATIONS.load(Ordering::SeqCst),
+            before_final + 1
+        );
+        // A stray/duplicate Release after finalization is idempotent: it
+        // neither chains the previous Release nor finalizes again.
+        // SAFETY: `obj` memory is still alive in this test; state was removed.
+        assert_eq!(unsafe { release(obj) }, 0);
+        assert_eq!(TRACKED_RELEASE_PREV_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            TEST_TRACKED_RELEASE_FINALIZATIONS.load(Ordering::SeqCst),
+            before_final + 1
+        );
+    }
+
+    #[test]
+    fn title_resource_allocations_track_multiple_and_release_once() {
+        let mut map = HashMap::new();
+        let first = TitleResourceAllocation {
+            ptr: 0x1000,
+            attributes: 0x11,
+        };
+        let second = TitleResourceAllocation {
+            ptr: 0x2000,
+            attributes: 0x22,
+        };
+        insert_title_resource_allocation_into(&mut map, 0x40, first);
+        insert_title_resource_allocation_into(&mut map, 0x40, second);
+        insert_title_resource_allocation_into(&mut map, 0, first);
+        assert_eq!(map.get(&0x40).map(Vec::len), Some(2));
+        assert!(!map.contains_key(&0));
+        assert_eq!(
+            take_title_resource_allocations_from(&mut map, 0x40),
+            vec![first, second]
+        );
+        assert!(take_title_resource_allocations_from(&mut map, 0x40).is_empty());
+        assert!(map.is_empty());
+    }
+
+    static TITLE_VA_TEST_REFS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+
+    // SAFETY: test COM AddRef for a fake resource; `_this` is not dereferenced.
+    unsafe extern "system" fn fake_title_va_add_ref(_this: *mut c_void) -> u32 {
+        TITLE_VA_TEST_REFS.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    // SAFETY: test COM Release for a fake resource; `_this` is not dereferenced.
+    unsafe extern "system" fn fake_title_va_release(_this: *mut c_void) -> u32 {
+        let previous = TITLE_VA_TEST_REFS.fetch_sub(1, Ordering::SeqCst);
+        previous.saturating_sub(1)
+    }
+
+    // SAFETY: test GetGPUVirtualAddress for a fake resource; `_this` is ignored.
+    unsafe extern "system" fn fake_title_va_get_va(_this: *mut c_void) -> u64 {
+        0x1234_0000
+    }
+
+    #[test]
+    fn tracked_release_balances_title_va_registry_reference() {
+        let _serial = TRACKED_RELEASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut vtbl = [0usize; RESOURCE_VTABLE_SLOTS];
+        vtbl[1] = fake_title_va_add_ref as *const () as usize;
+        vtbl[2] = fake_title_va_release as *const () as usize;
+        vtbl[11] = fake_title_va_get_va as *const () as usize;
+        let mut fake = FakeTrackedResource {
+            vtbl: vtbl.as_ptr(),
+            marker: 0x55,
+        };
+        let obj = &mut fake as *mut FakeTrackedResource as *mut c_void;
+        TITLE_VA_TEST_REFS.store(1, Ordering::SeqCst);
+        let desc = mh_d3d12_raw::types::D3D12ResourceDesc {
+            dimension: 1,
+            width: 4096,
+            ..Default::default()
+        };
+        let title_va = 0x7f00_0000_0000u64;
+        // SAFETY: `obj` is a live fake COM resource with the vtable slots above.
+        unsafe { crate::mh_bridge::register_title_va_backing(title_va, 4096, obj, &desc) };
+        assert_eq!(TITLE_VA_TEST_REFS.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            crate::mh_bridge::title_va_ref_count_for_resource(obj),
+            1
+        );
+        // SAFETY: `obj` exposes a 17-slot vtable; the hook only patches slot 2.
+        unsafe { install_tracked_resource_release_hook(obj) };
+        // SAFETY: `fake.vtbl` points to our cached 17-slot table.
+        let slots = unsafe { std::slice::from_raw_parts(fake.vtbl, RESOURCE_VTABLE_SLOTS) };
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(slots[2]) };
+        // The title's release drops its reference, then the hook balances the
+        // registry's own reference and finalizes in the same call.
+        assert_eq!(unsafe { release(obj) }, 0);
+        assert_eq!(TITLE_VA_TEST_REFS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::mh_bridge::title_va_ref_count_for_resource(obj),
+            0
+        );
+        assert!(crate::mh_bridge::translate_title_va(title_va + 16).is_none());
+    }
+
+    #[repr(C)]
+    struct FakeHeap {
+        vtbl: *const usize,
+        desc: mh_d3d12_raw::types::D3D12HeapDesc,
+    }
+
+    // SAFETY: `this` points to a `FakeHeap`; `out` is writable per GetDesc.
+    unsafe extern "system" fn fake_heap_get_desc(
+        this: *mut c_void,
+        out: *mut mh_d3d12_raw::types::D3D12HeapDesc,
+    ) -> *mut mh_d3d12_raw::types::D3D12HeapDesc {
+        // SAFETY: caller passes a live FakeHeap pointer.
+        let heap = unsafe { &*(this as *const FakeHeap) };
+        if !out.is_null() {
+            // SAFETY: out is the caller's writable D3D12_HEAP_DESC.
+            unsafe { *out = heap.desc };
+        }
+        out
+    }
+
+    #[test]
+    fn heap_type_from_heap_reads_desc_via_slot8() {
+        let mut vtbl = [0usize; 9];
+        vtbl[8] = fake_heap_get_desc as *const () as usize;
+        let heap = FakeHeap {
+            vtbl: vtbl.as_ptr(),
+            desc: mh_d3d12_raw::types::D3D12HeapDesc {
+                properties: mh_d3d12_raw::types::D3D12HeapProperties {
+                    typ: mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        // SAFETY: `heap` is a live fake heap with slot 8 GetDesc.
+        let kind =
+            unsafe { heap_type_from_heap(&heap as *const FakeHeap as *mut c_void) };
+        assert_eq!(kind, mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD);
+        // SAFETY: null heap falls back to DEFAULT.
+        assert_eq!(
+            unsafe { heap_type_from_heap(ptr::null_mut()) },
+            mh_d3d12_raw::types::D3D12_HEAP_TYPE_DEFAULT
+        );
+    }
+
+    #[test]
+    fn dsv_dimension_registry_roundtrips_and_clears_unknown() {
+        let handle = 0xABCD_0000_1234u64;
+        record_dsv_dimensions(handle, Some((4096, 4096)));
+        assert_eq!(dsv_dimensions(handle), Some((4096, 4096)));
+        record_dsv_dimensions(handle, Some((2048, 1024)));
+        assert_eq!(dsv_dimensions(handle), Some((2048, 1024)));
+        record_dsv_dimensions(handle, None);
+        assert_eq!(dsv_dimensions(handle), None);
+        assert_eq!(dsv_dimensions(0), None);
+        assert_eq!(dsv_dimensions(0xDEAD_BEEF), None);
     }
 }

@@ -10,9 +10,9 @@ mod kernel;
 mod registry;
 pub mod runtime;
 mod storage;
-mod xg;
+pub(crate) mod xg;
 #[allow(dead_code)]
-mod xg_texture;
+pub(crate) mod xg_texture;
 mod stubs;
 mod xasync;
 mod xgame;

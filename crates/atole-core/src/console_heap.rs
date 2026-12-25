@@ -189,8 +189,10 @@ pub fn translate_cpu_handle_checked(handle: u64) -> Option<u64> {
     None
 }
 
-/// True when `handle` lies in a live PC descriptor heap's CPU handle range.
-/// Uses the heap's descriptor kind when the recorded increment is unexpected.
+/// True when `handle` lies in a live PC descriptor heap's CPU handle range at
+/// a descriptor boundary. Uses the heap's recorded increment, which is
+/// runtime- and heap-dependent (32/16/232 on the normal host, 152 under the
+/// D3D12 debug layer).
 pub fn is_valid_pc_cpu_handle(handle: u64) -> bool {
     if handle == 0 {
         return false;
@@ -200,19 +202,12 @@ pub fn is_valid_pc_cpu_handle(handle: u64) -> bool {
         return false;
     };
     for record in map.values() {
-        let effective_step = match record.step {
-            16 | 32 => record.step,
-            _ => {
-                if record.kind == 1 {
-                    16
-                } else {
-                    32
-                }
-            }
-        };
-        let span = effective_step.saturating_mul(u64::from(record.count.max(1)));
+        if record.step == 0 {
+            continue;
+        }
+        let span = record.step.saturating_mul(u64::from(record.count.max(1)));
         if handle >= record.pc_cpu_start && handle < record.pc_cpu_start.saturating_add(span) {
-            return (handle - record.pc_cpu_start).is_multiple_of(effective_step);
+            return (handle - record.pc_cpu_start).is_multiple_of(record.step);
         }
     }
     false
@@ -732,6 +727,32 @@ mod tests {
         assert_eq!((cpu.kind, cpu.base_slot), (1, 6));
         assert!(translate_gpu_in(&record, 0x7000_0000 + 128 * 16).is_none());
         assert!(translate_gpu_in(&record, 0x7000_0000 + 3).is_none());
+    }
+
+    #[test]
+    fn pc_cpu_handle_validity_uses_recorded_increment() {
+        let key = 0xdead_0001usize;
+        let pc_cpu_start = 0x2_4000_0000u64;
+        register(
+            key,
+            HeapRecord {
+                pc_heap: 0x3_3000_0000,
+                title_start: 0x1_4000_0000,
+                title_end: 0x1_4000_0000 + 100 * 152,
+                pc_cpu_start,
+                pc_gpu_start: 0x7_1000_0000,
+                step: 152,
+                count: 100,
+                kind: 0,
+            },
+        );
+        assert!(is_valid_pc_cpu_handle(pc_cpu_start));
+        assert!(is_valid_pc_cpu_handle(pc_cpu_start + 50 * 152));
+        assert!(!is_valid_pc_cpu_handle(pc_cpu_start + 50 * 152 + 32));
+        assert!(!is_valid_pc_cpu_handle(pc_cpu_start + 100 * 152));
+        assert!(!is_valid_pc_cpu_handle(0));
+        unregister(key);
+        assert!(!is_valid_pc_cpu_handle(pc_cpu_start));
     }
 
     #[test]

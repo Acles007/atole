@@ -23,6 +23,7 @@ use windows_sys::Win32::Foundation::{
 use super::xgameruntime::Guid;
 use super::{HleExport, HleModule};
 use crate::logging;
+use crate::memory::admit_global_allocation;
 
 fn note_stub(name: &'static str) {
     static SEEN: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
@@ -277,6 +278,23 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut c_void) -> HRE
     if counts.iter().any(|&c| c as usize > 0x10000) {
         return E_INVALIDARG;
     }
+    let mut total_bytes = 0usize;
+    for (index, (_, _, _, elem)) in SHAPE_CONTEXT_KINDS.iter().enumerate() {
+        let count = counts[index] as usize;
+        if count == 0 {
+            continue;
+        }
+        let Some(bytes) = count.checked_mul(*elem).filter(|&n| n <= APU_MAX_KIND_BYTES) else {
+            return E_OUTOFMEMORY;
+        };
+        let Some(total) = total_bytes.checked_add(bytes) else {
+            return E_OUTOFMEMORY;
+        };
+        total_bytes = total;
+    }
+    if total_bytes > 0 && !admit_global_allocation(total_bytes, "AcpHalAllocateShapeContexts") {
+        return E_OUTOFMEMORY;
+    }
     let mut state = apu_state();
     let mut allocated: Vec<(usize, usize, u32)> = Vec::new();
     let mut result = S_OK;
@@ -488,6 +506,11 @@ pub extern "system" fn ApuAlloc(
     write_zero_u32(apu);
     if out.is_null() || size == 0 {
         return E_INVALIDARG;
+    }
+    if !admit_global_allocation(size as usize, "ApuAlloc") {
+        write_null(out);
+        write_zero_u32(apu);
+        return E_OUTOFMEMORY;
     }
     let mut state = apu_state();
     let Some((host, address)) = state.allocate(size as usize, align as usize, false) else {
@@ -811,18 +834,6 @@ extern "system" fn dstorage_enqueue_request(
             req.source_size
         ));
     }
-    if let Some(base) = crate::hle::xmem::large_pool_base() {
-        let dst = req.destination as usize;
-        let end = dst.saturating_add(req.destination_size as usize);
-        let watch_start = base + 0x400_0000;
-        let watch_end = base + 0x500_0000;
-        if dst < watch_end && end > watch_start {
-            logging::warn(format_args!(
-                "stage=dstorage_pool_window dst=0x{dst:x} size={} options=0x{:x}",
-                req.destination_size, req.options
-            ));
-        }
-    }
     if req.destination.is_null() || req.destination_size == 0 || req.source.is_null() {
         queue
             .state
@@ -866,8 +877,18 @@ extern "system" fn dstorage_enqueue_request(
             return;
         }
         let want = req.destination_size as usize;
-        // SAFETY: destination is non-null and the title passes a writable
-        // buffer of destination_size bytes.
+        if !crate::memory::ensure_committed_writable(req.destination as usize, want) {
+            if log_capped(&DSTORAGE_SUBMIT_LOGS, 8) {
+                logging::warn(format_args!(
+                    "stage=dstorage_destination_not_writable dst=0x{:x} size={}",
+                    req.destination as usize, want
+                ));
+            }
+            queue.state.last_error.store(E_FAIL, Ordering::Release);
+            return;
+        }
+        // SAFETY: ensure_committed_writable verified and committed the
+        // destination as writable for destination_size bytes.
         let dest = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), want) };
         let mut inflater = zlib_rs::Inflate::new(true, 15);
         let result = match inflater.decompress(&compressed, dest, zlib_rs::InflateFlush::Finish) {
@@ -930,7 +951,18 @@ extern "system" fn dstorage_enqueue_request(
     // SAFETY: `req.source` is the file object returned by open_file and kept alive by the title; read-only access to its state.
     let file = unsafe { &*(req.source as *const ComObject<DStorageFileState>) };
     let want = req.destination_size as usize;
-    // SAFETY: `destination` is checked non-null, `want` is at most 256 MiB, and the title passes a writable buffer of that size.
+    if !crate::memory::ensure_committed_writable(req.destination as usize, want) {
+        if log_capped(&DSTORAGE_SUBMIT_LOGS, 8) {
+            logging::warn(format_args!(
+                "stage=dstorage_destination_not_writable dst=0x{:x} size={}",
+                req.destination as usize, want
+            ));
+        }
+        queue.state.last_error.store(E_FAIL, Ordering::Release);
+        return;
+    }
+    // SAFETY: `ensure_committed_writable` verified and committed the
+    // destination as writable for destination_size bytes.
     let dest = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), want) };
     let mut done = 0usize;
     let result = loop {
@@ -1375,6 +1407,7 @@ mod tests {
 
     #[test]
     fn stub_calls_write_safe_null_defaults() {
+        let _guard = crate::hle::test_support::lock_globals();
         let mut handle = std::ptr::dangling_mut::<c_void>();
         assert_eq!(XApuConnect(std::ptr::null(), null_mut(), &mut handle), S_OK);
         assert!(handle.is_null());
@@ -1475,6 +1508,7 @@ mod tests {
 
     #[test]
     fn acphal_shape_contexts_allocate_and_map() {
+        let _guard = crate::hle::test_support::lock_globals();
         let mut record = [0u8; 0x60];
         // SAFETY: the record is 0x60 bytes and the count field for XMA is at 0x10.
         unsafe { (record.as_mut_ptr().add(0x10) as *mut u32).write_unaligned(2) };
@@ -1744,5 +1778,70 @@ mod tests {
         assert_eq!(release_status(status), 0);
         assert_eq!(release_file(file), 0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn watchdog_limits_reject_apu_alloc_and_shape_contexts_cleanly() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _ = AcpHalReleaseShapeContexts();
+        let baseline_blocks = apu_state().blocks.len();
+
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        let mut apu = 0xdead_beefu32;
+        {
+            let _deny = crate::memory::deny_global_watchdog_for_test();
+            assert_eq!(ApuAlloc(&mut out, &mut apu, 4096, 64, 0), E_OUTOFMEMORY);
+            assert!(out.is_null());
+            assert_eq!(apu, 0);
+            assert_eq!(apu_state().blocks.len(), baseline_blocks);
+
+            let mut record = [0u8; 0x60];
+            let counts = [1u32, 2, 1, 1, 1, 1];
+            for (index, (count_off, ptr_off, apu_off, _)) in
+                SHAPE_CONTEXT_KINDS.iter().enumerate()
+            {
+                // SAFETY: the offsets lie inside the 0x60-byte SHAPE_CONTEXTS record.
+                unsafe {
+                    (record.as_mut_ptr().add(*count_off) as *mut u32)
+                        .write_unaligned(counts[index]);
+                    (record.as_mut_ptr().add(*ptr_off) as *mut usize)
+                        .write_unaligned(0x1111_1111);
+                    (record.as_mut_ptr().add(*apu_off) as *mut u32)
+                        .write_unaligned(0x2222_2222);
+                }
+            }
+            assert_eq!(
+                AcpHalAllocateShapeContexts(record.as_mut_ptr().cast()),
+                E_OUTOFMEMORY
+            );
+            for (_, ptr_off, apu_off, _) in SHAPE_CONTEXT_KINDS.iter() {
+                // SAFETY: the offsets lie inside the 0x60-byte SHAPE_CONTEXTS record.
+                let (ptr, apu_value) = unsafe {
+                    (
+                        (record.as_ptr().add(*ptr_off) as *const usize).read_unaligned(),
+                        (record.as_ptr().add(*apu_off) as *const u32).read_unaligned(),
+                    )
+                };
+                assert_eq!(ptr, 0);
+                assert_eq!(apu_value, 0);
+            }
+            assert_eq!(apu_state().blocks.len(), baseline_blocks);
+        }
+
+        // Normal paths still succeed once the denial override is gone.
+        assert_eq!(ApuAlloc(&mut out, &mut apu, 64, 16, 0), S_OK);
+        assert!(!out.is_null());
+        assert_ne!(apu, 0);
+        assert_eq!(apu_state().blocks.len(), baseline_blocks + 1);
+        assert_eq!(ApuFree(out), S_OK);
+        assert_eq!(apu_state().blocks.len(), baseline_blocks);
+
+        let mut record = [0u8; 0x60];
+        // SAFETY: the XMA count field is at offset 0x10 of the 0x60-byte record.
+        unsafe { (record.as_mut_ptr().add(0x10) as *mut u32).write_unaligned(2) };
+        assert_eq!(AcpHalAllocateShapeContexts(record.as_mut_ptr().cast()), S_OK);
+        assert_eq!(apu_state().blocks.len(), baseline_blocks + 1);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        assert_eq!(apu_state().blocks.len(), baseline_blocks);
     }
 }

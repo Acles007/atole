@@ -223,8 +223,22 @@ pub fn build_topo_deps_key(
     bs: &BindState,
     is_upload_va: impl Fn(u64) -> bool,
 ) -> Option<(u64, Vec<u64>)> {
-    let mut h = 0x517C_C1B7_2722_0A95u64;
     let mut tracked_vas = Vec::with_capacity(deps.srv_root_params.len() + deps.cbv_root_params.len());
+    let h = build_topo_deps_key_into(deps, bs, is_upload_va, &mut tracked_vas)?;
+    Some((h, tracked_vas))
+}
+
+/// Same dependency hash as [`build_topo_deps_key`], writing the tracked VAs
+/// into a caller-provided reusable buffer (avoids a heap allocation on cache
+/// hits). `tracked_vas` is cleared first.
+pub fn build_topo_deps_key_into(
+    deps: &TopoDeps,
+    bs: &BindState,
+    is_upload_va: impl Fn(u64) -> bool,
+    tracked_vas: &mut Vec<u64>,
+) -> Option<u64> {
+    tracked_vas.clear();
+    let mut h = 0x517C_C1B7_2722_0A95u64;
 
     for &rp in &deps.srv_root_params {
         match bs.args.get(rp as usize) {
@@ -270,7 +284,7 @@ pub fn build_topo_deps_key(
             _ => return None,
         }
     }
-    Some((h, tracked_vas))
+    Some(h)
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +579,149 @@ pub fn sanitize_resolved_index_count(resolved: Option<u32>, max_indices: u32) ->
 }
 
 // ---------------------------------------------------------------------------
+// Dynamic-mesh detector (all-miss dispatches with varying topology signature)
+// ---------------------------------------------------------------------------
+
+/// Consecutive all-miss dispatches with a *varying* topology signature required
+/// before a PSO is treated as dynamic and bypasses TopologyCache.
+pub const TOPO_DYNAMIC_MISS_THRESHOLD: u32 = 4;
+/// Number of dispatches of a dynamic PSO that bypass TopologyCache before a
+/// single re-probe dispatch is allowed. A missed probe re-arms this cooldown.
+pub const TOPO_DYNAMIC_SKIP_COOLDOWN: u32 = 64;
+/// Maximum distinct PSO keys tracked by the dynamic detector. If a new key
+/// would exceed this, the map is cleared (bounded memory, conservative reset).
+pub const TOPO_DYNAMIC_MAX_PSOS: usize = 4096;
+
+/// Topology signature of a dispatch that fully missed TopologyCache.
+/// Includes the topology dependency hash plus the dispatch grid and chunk dims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopoDynamicSig {
+    pub deps_hash: u64,
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub cx: u32,
+    pub cy: u32,
+    pub cz: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TopoPsoDynamicState {
+    /// Signature of the last all-miss dispatch for this PSO.
+    last_sig: Option<TopoDynamicSig>,
+    /// Consecutive all-miss dispatches whose signature differed from the
+    /// previous all-miss signature (eviction misses reuse the same signature
+    /// and must not disable a static mesh).
+    varying_miss_streak: u32,
+    /// Dispatch count still to skip for this PSO.
+    skip_remaining: u32,
+    /// True once the cooldown reached zero; the next route entry is the single
+    /// re-probe (hit -> clear state; all-miss -> re-arm cooldown).
+    probing: bool,
+}
+
+/// Bounded per-PSO detector for meshes whose topology-affecting inputs change
+/// every dispatch. Pure/GPU-free so the policy is unit-testable.
+#[derive(Debug, Default)]
+struct TopoDynamicDetector {
+    states: HashMap<u64, TopoPsoDynamicState>,
+}
+
+impl TopoDynamicDetector {
+    /// Returns true when `pso_key` is in cooldown and this dispatch must bypass
+    /// TopologyCache completely. Decrements the remaining skip count; when it
+    /// reaches zero the following dispatch becomes the re-probe.
+    fn should_skip(&mut self, pso_key: u64) -> bool {
+        if self.states.is_empty() {
+            return false;
+        }
+        let Some(st) = self.states.get_mut(&pso_key) else {
+            return false;
+        };
+        if st.skip_remaining == 0 {
+            return false;
+        }
+        st.skip_remaining -= 1;
+        if st.skip_remaining == 0 {
+            st.probing = true;
+        }
+        true
+    }
+
+    /// Any hit (or stable all-hit batch) clears the state for this PSO.
+    fn record_hit(&mut self, pso_key: u64) {
+        if self.states.is_empty() {
+            return;
+        }
+        self.states.remove(&pso_key);
+    }
+
+    /// Records an all-miss dispatch with signature `sig`.
+    fn record_all_miss(&mut self, pso_key: u64, sig: TopoDynamicSig) {
+        if !self.states.contains_key(&pso_key) && self.states.len() >= TOPO_DYNAMIC_MAX_PSOS {
+            self.states.clear();
+        }
+        let st = self.states.entry(pso_key).or_default();
+        if st.probing {
+            // Re-probe missed: re-arm the bounded cooldown.
+            st.probing = false;
+            st.skip_remaining = TOPO_DYNAMIC_SKIP_COOLDOWN;
+            st.varying_miss_streak = 0;
+            st.last_sig = Some(sig);
+            return;
+        }
+        match st.last_sig {
+            Some(prev) if prev == sig => {
+                // Same signature: eviction/budget miss of a static topology.
+                // Do not accumulate a varying streak.
+                st.varying_miss_streak = 0;
+                st.last_sig = Some(sig);
+            }
+            _ => {
+                st.last_sig = Some(sig);
+                st.varying_miss_streak = st.varying_miss_streak.saturating_add(1);
+            }
+        }
+        if st.varying_miss_streak >= TOPO_DYNAMIC_MISS_THRESHOLD {
+            st.varying_miss_streak = 0;
+            st.skip_remaining = TOPO_DYNAMIC_SKIP_COOLDOWN;
+            st.probing = false;
+        }
+    }
+
+    fn clear_pso(&mut self, pso_key: u64) {
+        if !self.states.is_empty() {
+            self.states.remove(&pso_key);
+        }
+    }
+
+    fn clear_all(&mut self) {
+        if !self.states.is_empty() {
+            self.states.clear();
+        }
+    }
+}
+
+static TOPO_DYNAMIC_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of dispatches that bypassed TopologyCache because the dynamic-mesh
+/// detector classified their PSO as dynamic (diagnostic/test counter).
+pub fn debug_topo_dynamic_skips() -> u64 {
+    TOPO_DYNAMIC_SKIPS.load(Ordering::Relaxed)
+}
+
+/// Resets TopologyCache dynamic-detector diagnostic counters (tests).
+pub fn debug_reset_topo_dynamic_stats() {
+    TOPO_DYNAMIC_SKIPS.store(0, Ordering::Relaxed);
+}
+
+/// Records one dispatch skipped by the dynamic detector.
+#[inline]
+pub fn note_topo_dynamic_skip() {
+    TOPO_DYNAMIC_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
 // Generic LRU + Invalidation Cache Store (pure, unit-testable without GPU)
 // ---------------------------------------------------------------------------
 
@@ -623,6 +780,8 @@ pub struct TopoCacheStore<V> {
     pub misses: u64,
     pub evictions: u64,
     pub invalidations: u64,
+    /// Dynamic-mesh detector state (bounded, per-device through this store).
+    topo_dynamic: TopoDynamicDetector,
 }
 
 impl<V> TopoCacheStore<V> {
@@ -642,6 +801,7 @@ impl<V> TopoCacheStore<V> {
             misses: 0,
             evictions: 0,
             invalidations: 0,
+            topo_dynamic: TopoDynamicDetector::default(),
         }
     }
 
@@ -796,6 +956,9 @@ impl<V> TopoCacheStore<V> {
             self.last_completed_fence
                 .map_or(completed_fence, |prev| prev.max(completed_fence)),
         );
+        if self.pending_release.is_empty() {
+            return 0;
+        }
         let before = self.pending_release.len();
         let mut kept = Vec::with_capacity(before);
         for p in self.pending_release.drain(..) {
@@ -817,6 +980,7 @@ impl<V> TopoCacheStore<V> {
     pub fn clear_pending_release(&mut self) {
         self.pending_release.clear();
         self.pending_bytes = 0;
+        self.topo_dynamic.clear_all();
     }
 
     fn retire_value(
@@ -888,6 +1052,34 @@ impl<V> TopoCacheStore<V> {
     /// descriptor/table generations (a stable cache hit for admission planning).
     pub fn active_is_table_independent(&self, key: &TopologyCacheKey) -> bool {
         self.entries.get(key).is_some_and(|e| !e.has_table_dep)
+    }
+
+    /// Classification helper for batch planning: `None` when `key` is not
+    /// active, `Some(has_table_dep)` when it is. One HashMap lookup.
+    pub fn active_has_table_dep(&self, key: &TopologyCacheKey) -> Option<bool> {
+        self.entries.get(key).map(|e| e.has_table_dep)
+    }
+
+    /// Dynamic-mesh detector: true when this dispatch must bypass
+    /// TopologyCache (consumes one cooldown skip).
+    pub fn topo_dynamic_should_skip(&mut self, pso_key: u64) -> bool {
+        self.topo_dynamic.should_skip(pso_key)
+    }
+
+    /// Dynamic-mesh detector: observes a dispatch with at least one cache hit
+    /// (clears the PSO state).
+    pub fn topo_dynamic_record_hit(&mut self, pso_key: u64) {
+        self.topo_dynamic.record_hit(pso_key);
+    }
+
+    /// Dynamic-mesh detector: observes an all-miss dispatch signature.
+    pub fn topo_dynamic_record_all_miss(&mut self, pso_key: u64, sig: TopoDynamicSig) {
+        self.topo_dynamic.record_all_miss(pso_key, sig);
+    }
+
+    /// Number of PSOs currently tracked by the dynamic detector (tests).
+    pub fn topo_dynamic_tracked_psos(&self) -> usize {
+        self.topo_dynamic.states.len()
     }
 
     /// Non-mutating admission gate for a batch of chunks about to be recorded.
@@ -1182,6 +1374,7 @@ impl<V> TopoCacheStore<V> {
     }
 
     pub fn invalidate_pso(&mut self, pso_key: u64) {
+        self.topo_dynamic.clear_pso(pso_key);
         let hit_keys: Vec<TopologyCacheKey> = self
             .entries
             .iter()
@@ -1200,6 +1393,7 @@ impl<V> TopoCacheStore<V> {
     }
 
     pub fn invalidate_all(&mut self) {
+        self.topo_dynamic.clear_all();
         if !self.entries.is_empty() {
             let n = self.entries.len() as u64;
             let keys: Vec<TopologyCacheKey> = self.entries.keys().copied().collect();
@@ -2527,5 +2721,98 @@ mod tests {
         store2.seal_submission(&[(active, 1)], 10);
         assert_eq!(store2.drain_released(10), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 5);
+    }
+
+    fn dyn_sig(h: u64) -> TopoDynamicSig {
+        TopoDynamicSig {
+            deps_hash: h,
+            x: 130,
+            y: 1,
+            z: 1,
+            cx: 130,
+            cy: 1,
+            cz: 1,
+        }
+    }
+
+    #[test]
+    fn topo_dynamic_detector_requires_varying_signatures_and_reprobes() {
+        let mut det = TopoDynamicDetector::default();
+        // Repeated identical-signature misses (eviction/budget pressure on a
+        // static topology) never accumulate a varying streak or cooldown.
+        for _ in 0..10 {
+            assert!(!det.should_skip(7));
+            det.record_all_miss(7, dyn_sig(0xA));
+        }
+        {
+            let st = det.states.get(&7).unwrap();
+            assert_eq!(st.varying_miss_streak, 0);
+            assert_eq!(st.skip_remaining, 0);
+        }
+        // Varying signatures accumulate; the 4th all-miss triggers cooldown.
+        for h in 1..TOPO_DYNAMIC_MISS_THRESHOLD as u64 {
+            assert!(!det.should_skip(7));
+            det.record_all_miss(7, dyn_sig(h));
+            assert_eq!(det.states.get(&7).unwrap().skip_remaining, 0);
+        }
+        assert!(!det.should_skip(7));
+        det.record_all_miss(7, dyn_sig(4));
+        assert_eq!(
+            det.states.get(&7).unwrap().skip_remaining,
+            TOPO_DYNAMIC_SKIP_COOLDOWN
+        );
+        // Next COOLDOWN dispatches bypass; after they are consumed exactly one
+        // re-probe is allowed.
+        for i in 0..TOPO_DYNAMIC_SKIP_COOLDOWN {
+            assert!(det.should_skip(7), "cooldown skip #{i}");
+        }
+        assert!(!det.should_skip(7), "single re-probe must be allowed");
+        // Probe miss re-arms the cooldown.
+        det.record_all_miss(7, dyn_sig(5));
+        assert_eq!(
+            det.states.get(&7).unwrap().skip_remaining,
+            TOPO_DYNAMIC_SKIP_COOLDOWN
+        );
+        for _ in 0..TOPO_DYNAMIC_SKIP_COOLDOWN {
+            assert!(det.should_skip(7));
+        }
+        assert!(!det.should_skip(7));
+        // Probe hit clears the PSO state completely.
+        det.record_hit(7);
+        assert_eq!(det.states.len(), 0);
+        assert!(!det.should_skip(7));
+        // A hit on an untracked PSO is a zero-allocation/no-op fast path.
+        det.record_hit(999);
+        assert!(det.states.is_empty());
+    }
+
+    #[test]
+    fn topo_dynamic_detector_map_is_bounded_and_invalidations_clear_it() {
+        let mut det = TopoDynamicDetector::default();
+        for k in 1..=TOPO_DYNAMIC_MAX_PSOS as u64 {
+            det.record_all_miss(k, dyn_sig(1));
+        }
+        assert_eq!(det.states.len(), TOPO_DYNAMIC_MAX_PSOS);
+        det.record_all_miss(TOPO_DYNAMIC_MAX_PSOS as u64 + 1, dyn_sig(1));
+        assert_eq!(det.states.len(), 1, "overflow must clear tracked states");
+        assert!(det
+            .states
+            .contains_key(&(TOPO_DYNAMIC_MAX_PSOS as u64 + 1)));
+
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        for _ in 0..TOPO_DYNAMIC_MISS_THRESHOLD {
+            store.topo_dynamic_record_all_miss(9, dyn_sig(2));
+        }
+        assert_eq!(store.topo_dynamic_tracked_psos(), 1);
+        store.invalidate_pso(9);
+        assert_eq!(store.topo_dynamic_tracked_psos(), 0);
+
+        store.topo_dynamic_record_all_miss(10, dyn_sig(2));
+        store.clear_pending_release();
+        assert_eq!(store.topo_dynamic_tracked_psos(), 0);
+
+        store.topo_dynamic_record_all_miss(11, dyn_sig(2));
+        store.invalidate_all();
+        assert_eq!(store.topo_dynamic_tracked_psos(), 0);
     }
 }

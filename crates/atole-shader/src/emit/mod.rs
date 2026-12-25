@@ -1264,6 +1264,14 @@ pub fn emit(
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                 lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
             }
+            // A walk's lane mask outside EXEC read as data, under the RT-miss policy:
+            // every form refused it; once more with such a mask read as zero
+            // ([`lower::with_missed_lane_masks`]).
+            Err(ShaderError::Unsupported { what, .. })
+                if what == lower::MASK_ELSEWHERE && sites::missed() && !res.bvh.is_empty() =>
+            {
+                lower::with_missed_lane_masks(|| emit_forms(c, native, p, st, io, res))
+            }
             r => r,
         })
     });

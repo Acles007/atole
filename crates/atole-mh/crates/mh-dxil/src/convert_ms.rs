@@ -12,9 +12,9 @@ use crate::ir::{
     add_group_offset, alignment, attr_group, call_post_dominates, collect_payload_fields,
     comp_type_name, disassemble_dxbc_to_ll, drop_unused_decls, emit_non_finite_check,
     emit_sanitize_single, ensure_decl, ensure_type, entry_fn_name, entry_info_of,
-    format_gep_indices, gcd, hlsl_type, interp_name, is_compressible_attr, is_integer_literal,
+    format_gep_indices, hlsl_type, interp_name, is_compressible_attr, is_integer_literal,
     is_system_generated_ps_input, kept_outputs, label_of, lower_native16, md_items, md_ref,
-    parse_int, parse_ps_inputs, parse_sig_elements, plan_layout, plan_layout_packed, row_bytes,
+    parse_int, parse_ps_inputs, parse_sig_elements, plan_layout, plan_layout_packed,
     shader_kind_of, strip_debug_info,
     IrModule, PayloadField, SigElem, AS_DISPATCH_ARGS_OFFSET, AS_MAX_PAYLOAD_BYTES,
     AS_PAYLOAD_POOL_OFFSET, AS_WORKLIST_OFFSET, DRAW_ARGS, EMU_SPACE, INDIRECT_COUNT_OFFSET,
@@ -328,6 +328,110 @@ fn has_leftover_ms_op(code: &str) -> bool {
         || code.contains("@dx.op.emitIndices")
         || code.contains("@dx.op.storeVertexOutput")
         || code.contains("@dx.op.getMeshPayload")
+}
+
+/// Emits overflow-safe linear group index reconstruction for CS:
+/// `g = ((gz*dimy + gy)*dimx + gx)`, clamped to `max_groups`, plus
+/// `%emu.ok = g < max_groups`. Intermediates are clamped after each
+/// add/multiply so hostile indirect dispatch dimensions cannot wrap `g`
+/// into a valid-looking in-range group (which would corrupt another group's
+/// draw args/indices).
+fn emit_group_index_saturating(out: &mut Vec<String>, max_groups: i64) {
+    for (dst, src) in [
+        ("gx2", "%emu.gx"),
+        ("gy2", "%emu.gy"),
+        ("gz2", "%emu.gz"),
+        ("dx2", "%emu.dimx"),
+        ("dy2", "%emu.dimy"),
+    ] {
+        out.push(format!(
+            "  %emu.{dst}c = icmp ult i32 {src}, {max_groups}"
+        ));
+        out.push(format!(
+            "  %emu.{dst} = select i1 %emu.{dst}c, i32 {src}, i32 {max_groups}"
+        ));
+    }
+    if max_groups <= 65535 {
+        // cap <= 65535: cap*cap + cap fits in u32 without wrapping.
+        out.push("  %emu.l0 = mul i32 %emu.gz2, %emu.dy2".into());
+        out.push("  %emu.l1a = add i32 %emu.l0, %emu.gy2".into());
+        out.push(format!("  %emu.l1c = icmp ult i32 %emu.l1a, {max_groups}"));
+        out.push(format!(
+            "  %emu.l1 = select i1 %emu.l1c, i32 %emu.l1a, i32 {max_groups}"
+        ));
+        out.push("  %emu.l2a = mul i32 %emu.l1, %emu.dx2".into());
+        out.push("  %emu.l2b = add i32 %emu.l2a, %emu.gx2".into());
+        out.push(format!("  %emu.gc = icmp ult i32 %emu.l2b, {max_groups}"));
+        out.push(format!(
+            "  %emu.g = select i1 %emu.gc, i32 %emu.l2b, i32 {max_groups}"
+        ));
+        out.push(format!("  %emu.ok = icmp ult i32 %emu.g, {max_groups}"));
+    } else {
+        out.push("  %emu.gz64 = zext i32 %emu.gz2 to i64".into());
+        out.push("  %emu.dy64 = zext i32 %emu.dy2 to i64".into());
+        out.push("  %emu.l0 = mul i64 %emu.gz64, %emu.dy64".into());
+        out.push("  %emu.gy64 = zext i32 %emu.gy2 to i64".into());
+        out.push("  %emu.l1a = add i64 %emu.l0, %emu.gy64".into());
+        out.push(format!("  %emu.l1c = icmp ult i64 %emu.l1a, {max_groups}"));
+        out.push(format!(
+            "  %emu.l1 = select i1 %emu.l1c, i64 %emu.l1a, i64 {max_groups}"
+        ));
+        out.push("  %emu.dx64 = zext i32 %emu.dx2 to i64".into());
+        out.push("  %emu.l2a = mul i64 %emu.l1, %emu.dx64".into());
+        out.push("  %emu.gx64 = zext i32 %emu.gx2 to i64".into());
+        out.push("  %emu.l2b = add i64 %emu.l2a, %emu.gx64".into());
+        out.push(format!("  %emu.gc = icmp ult i64 %emu.l2b, {max_groups}"));
+        out.push(format!(
+            "  %emu.g64 = select i1 %emu.gc, i64 %emu.l2b, i64 {max_groups}"
+        ));
+        out.push("  %emu.g = trunc i64 %emu.g64 to i32".into());
+        out.push(format!("  %emu.ok = icmp ult i64 %emu.l2b, {max_groups}"));
+    }
+}
+
+/// Saturating `min(dimx*dimy*dimz, max_groups)` into `%emu.cn3` (u32),
+/// using i64 intermediates clamped after every multiply. Used for the
+/// indirect draw count and the fixed draw-args count.
+fn emit_clamped_group_count(out: &mut Vec<String>, max_groups: i64) {
+    out.push(format!("  %emu.cdxc = icmp ult i32 %emu.dimx, {max_groups}"));
+    out.push(format!(
+        "  %emu.cdx = select i1 %emu.cdxc, i32 %emu.dimx, i32 {max_groups}"
+    ));
+    out.push(format!("  %emu.cdyc = icmp ult i32 %emu.dimy, {max_groups}"));
+    out.push(format!(
+        "  %emu.cdy = select i1 %emu.cdyc, i32 %emu.dimy, i32 {max_groups}"
+    ));
+    out.push(format!("  %emu.cdzc = icmp ult i32 %emu.dimz, {max_groups}"));
+    out.push(format!(
+        "  %emu.cdz = select i1 %emu.cdzc, i32 %emu.dimz, i32 {max_groups}"
+    ));
+    if max_groups <= 65535 {
+        out.push("  %emu.cn0 = mul i32 %emu.cdx, %emu.cdy".into());
+        out.push(format!("  %emu.cn0c = icmp ult i32 %emu.cn0, {max_groups}"));
+        out.push(format!(
+            "  %emu.cn0m = select i1 %emu.cn0c, i32 %emu.cn0, i32 {max_groups}"
+        ));
+        out.push("  %emu.cn1 = mul i32 %emu.cn0m, %emu.cdz".into());
+        out.push(format!("  %emu.cn1c = icmp ult i32 %emu.cn1, {max_groups}"));
+        out.push(format!(
+            "  %emu.cn3 = select i1 %emu.cn1c, i32 %emu.cn1, i32 {max_groups}"
+        ));
+    } else {
+        out.push("  %emu.cdx64 = zext i32 %emu.cdx to i64".into());
+        out.push("  %emu.cdy64 = zext i32 %emu.cdy to i64".into());
+        out.push("  %emu.cdz64 = zext i32 %emu.cdz to i64".into());
+        out.push("  %emu.cn0 = mul i64 %emu.cdx64, %emu.cdy64".into());
+        out.push(format!("  %emu.cn0c = icmp ult i64 %emu.cn0, {max_groups}"));
+        out.push(format!(
+            "  %emu.cn0m = select i1 %emu.cn0c, i64 %emu.cn0, i64 {max_groups}"
+        ));
+        out.push("  %emu.cn1 = mul i64 %emu.cn0m, %emu.cdz64".into());
+        out.push(format!("  %emu.cn1c = icmp ult i64 %emu.cn1, {max_groups}"));
+        out.push(format!(
+            "  %emu.cn2 = select i1 %emu.cn1c, i64 %emu.cn1, i64 {max_groups}"
+        ));
+        out.push("  %emu.cn3 = trunc i64 %emu.cn2 to i32".into());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +751,32 @@ pub fn convert_ms(
     } else {
         (BTreeMap::new(), 0)
     };
+    if !opts.index_only {
+        // `gen_vs` rejects array signature elements (rows > 1 or multiple
+        // semantic indices); reject them during conversion as well so the
+        // FALLBACK variant fails consistently instead of producing a CS whose
+        // byte layout is never readable by the generated VS.
+        for e in kept_outputs(&outputs, ps_inputs) {
+            if e.rows != 1 || e.sem_idx.len() != 1 {
+                return Err(DxilError::Unsupported(format!(
+                    "array signature element {} unsupported",
+                    e.name
+                )));
+            }
+        }
+        if let Some(psi) = ps_inputs {
+            for e in psi {
+                if !is_system_generated_ps_input(&e.name)
+                    && (e.rows != 1 || e.sem_idx.len() != 1)
+                {
+                    return Err(DxilError::Unsupported(format!(
+                        "array signature element {} unsupported",
+                        e.name
+                    )));
+                }
+            }
+        }
+    }
 
     let mut ms_payload_bytes = opts.as_payload_bytes as i64;
     if opts.has_as && ms_payload_bytes == 0 && st.len() >= 5 {
@@ -749,6 +879,11 @@ pub fn convert_ms(
         &format!("!{{!\"cs\", i32 {}, i32 {}}}", sk.major, sk.minor),
     )?;
     let mut out_flags = flags | 0x10;
+    if max_groups > 65535 {
+        // The overflow-safe group/count reconstruction uses i64 intermediates
+        // when the clamped cap itself would overflow u32 products.
+        out_flags |= 0x10_0000;
+    }
     if opts.compacted {
         out_flags |= 0x8_0000;
     }
@@ -1045,16 +1180,44 @@ pub fn convert_ms(
             let Some(&base_off) = layout.get(&ps.sig_id) else {
                 continue;
             };
+            if elem.rows != 1 || elem.sem_idx.len() != 1 {
+                return Err(DxilError::Unsupported(format!(
+                    "array signature element {} unsupported",
+                    elem.name
+                )));
+            }
+            if !is_integer_literal(&ps.row) || ps.row.parse::<i64>().unwrap_or(0) != 0 {
+                return Err(DxilError::Unsupported(format!(
+                    "storeVertexOutput row index {} unsupported for single-row element {}",
+                    ps.row, elem.name
+                )));
+            }
             let is_pos = elem.name.eq_ignore_ascii_case("SV_POSITION");
             let compressible = packed_attr_active && is_compressible_attr(elem);
-            let rb = row_bytes(elem);
+            // Out-of-range vertex indices must be dropped: DXC emits
+            // `verts[gtid]` without a bounds check even when `nthreads >
+            // max_verts`. Writing `%emu.vb + vi*vertex_bytes` for vi >=
+            // max_verts would spill into the next group's vertex scratch
+            // (or beyond TRASH for invalid groups) and corrupt live vertices.
+            let vi_in = next_tmp(counter);
+            out.push(format!(
+                "  {vi_in} = icmp ult i32 {}, {max_verts}",
+                ps.vi
+            ));
+            let vi_ok = next_tmp(counter);
+            out.push(format!("  {vi_ok} = and i1 %emu.ok, {vi_in}"));
             let t1 = next_tmp(counter);
             out.push(format!("  {t1} = mul i32 {}, {vertex_bytes}", ps.vi));
+            let raw_base = next_tmp(counter);
+            out.push(format!("  {raw_base} = add i32 %emu.vb, {t1}"));
+            let safe_base = next_tmp(counter);
+            out.push(format!(
+                "  {safe_base} = select i1 {vi_ok}, i32 {raw_base}, i32 {TRASH}"
+            ));
             if compressible {
                 // Tier-1 packed scratch: store this attribute as f16 components
                 // (`rows == 1`, `cols * 2` bytes, 2-byte aligned).
-                let base_addr = next_tmp(counter);
-                out.push(format!("  {base_addr} = add i32 %emu.vb, {t1}"));
+                let base_addr = safe_base;
                 for (&c, (ty, val)) in &ps.comps {
                     let raw_f32 = match ty.as_str() {
                         "f32" => val.clone(),
@@ -1107,17 +1270,8 @@ pub fn convert_ms(
                 }
                 continue;
             }
-            let mut dyn_parts = vec![t1];
-            let mut cnst = base_off;
-            let mut row_align = vertex_bytes;
-            if is_integer_literal(&ps.row) {
-                cnst += ps.row.parse::<i64>().unwrap_or(0) * rb;
-            } else {
-                let t2 = next_tmp(counter);
-                out.push(format!("  {t2} = mul i32 {}, {rb}", ps.row));
-                dyn_parts.push(t2);
-                row_align = gcd(vertex_bytes, rb);
-            }
+            let cnst = base_off;
+            let row_align = vertex_bytes;
 
             let mut joint_vals: BTreeMap<i64, String> = BTreeMap::new();
             if is_pos && opts.sanitize_nan {
@@ -1144,12 +1298,53 @@ pub fn convert_ms(
                             bad = n;
                         }
                     }
+                    // Sticky per-vertex flag: once any SV_Position component
+                    // of vertex `vi` is non-finite, every later position store
+                    // for the same vertex (including missing components of a
+                    // partial run) is forced to 0.0f, preventing a split store
+                    // from leaving (0,0,*,w!=0) or a parasitic centre vertex.
+                    let prev = next_tmp(counter);
+                    out.push(format!("  {prev} = load i32, i32* %emu.posbadvi, align 4"));
+                    let same_c = next_tmp(counter);
+                    out.push(format!("  {same_c} = icmp eq i32 {prev}, {}", ps.vi));
+                    let same = next_tmp(counter);
+                    out.push(format!("  {same} = and i1 {same_c}, {vi_in}"));
+                    let any_bad = next_tmp(counter);
+                    out.push(format!("  {any_bad} = or i1 {same}, {bad}"));
+                    let mark = next_tmp(counter);
+                    out.push(format!(
+                        "  {mark} = select i1 {bad}, i32 {}, i32 {prev}",
+                        ps.vi
+                    ));
+                    out.push(format!(
+                        "  store i32 {mark}, i32* %emu.posbadvi, align 4"
+                    ));
                     for &(c, val) in &f32_vals {
                         let s = next_tmp(counter);
                         out.push(format!(
-                            "  {s} = select i1 {bad}, float 0.000000e+00, float {val}"
+                            "  {s} = select i1 {any_bad}, float 0.000000e+00, float {val}"
                         ));
                         joint_vals.insert(c, s);
+                    }
+                    for c in 0..4i64 {
+                        if ps.comps.contains_key(&c) {
+                            continue;
+                        }
+                        let moff = base_off + 4 * c;
+                        let mbase = if moff != 0 {
+                            let a = next_tmp(counter);
+                            out.push(format!("  {a} = add i32 {safe_base}, {moff}"));
+                            a
+                        } else {
+                            safe_base.clone()
+                        };
+                        let maddr = next_tmp(counter);
+                        out.push(format!(
+                            "  {maddr} = select i1 {any_bad}, i32 {mbase}, i32 {TRASH}"
+                        ));
+                        out.push(format!(
+                            "  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %emu.uav, i32 {maddr}, i32 undef, float 0.000000e+00, float undef, float undef, float undef, i8 1, i32 4)"
+                        ));
                     }
                     *nan_sanitized = true;
                 }
@@ -1220,12 +1415,7 @@ pub fn convert_ms(
                 }
                 let vt = if st == "f32" { "float" } else { "i32" };
                 let boff = cnst + run[0] * 4;
-                let mut cur_addr = "%emu.vb".to_string();
-                for d in &dyn_parts {
-                    let t = next_tmp(counter);
-                    out.push(format!("  {t} = add i32 {cur_addr}, {d}"));
-                    cur_addr = t;
-                }
+                let mut cur_addr = safe_base.clone();
                 if boff != 0 {
                     let t = next_tmp(counter);
                     out.push(format!("  {t} = add i32 {cur_addr}, {boff}"));
@@ -1278,6 +1468,12 @@ pub fn convert_ms(
             }
             out.push(orig_ln.clone());
             out.push("  %emu.primbound = alloca i32, align 4".into());
+            if !opts.index_only {
+                // Per-invocation record of the last vertex index whose
+                // SV_Position had a non-finite component (-1 = none).
+                out.push("  %emu.posbadvi = alloca i32, align 4".into());
+                out.push("  store i32 -1, i32* %emu.posbadvi, align 4".into());
+            }
             if legacy_handles {
                 out.push(format!(
                     "  %emu.uav = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 {uav_id}, i32 0, i1 false)"
@@ -1333,11 +1529,7 @@ pub fn convert_ms(
                 out.push("  %emu.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)".into());
                 out.push("  %emu.gy = call i32 @dx.op.groupId.i32(i32 94, i32 1)".into());
                 out.push("  %emu.gz = call i32 @dx.op.groupId.i32(i32 94, i32 2)".into());
-                out.push("  %emu.l0 = mul i32 %emu.gz, %emu.dimy".into());
-                out.push("  %emu.l1 = add i32 %emu.l0, %emu.gy".into());
-                out.push("  %emu.l2 = mul i32 %emu.l1, %emu.dimx".into());
-                out.push("  %emu.g = add i32 %emu.l2, %emu.gx".into());
-                out.push(format!("  %emu.ok = icmp ult i32 %emu.g, {max_groups}"));
+                emit_group_index_saturating(&mut out, max_groups);
             }
             out.push(format!("  %emu.ib0 = mul i32 %emu.g, {idx_bytes}"));
             out.push(format!(
@@ -1389,14 +1581,9 @@ pub fn convert_ms(
                 out.push("  %emu.ig0 = icmp eq i32 %emu.g, 0".into());
                 out.push("  br i1 %emu.ig0, label %emu.cw, label %emu.cc".into());
                 out.push("emu.cw:".into());
-                out.push("  %emu.n0 = mul i32 %emu.dimx, %emu.dimy".into());
-                out.push("  %emu.n1 = mul i32 %emu.n0, %emu.dimz".into());
-                out.push(format!("  %emu.n2 = icmp ult i32 %emu.n1, {max_groups}"));
+                emit_clamped_group_count(&mut out, max_groups);
                 out.push(format!(
-                    "  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 {max_groups}"
-                ));
-                out.push(format!(
-                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {INDIRECT_COUNT_OFFSET}, i32 undef, i32 %emu.n3, i32 undef, i32 undef, i32 undef, i8 1, i32 4)"
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {INDIRECT_COUNT_OFFSET}, i32 undef, i32 %emu.cn3, i32 undef, i32 undef, i32 undef, i8 1, i32 4)"
                 ));
                 out.push("  br label %emu.cc".into());
                 out.push("emu.cc:".into());
@@ -1444,14 +1631,9 @@ pub fn convert_ms(
             out.push("  %emu.w = icmp eq i32 %emu.w0, 0".into());
             out.push("  br i1 %emu.w, label %emu.wr, label %emu.cont".into());
             out.push("emu.wr:".into());
-            out.push("  %emu.n0 = mul i32 %emu.dimx, %emu.dimy".into());
-            out.push("  %emu.n1 = mul i32 %emu.n0, %emu.dimz".into());
-            out.push(format!("  %emu.n2 = icmp ult i32 %emu.n1, {max_groups}"));
+            emit_clamped_group_count(&mut out, max_groups);
             out.push(format!(
-                "  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 {max_groups}"
-            ));
-            out.push(format!(
-                "  %emu.ic = mul i32 %emu.n3, {}",
+                "  %emu.ic = mul i32 %emu.cn3, {}",
                 max_prims * verts_per_prim
             ));
             out.push(format!(
@@ -1749,6 +1931,23 @@ pub fn convert_ms(
             out.push(format!(
                 "  {bound} = load i32, i32* %emu.primbound, align 4"
             ));
+            // Indices are group-local (`gv = g * max_verts`). Reject vertex
+            // values >= max_verts so a primitive can never reference another
+            // group's (or an unwritten) scratch vertex slot; an invalid index
+            // collapses the whole primitive to the degenerate first vertex.
+            let vok0 = next_tmp(&mut counter);
+            out.push(format!(
+                "  {vok0} = icmp ult i32 {v0}, {max_verts}"
+            ));
+            let mut vok_all = vok0;
+            let vertex_vals: &[&str] = if is_line { &[&v1] } else { &[&v1, &v2] };
+            for v in vertex_vals {
+                let vok = next_tmp(&mut counter);
+                out.push(format!("  {vok} = icmp ult i32 {v}, {max_verts}"));
+                let all = next_tmp(&mut counter);
+                out.push(format!("  {all} = and i1 {vok_all}, {vok}"));
+                vok_all = all;
+            }
             if opts.compacted {
                 let lane_max = next_tmp(&mut counter);
                 out.push(format!(
@@ -1791,12 +1990,38 @@ pub fn convert_ms(
                 out.push(format!(
                     "  {old_raw} = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 0, i32 %emu.aa, i32 undef, i32 undef, i32 {inc})"
                 ));
+                // Clamp the shared IndexCountPerInstance counter to the
+                // group's index capacity. Without this, duplicate/unbounded
+                // emitIndices calls (e.g. DXC lowering multiple writes of the
+                // same primitive) grow the draw count past max_prims*3 while
+                // slots >= max_prims were redirected to TRASH, so DrawIndexed
+                // would consume unwritten indices. Min is atomic, so the
+                // final memory operation from any racing wave leaves the
+                // counter <= max_prims*3 and the dense prefix intact.
+                let limit = max_prims * 3;
+                let new_cnt = next_tmp(&mut counter);
+                out.push(format!("  {new_cnt} = add i32 {old_raw}, {inc}"));
+                let ovf = next_tmp(&mut counter);
+                out.push(format!("  {ovf} = icmp ugt i32 {new_cnt}, {limit}"));
+                compact_emit_seq += 1;
+                let clamp_lbl = format!("emu.ek{compact_emit_seq}");
+                let lead_done_lbl = format!("emu.ed{compact_emit_seq}");
+                out.push(format!(
+                    "  br i1 {ovf}, label %{clamp_lbl}, label %{lead_done_lbl}"
+                ));
+                out.push(format!("{clamp_lbl}:"));
+                let _clamped = next_tmp(&mut counter);
+                out.push(format!(
+                    "  {_clamped} = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 6, i32 %emu.aa, i32 undef, i32 undef, i32 {limit})"
+                ));
+                out.push(format!("  br label %{lead_done_lbl}"));
+                out.push(format!("{lead_done_lbl}:"));
                 out.push(format!("  br label %{after_lbl}"));
                 out.push(format!("{after_lbl}:"));
                 let old = next_tmp(&mut counter);
                 protected_phi_lines.insert(out.len());
                 out.push(format!(
-                    "  {old} = phi i32 [ {old_raw}, %{lead_lbl} ], [ 0, {cur_block} ]"
+                    "  {old} = phi i32 [ {old_raw}, %{lead_done_lbl} ], [ 0, {cur_block} ]"
                 ));
                 let base_idx = next_tmp(&mut counter);
                 out.push(format!("  {base_idx} = udiv i32 {old}, 3"));
@@ -1821,8 +2046,12 @@ pub fn convert_ms(
                 ));
                 let mut gvs = Vec::with_capacity(3);
                 for v in [&v0, &v1, &v2] {
+                    let sum = next_tmp(&mut counter);
+                    out.push(format!("  {sum} = add i32 {v}, %emu.gv"));
                     let g = next_tmp(&mut counter);
-                    out.push(format!("  {g} = add i32 {v}, %emu.gv"));
+                    out.push(format!(
+                        "  {g} = select i1 {vok_all}, i32 {sum}, i32 %emu.gv"
+                    ));
                     gvs.push(g);
                 }
                 if opts.index_size == 2 {
@@ -1863,10 +2092,18 @@ pub fn convert_ms(
                 out.push(format!(
                     "  {addr} = select i1 {okc}, i32 {a}, i32 {TRASH}"
                 ));
+                let g0s = next_tmp(&mut counter);
+                let g1s = next_tmp(&mut counter);
+                out.push(format!("  {g0s} = add i32 {v0}, %emu.gv"));
+                out.push(format!("  {g1s} = add i32 {v1}, %emu.gv"));
                 let g0 = next_tmp(&mut counter);
                 let g1 = next_tmp(&mut counter);
-                out.push(format!("  {g0} = add i32 {v0}, %emu.gv"));
-                out.push(format!("  {g1} = add i32 {v1}, %emu.gv"));
+                out.push(format!(
+                    "  {g0} = select i1 {vok_all}, i32 {g0s}, i32 %emu.gv"
+                ));
+                out.push(format!(
+                    "  {g1} = select i1 {vok_all}, i32 {g1s}, i32 %emu.gv"
+                ));
                 out.push(format!(
                     "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 {g0}, i32 {g1}, i32 undef, i32 undef, i8 3, i32 4)"
                 ));
@@ -1890,8 +2127,12 @@ pub fn convert_ms(
             ));
             let mut gvs = Vec::with_capacity(3);
             for v in [&v0, &v1, &v2] {
+                let sum = next_tmp(&mut counter);
+                out.push(format!("  {sum} = add i32 {v}, %emu.gv"));
                 let g = next_tmp(&mut counter);
-                out.push(format!("  {g} = add i32 {v}, %emu.gv"));
+                out.push(format!(
+                    "  {g} = select i1 {vok_all}, i32 {sum}, i32 %emu.gv"
+                ));
                 gvs.push(g);
             }
             if use_r16 {
@@ -2185,9 +2426,10 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
     let flush_vs = |out: &mut Vec<String>,
                     pending: &mut Vec<ParsedStoreVo>,
                     counter: &mut i32,
-                    nan_sanitized: &mut bool| {
+                    nan_sanitized: &mut bool|
+     -> Result<(), DxilError> {
         if pending.is_empty() {
-            return;
+            return Ok(());
         }
         let mut sanitized: BTreeMap<(i64, usize), String> = BTreeMap::new();
         if sanitize_nan {
@@ -2208,6 +2450,13 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
                     let idxs: Vec<usize> = (0..pending.len())
                         .filter(|&k| pending[k].ty == "f32" && pending[k].sig_id == sid)
                         .collect();
+                    let pos_cols: BTreeSet<i64> =
+                        idxs.iter().map(|&k| pending[k].col).collect();
+                    if idxs.len() != 4 || pos_cols != (0..4).collect() {
+                        return Err(DxilError::Unsupported(
+                            "partial SV_Position store in VS mode unsupported".into(),
+                        ));
+                    }
                     let mut bad = String::new();
                     for &k in &idxs {
                         let nf = emit_non_finite_check(out, "t", counter, &pending[k].val);
@@ -2247,6 +2496,7 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
                 ps.ty, ps.sig_id, ps.row, ps.col, ps.vty
             ));
         }
+        Ok(())
     };
 
     for orig_ln in &m.lines {
@@ -2284,15 +2534,26 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
             );
             out.push("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0".into());
             out.push("  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1".into());
+            // CBV offset carries `[ox,oy,oz,nx]`: dword 3 (`nx`) is >= 1 on
+            // direct DispatchMesh (upload slot) and 0 on ExecuteIndirect
+            // (engine binds zero CBV/root constants). Never probe `%emu.args`
+            // at offset 16 here: on indirect it aliases the next 12-byte
+            // argument record (or garbage past a single record).
+            for line in offset_res.lines.lines() {
+                out.push(line.to_string());
+            }
+            out.push("  %emu.od3 = extractvalue %dx.types.CBufRet.i32 %emu.o, 3".into());
+            out.push("  %emu.hasm = icmp ne i32 %emu.od3, 0".into());
+            out.push("  br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv".into());
+            // Fast 32-bit magic division path (direct DispatchMesh, exact for 0..=65535).
+            // The dims payload at `%emu.args` only holds `[nx,ny,nz,0,magic_x,magic_y,...]`
+            // on direct uploads, so the magic load belongs inside this branch.
+            out.push("emu.fdiv:".into());
             out.push(
                 "  %emu.dm = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 16, i32 undef, i8 3, i32 4)".into(),
             );
             out.push("  %emu.px = extractvalue %dx.types.ResRet.i32 %emu.dm, 0".into());
             out.push("  %emu.py = extractvalue %dx.types.ResRet.i32 %emu.dm, 1".into());
-            out.push("  %emu.hasm = icmp ne i32 %emu.px, 0".into());
-            out.push("  br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv".into());
-            // Fast 32-bit magic division path (direct DispatchMesh, exact for 0..=65535).
-            out.push("emu.fdiv:".into());
             out.push("  %emu.mx = and i32 %emu.px, 1048575".into());
             out.push("  %emu.sx = lshr i32 %emu.px, 20".into());
             out.push("  %emu.gx0 = mul i32 %emu.g, %emu.mx".into());
@@ -2317,9 +2578,6 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
             out.push("  %emu.cx = phi i32 [ %emu.cxf, %emu.fdiv ], [ %emu.cxs, %emu.sdiv ]".into());
             out.push("  %emu.cy = phi i32 [ %emu.cyf, %emu.fdiv ], [ %emu.cys, %emu.sdiv ]".into());
             out.push("  %emu.cz = phi i32 [ %emu.czf, %emu.fdiv ], [ %emu.czs, %emu.sdiv ]".into());
-            for line in offset_res.lines.lines() {
-                out.push(line.to_string());
-            }
             out.push("  %emu.gx = add i32 %emu.cx, %emu.ox".into());
             out.push("  %emu.gy = add i32 %emu.cy, %emu.oy".into());
             out.push("  %emu.gz = add i32 %emu.cz, %emu.oz".into());
@@ -2328,7 +2586,7 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
             continue;
         }
         if in_main && orig_ln.starts_with('}') {
-            flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized);
+            flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized)?;
             in_main = false;
             out.push(orig_ln.clone());
             continue;
@@ -2345,7 +2603,7 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
             || trimmed.starts_with("ret")
             || trimmed.starts_with("unreachable")
         {
-            flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized);
+            flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized)?;
         }
         let code = if orig_ln.contains("@dx.op.") {
             orig_ln.split(';').next().unwrap_or(orig_ln).trim_end()
@@ -2400,7 +2658,7 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
         out.push(orig_ln.clone());
     }
     if in_main {
-        flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized);
+        flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized)?;
     }
     // Redirect any original phis referencing entry block `%0` to `%emu.djoin`
     // (skipping `%emu.djoin`'s own 3 phis).
@@ -3322,6 +3580,183 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
     }
 
     #[test]
+    fn store_po_parser_uses_last_argument_as_primitive_index() {
+        // Real DXC form: StorePrimitiveOutput(outputSigId, rowIndex,
+        // colIndex, value, primitiveIndex).
+        let po = parse_store_po(
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)",
+        )
+        .expect("parse storePrimitiveOutput");
+        assert_eq!(po.sig_id, 0);
+        assert_eq!(po.row, "0");
+        assert_eq!(po.col, 0);
+        assert_eq!(po.ty, "i32");
+        assert_eq!(po.vty, "i32");
+        assert_eq!(po.val, "%c");
+        assert_eq!(po.pi, "%pidx");
+        // A dynamic row is parsed but rejected as an unsupported store form.
+        let dynamic_row = parse_store_po(
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 %row, i8 0, i32 %c, i32 %pidx)",
+        )
+        .expect("parse dynamic-row form");
+        assert_eq!(dynamic_row.row, "%row");
+        assert_eq!(dynamic_row.pi, "%pidx");
+    }
+
+    const MS_CULL_DYN: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %gid = call i32 @dx.op.groupId.i32(i32 94, i32 0)\n\
+  %pidx = and i32 %tid, 3\n\
+  %c = and i32 %gid, 1\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 4, i32 4)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 %pidx, i32 0, i32 1, i32 2)\n\
+  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare i32 @dx.op.groupId.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, !11}\n\
+!7 = !{!8}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!11 = !{!12}\n\
+!12 = !{i32 0, !\"SV_CullPrimitive\", i8 1, i8 30, !9, i8 1, i32 1, i8 1, i32 -1, i8 -1, !10}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 4, i32 4, i32 2, i32 0}\n\
+!15 = !{i32 32, i32 1, i32 1}\n";
+
+    #[test]
+    fn cull_dynamic_primitive_index_and_init_barrier_order() {
+        let res = convert_ms(MS_CULL_DYN, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        // Flag write uses the dynamic primitive index (clamped) and value.
+        assert!(res.ll.contains("icmp ult i32 %pidx, 4"));
+        assert!(res.ll.contains("= select i1 %emu.t"), "clamped index select");
+        assert!(res.ll.contains("store i32 %c, i32 addrspace(3)*"));
+        assert!(!res.ll.contains("storePrimitiveOutput"));
+        assert!(res
+            .ll
+            .contains("@emu.cullflags = external addrspace(3) global [5 x i32], align 4"));
+
+        let ll = &res.ll;
+        let lines: Vec<&str> = ll.lines().collect();
+        let pos = |needle: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let init_zero = pos("store i32 0, i32 addrspace(3)* %emu.cfi0g");
+        let first_barrier = pos("call void @dx.op.barrier(i32 80, i32 11)");
+        let cont = pos("emu.cont:");
+        let epi = pos("emu.cf_epi:");
+        let last_barrier = lines
+            .iter()
+            .rposition(|l| l.contains("call void @dx.op.barrier(i32 80, i32 11)"))
+            .expect("epilogue barrier");
+        let epi_load = lines
+            .iter()
+            .enumerate()
+            .skip(epi)
+            .find(|(_, l)| l.contains("load i32, i32 addrspace(3)*"))
+            .map(|(i, _)| i)
+            .expect("epilogue flag load");
+        let epi_store = lines
+            .iter()
+            .enumerate()
+            .skip(epi)
+            .rev()
+            .find(|(_, l)| l.contains("rawBufferStore.i32") && l.contains("%emu.gv"))
+            .map(|(i, _)| i)
+            .expect("epilogue degenerate store");
+        assert!(init_zero < first_barrier, "flags zeroed before barrier");
+        assert!(first_barrier < cont, "entry barrier before body");
+        assert!(cont < epi);
+        assert!(epi < last_barrier, "epilogue barrier before flag read");
+        assert!(last_barrier < epi_load);
+        assert!(epi_load < epi_store);
+
+        // A dynamic row is still an Unsupported store form.
+        let bad_row = MS_CULL_DYN.replace(
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)",
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 %tid, i8 0, i32 %c, i32 %pidx)",
+        );
+        assert!(matches!(
+            convert_ms(&bad_row, None, &ConvertMsOptions::fallback(false, 0)),
+            Err(DxilError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn cull_epilogue_runs_on_every_return_path() {
+        let multi_ret = MS_CULL_DYN
+            .replace(
+                "%c = and i32 %gid, 1\n",
+                "%c = and i32 %gid, 1\n%z = icmp eq i32 %gid, 0\nbr i1 %z, label %early, label %late\nearly:\n",
+            )
+            .replace(
+                "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)\nret void\n}\n",
+                "ret void\nlate:\ncall void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)\ncall void @dx.op.emitIndices(i32 169, i32 %pidx, i32 0, i32 1, i32 2)\nret void\n}\n",
+            );
+        let res = convert_ms(&multi_ret, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert_eq!(res.ll.matches("br label %emu.cf_epi").count(), 2);
+        assert_eq!(res.ll.matches("ret void").count(), 1);
+        assert!(res.ll.contains("emu.cf_epi:"));
+        assert!(res.ll.contains("load i32, i32 addrspace(3)*"));
+    }
+
+    #[test]
+    fn emit_indices_line_and_r16_direct_are_bounded() {
+        // Line topology (FALLBACK only) with dynamic primitive index/count.
+        let line_src = MS_LINE
+            .replace(
+                "call void @dx.op.setMeshOutputCounts(i32 168, i32 8, i32 12)\n",
+                "%p = and i32 %tid, 7\ncall void @dx.op.setMeshOutputCounts(i32 168, i32 8, i32 %p)\n",
+            )
+            .replace(
+                "call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 0)",
+                "call void @dx.op.emitIndices(i32 169, i32 %tid, i32 0, i32 1, i32 0)",
+            );
+        let line = convert_ms(&line_src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(line.meta.is_line);
+        assert!(line.ll.contains("icmp ult i32 %tid, 12"));
+        assert!(line.ll.contains("store i32 %p, i32* %emu.primbound, align 4"));
+        assert!(line.ll.contains("= load i32, i32* %emu.primbound, align 4"));
+        assert!(line
+            .ll
+            .lines()
+            .any(|l| l.contains("icmp ult i32 %tid, %emu.t")));
+        assert!(line.ll.contains("= select i1 %emu.t"));
+        // Line index stores still use the 2-component mask/stride.
+        assert!(line.ll.contains("i8 3, i32 4"));
+
+        // Triangle FAST R16 direct with dynamic primitive index/count.
+        let tri = convert_ms(MS_TRI_DYN_COUNTS, None, &ConvertMsOptions::fast_r16_direct(false))
+            .unwrap();
+        assert!(tri.meta.index_size == 2 && !tri.meta.compacted);
+        assert!(tri.ll.contains("icmp ult i32 %tid, 126"));
+        assert!(tri
+            .ll
+            .lines()
+            .any(|l| l.contains("icmp ult i32 %tid, %emu.t")));
+        assert!(tri.ll.contains("rawBufferStore.i16"));
+        assert!(tri.ll.contains("trunc i32"));
+    }
+
+    #[test]
     fn converts_all_ms_variants() {
         // FALLBACK (triangle, sanitized)
         let fb = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
@@ -3705,5 +4140,456 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
         let line = convert_ms(MS_LINE, None, &line_opts).unwrap();
         assert!(line.meta.is_line);
         assert!(!line.meta.packed_attr);
+    }
+
+    /// Mutates the MS_TRI fixture so the converted VS outputs depend on all
+    /// three group-id components and thread id, keeping the whole prologue
+    /// (division paths + offset CBV load) live through `dce_vs_main`.
+    fn with_live_vs_prologue(src: &str) -> String {
+        src.replace(
+            "call void @dx.op.setMeshOutputCounts",
+            "  %gid0 = call i32 @dx.op.groupId.i32(i32 94, i32 0)\n  %gid1 = call i32 @dx.op.groupId.i32(i32 94, i32 1)\n  %gid2 = call i32 @dx.op.groupId.i32(i32 94, i32 2)\n  %gf0 = sitofp i32 %gid0 to float\n  %gf1 = sitofp i32 %gid1 to float\n  %gf2 = sitofp i32 %gid2 to float\n  %tf = sitofp i32 %tid to float\n  call void @dx.op.setMeshOutputCounts",
+        )
+        .replace("i8 0, float 1.0, i32 %tid", "i8 0, float %gf0, i32 %tid")
+        .replace("i8 1, float 2.0, i32 %tid", "i8 1, float %gf1, i32 %tid")
+        .replace("i8 2, float 3.0, i32 %tid", "i8 2, float %gf2, i32 %tid")
+        .replace("i8 3, float 1.0, i32 %tid", "i8 3, float %tf, i32 %tid")
+        .replace(
+            "declare i32 @dx.op.threadIdInGroup.i32(i32, i32)",
+            "declare i32 @dx.op.groupId.i32(i32, i32)\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)",
+        )
+    }
+
+    #[test]
+    fn fast_vs_uses_cbv_offset_marker_and_safe_division_paths() {
+        let src = with_live_vs_prologue(MS_TRI);
+        let res = convert_ms_to_vs(&src, false).unwrap();
+        let ll = &res.ll;
+        let lines: Vec<&str> = ll.lines().collect();
+        let find = |needle: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing `{needle}` in VS:\n{ll}"))
+        };
+        let o_load = find("call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59");
+        let od3 = find("= extractvalue %dx.types.CBufRet.i32 %emu.o, 3");
+        let hasm = find("%emu.hasm = icmp ne i32 %emu.od3, 0");
+        let br = find("br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv");
+        let fdiv = find("emu.fdiv:");
+        let dm = find("rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 16");
+        let sdiv = find("emu.sdiv:");
+        let djoin = find("emu.djoin:");
+        assert!(o_load < od3 && od3 < hasm && hasm < br && br < fdiv);
+        assert!(fdiv < dm && dm < sdiv, "dims tail load must be inside fast path");
+        assert!(sdiv < djoin);
+        assert!(!ll.contains("%emu.hasm = icmp ne i32 %emu.px"));
+        // Slow path uses only offset-0 dims (valid on indirect 12-byte args).
+        let slow: Vec<&str> = lines[sdiv..djoin].to_vec();
+        assert!(slow.iter().any(|l| l.contains("urem i32 %emu.g, %emu.dimx")));
+        assert!(slow.iter().any(|l| l.contains("udiv i32 %emu.g, %emu.dimx")));
+        assert!(slow.iter().any(|l| l.contains("urem i32 %emu.qs, %emu.dimy")));
+        assert!(slow.iter().any(|l| l.contains("udiv i32 %emu.qs, %emu.dimy")));
+        assert!(!slow.iter().any(|l| l.contains("%emu.px") || l.contains("%emu.py")));
+        // Fast path extracts magic operands only after loading offset 16.
+        let fast: Vec<&str> = lines[fdiv..sdiv].to_vec();
+        assert!(fast.iter().any(|l| l.contains("rawBufferLoad.i32(i32 139")));
+        assert!(fast.iter().any(|l| l.contains("%emu.px = extractvalue")));
+        assert!(fast.iter().any(|l| l.contains("and i32 %emu.px, 1048575")));
+
+        // Model both paths: direct gets magic dims + marker nx>=1; indirect
+        // has marker 0 and ignores whatever bytes sit at +16 (e.g. next record).
+        fn magic(d: u32) -> u32 {
+            let sh = 31 - d.leading_zeros();
+            let s = 16 + sh;
+            let m = ((1u64 << s).div_ceil(u64::from(d))) as u32;
+            (s << 20) | m
+        }
+        fn run(dimx: u32, dimy: u32, px: u32, py: u32, od3: u32, g: u32) -> (u32, u32, u32) {
+            if od3 != 0 {
+                let mx = px & 0xF_FFFF;
+                let sx = px >> 20;
+                let qf = g.wrapping_mul(mx) >> sx;
+                let cx = g - qf.wrapping_mul(dimx);
+                let my = py & 0xF_FFFF;
+                let sy = py >> 20;
+                let cy = qf - (qf.wrapping_mul(my) >> sy).wrapping_mul(dimy);
+                let cz = qf.wrapping_mul(my) >> sy;
+                (cx, cy, cz)
+            } else {
+                let cx = g % dimx;
+                let q = g / dimx;
+                let cy = q % dimy;
+                let cz = q / dimy;
+                (cx, cy, cz)
+            }
+        }
+        // Direct: dims (3,2), upload offset marker nx=3, magic payload.
+        let (mx, my) = (magic(3), magic(2));
+        for g in 0..6u32 {
+            let (cx, cy, cz) = run(3, 2, mx, my, 3, g);
+            assert_eq!((cx, cy, cz), (g % 3, (g / 3) % 2, g / 6));
+        }
+        // Indirect: args [x=5,y=1,z=1], marker from zeroed CBV = 0. Bytes at
+        // +16 belong to the next 12-byte record (y=0xDEADBEEF) and must not
+        // influence the result.
+        for g in 0..10u32 {
+            let (cx, cy, cz) = run(5, 1, 0xDEAD_BEEF, 0x1234_5678, 0, g);
+            assert_eq!((cx, cy, cz), (g % 5, 0, g / 5));
+        }
+    }
+
+    #[test]
+    fn fallback_store_guards_vi_and_rejects_dynamic_rows_and_arrays() {
+        let res = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(res.ll.contains("%emu.posbadvi = alloca i32, align 4"));
+        assert!(res.ll.contains("store i32 -1, i32* %emu.posbadvi, align 4"));
+        let lines: Vec<&str> = res.ll.lines().collect();
+        let vi_line = lines
+            .iter()
+            .find(|l| l.contains("= icmp ult i32 %tid, 64"))
+            .expect("vi < max_verts guard");
+        let vi_lhs = lhs_of(vi_line);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains(&format!("= and i1 %emu.ok, {vi_lhs}"))));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("= select i1 %emu.t") && l.contains(TRASH.to_string().as_str())));
+
+        // Dynamic row index on a single-row output is rejected (no OOB write).
+        let bad_row = MS_TRI.replacen(
+            "i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid",
+            "i32 171, i32 0, i32 %tid, i8 0, float 1.0, i32 %tid",
+            1,
+        );
+        assert_ne!(bad_row, MS_TRI);
+        assert!(matches!(
+            convert_ms(&bad_row, None, &ConvertMsOptions::fallback(false, 0)),
+            Err(DxilError::Unsupported(_))
+        ));
+
+        // rows > 1 output: conversion and gen_vs fail consistently.
+        let bad_rows = MS_TRI.replace("!9, i8 4, i32 1, i8 4", "!9, i8 4, i32 2, i8 4");
+        assert_ne!(bad_rows, MS_TRI);
+        assert!(matches!(
+            convert_ms(&bad_rows, None, &ConvertMsOptions::fallback(false, 0)),
+            Err(DxilError::Unsupported(_))
+        ));
+        let mut bad_outputs = res.outputs.clone();
+        bad_outputs[0].rows = 2;
+        assert!(matches!(
+            gen_vs(&res.meta, &bad_outputs, None),
+            Err(DxilError::Unsupported(_))
+        ));
+        let bad_ps = [se(0, "TEXCOORD", 9, 2, 2, 2, 0)];
+        assert!(matches!(
+            convert_ms(
+                MS_TRI,
+                Some(&bad_ps),
+                &ConvertMsOptions::fallback(false, 0)
+            ),
+            Err(DxilError::Unsupported(_))
+        ));
+        // Partial SV_Position stores in VS mode fail closed when sanitizing.
+        assert!(matches!(
+            convert_ms_to_vs(MS_LINE, true),
+            Err(DxilError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn multiple_store_runs_track_sticky_flag_per_vertex_index() {
+        let tail = MS_TRI
+            .split_once("declare i32 @dx.op.threadIdInGroup")
+            .map(|(_, t)| format!("declare i32 @dx.op.threadIdInGroup{t}"))
+            .unwrap();
+        let src = format!(
+            "define void @main() {{\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %tid2 = add i32 %tid, 1\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 16, i32 1)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 4.0, i32 %tid2)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 5.0, i32 %tid2)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 6.0, i32 %tid2)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid2)\n\
+  call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}}\n{tail}"
+        );
+        let res = convert_ms(&src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        let ll = &res.ll;
+        assert_eq!(ll.matches("load i32, i32* %emu.posbadvi").count(), 2);
+        assert!(ll.lines().any(|l| l.contains("= icmp eq i32 %emu.t")
+            && l.contains(", %tid")));
+        assert!(ll.lines().any(|l| l.contains("= icmp eq i32 %emu.t")
+            && l.contains(", %tid2")));
+        assert!(ll.lines().any(|l| l.contains("= select i1 %emu.t")
+            && l.contains("i32 %tid, i32 %emu.t")));
+        assert!(ll.lines().any(|l| l.contains("= select i1 %emu.t")
+            && l.contains("i32 %tid2, i32 %emu.t")));
+    }
+
+    #[test]
+    fn sv_position_split_partial_stores_use_sticky_vertex_flag() {
+        let tail = MS_TRI
+            .split_once("declare i32 @dx.op.threadIdInGroup")
+            .map(|(_, t)| format!("declare i32 @dx.op.threadIdInGroup{t}"))
+            .unwrap();
+        let split_src = format!(
+            "define void @main() {{\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %inf = bitcast i32 2139095040 to float\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 4, i32 1)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  %c = icmp eq i32 %tid, 0\n\
+  br i1 %c, label %tside, label %fside\n\
+tside:\n\
+  br label %join\n\
+fside:\n\
+  br label %join\n\
+join:\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float %inf, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}}\n{tail}"
+        );
+        let res = convert_ms(&split_src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        let ll = &res.ll;
+        assert!(ll.contains("%emu.posbadvi = alloca i32, align 4"));
+        assert!(ll.matches("load i32, i32* %emu.posbadvi").count() >= 2);
+        assert!(ll.contains("= icmp eq i32 %emu.t"));
+        assert!(ll.contains("select i1 %emu.t"));
+        assert!(ll.contains("= or i1 %emu.t"));
+        // Missing components of the partial position run are zeroed through
+        // TRASH-predicated rawBufferStore.f32 when any_bad is set.
+        let zero_stores: Vec<&str> = ll
+            .lines()
+            .filter(|l| {
+                l.contains("rawBufferStore.f32")
+                    && l.contains("float 0.000000e+00")
+                    && l.contains("i8 1, i32 4")
+            })
+            .collect();
+        assert_eq!(zero_stores.len(), 4, "2 missing comps in each of 2 blocks");
+        assert!(
+            ll.lines()
+                .filter(|l| l.contains("= select i1 %emu.t")
+                    && l.contains(TRASH.to_string().as_str()))
+                .count()
+                >= 4
+        );
+        assert!(ll.contains("select i1 %emu.t") && ll.contains("float %inf"));
+    }
+
+    #[test]
+    fn compacted_counter_clamp_group_saturation_and_draw_args_bounds() {
+        let res = convert_ms(MS_TRI, None, &ConvertMsOptions::fast_r16_compacted(false)).unwrap();
+        let ll = &res.ll;
+        assert_eq!(res.meta.index_size, 2);
+        assert!(res.meta.max_groups <= MAX_FAST_GROUPS);
+        assert!(res.meta.max_groups * res.meta.max_verts <= 65536);
+        let draw_end = DRAW_ARGS + res.meta.max_groups * INDIRECT_DRAW_ARG_STRIDE;
+        assert!(
+            draw_end <= INDIRECT_COUNT_OFFSET,
+            "draw args end {draw_end} overlaps count offset {INDIRECT_COUNT_OFFSET}"
+        );
+        // Counter add followed by conditional atomic Min (atomicOp 6).
+        assert!(ll.contains("icmp ugt i32 %emu.t"));
+        assert!(ll.lines().any(|l| l.contains("icmp ugt i32 %emu.t")
+            && l.contains(&format!(", {}", 126 * 3))));
+        let min_needle = format!("i32 {}", 126 * 3);
+        assert!(ll.lines().any(|l| {
+            l.contains("atomicBinOp.i32(i32 78")
+                && l.contains("i32 6, i32 %emu.aa")
+                && l.contains(&min_needle)
+        }));
+        // Group linear index is saturating in 32-bit (no wrap into valid g).
+        assert!(ll.contains("%emu.gx2 = select i1 %emu.gx2c"));
+        assert!(ll.contains("%emu.l1c = icmp ult i32 %emu.l1a, "));
+        assert!(ll.contains("%emu.g = select i1 %emu.gc"));
+        assert!(!ll.contains("mul i64"));
+        assert!(!ll.contains("1048592"));
+        // Index values are clamped to this group's vertex range.
+        assert!(ll.lines().any(|l| l.contains("= icmp ult i32 0, 64")));
+        assert!(ll.lines().any(|l| l.contains("= select i1 %emu.t")
+            && l.contains("i32 %emu.gv")));
+        // Draw args record address is gated by ok and bounded by DRAW_ARGS.
+        assert!(ll.contains(&format!("%emu.aa1 = add i32 %emu.aa0, {DRAW_ARGS}")));
+        assert!(ll.contains(&format!(
+            "rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {INDIRECT_COUNT_OFFSET}"
+        )));
+    }
+
+    #[test]
+    fn multi_attr_packed_and_unpacked_offsets_match_gen_vs_reads() {
+        let outputs = vec![
+            se(0, "SV_Position", 9, 2, 1, 4, 0),
+            se(1, "NORMAL", 9, 2, 1, 3, 0),
+            se(2, "TEXCOORD", 9, 2, 1, 2, 0),
+            se(3, "COLOR", 9, 1, 1, 4, 1),
+            se(4, "BLENDINDICES", 4, 2, 1, 4, 2),
+            se(5, "TANGENT", 9, 2, 1, 3, 3),
+        ];
+        let ps = outputs.clone();
+        for packed in [false, true] {
+            let (layout, stride) = if packed {
+                plan_layout_packed(&outputs, Some(&ps))
+            } else {
+                plan_layout(&outputs, Some(&ps))
+            };
+            assert!(stride >= 4 && stride % 4 == 0);
+            for e in kept_outputs(&outputs, Some(&ps)) {
+                let off = layout[&e.id];
+                let compressible = packed && is_compressible_attr(e);
+                let size = if compressible { e.cols * 2 } else { e.rows * 4 * e.cols };
+                assert!(off >= 0 && off + size <= stride);
+                if compressible {
+                    assert_eq!(off % 2, 0);
+                } else {
+                    assert_eq!(off % 4, 0);
+                }
+            }
+            let meta = MsConvertMeta {
+                max_verts: 8,
+                max_prims: 12,
+                vertex_bytes: stride,
+                max_groups: 16,
+                idx_region: 2048,
+                layout: layout.clone(),
+                tail_fill: false,
+                compacted: false,
+                is_line: false,
+                index_size: 4,
+                packed_attr: packed,
+            };
+            let vs = gen_vs(&meta, &outputs, Some(&ps)).unwrap();
+            if packed {
+                assert!(vs.contains("StructuredBuffer<uint> Emu : register(t0, space999);"));
+                assert!(vs.contains(&format!(
+                    "uint vb = {} + vid * {};",
+                    meta.idx_region / 4,
+                    stride / 4
+                )));
+            } else {
+                let unit = if stride % 16 == 0 {
+                    16
+                } else if stride % 8 == 0 {
+                    8
+                } else {
+                    4
+                };
+                assert!(vs.contains(&format!(
+                    "uint vb = {} + vid * {};",
+                    meta.idx_region / unit,
+                    stride / unit
+                )));
+            }
+            for (i, e) in ps.iter().enumerate() {
+                let me = outputs
+                    .iter()
+                    .find(|o| {
+                        o.name.eq_ignore_ascii_case(&e.name)
+                            && o.sem_idx[0] == e.sem_idx[0]
+                    })
+                    .unwrap();
+                let base = layout[&me.id];
+                let field_line = vs
+                    .lines()
+                    .find(|l| l.trim_start().starts_with(&format!("o.f{i} =")))
+                    .unwrap_or_else(|| panic!("missing o.f{i} in:\n{vs}"));
+                if packed {
+                    if is_compressible_attr(me) {
+                        for k in 0..e.cols {
+                            let byte = base + 2 * k;
+                            let word = byte / 4;
+                            let shift = ((byte % 4) / 2) * 16;
+                            assert!(
+                                field_line.contains(&format!("Emu[vb + {word}]")),
+                                "field {i} missing word {word}: {field_line}"
+                            );
+                            assert!(
+                                field_line.contains(&format!(">> {shift})")),
+                                "field {i} missing shift {shift}: {field_line}"
+                            );
+                        }
+                    } else {
+                        for k in 0..e.cols {
+                            let word = (base + 4 * k) / 4;
+                            assert!(
+                                field_line.contains(&format!("Emu[vb + {word}]")),
+                                "field {i} missing word {word}: {field_line}"
+                            );
+                        }
+                    }
+                } else {
+                    let unit = if stride % 16 == 0 {
+                        16
+                    } else if stride % 8 == 0 {
+                        8
+                    } else {
+                        4
+                    };
+                    let n = unit / 4;
+                    for k in 0..e.cols {
+                        let byte = base + 4 * k;
+                        let r = byte / unit;
+                        let lane = (byte % unit) / 4;
+                        let comp = if n == 1 {
+                            format!("r{r}")
+                        } else {
+                            format!("r{r}.{}", ['x', 'y', 'z', 'w'][lane as usize])
+                        };
+                        assert!(
+                            field_line.contains(&comp),
+                            "field {i} missing {comp}: {field_line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r16_non_power_of_two_and_65536_limits() {
+        let src3 = MS_TRI.replace("i32 64, i32 126", "i32 3, i32 7");
+        let v3 = convert_ms_to_vs(&with_live_vs_prologue(&src3), false).unwrap();
+        assert!(v3.ll.contains("%emu.g = udiv i32 %emu.vid, 3"));
+        assert!(v3.ll.contains("%emu.gm = mul i32 %emu.g, 3"));
+        assert!(v3.ll.contains("%emu.t = sub i32 %emu.vid, %emu.gm"));
+        for opts in [
+            ConvertMsOptions::fallback(false, 0),
+            ConvertMsOptions::fast_r16_direct(false),
+            ConvertMsOptions::fast_r16_compacted(false),
+        ] {
+            let r = convert_ms(&src3, None, &opts).unwrap();
+            assert!(r.meta.max_groups > 0);
+            if opts.index_size == 2 || opts.compacted {
+                assert!(r.meta.max_groups * r.meta.max_verts <= 65536);
+            }
+            assert_eq!(r.meta.max_verts, 3);
+            assert_eq!(r.meta.max_prims, 7);
+        }
+
+        let src64 = MS_TRI.replace("i32 64, i32 126", "i32 65536, i32 1");
+        let direct = convert_ms(&src64, None, &ConvertMsOptions::fast_r16_direct(false)).unwrap();
+        assert_eq!(direct.meta.max_groups, 1);
+        assert_eq!(direct.meta.max_groups * direct.meta.max_verts, 65536);
+        let v64 = convert_ms_to_vs(&with_live_vs_prologue(&src64), false).unwrap();
+        assert!(v64.ll.contains("%emu.g = lshr i32 %emu.vid, 16"));
+        assert!(v64.ll.contains("%emu.t = and i32 %emu.vid, 65535"));
+
+        let src_over = src64.replace("65536", "65537");
+        assert!(matches!(
+            convert_ms(&src_over, None, &ConvertMsOptions::fast_r16_direct(false)),
+            Err(DxilError::InvalidIr(_))
+        ));
     }
 }

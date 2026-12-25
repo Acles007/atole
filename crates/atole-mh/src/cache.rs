@@ -40,11 +40,11 @@ use mh_dxil::ir::{disassemble_dxbc_to_ll, lower_native16, parse_ps_inputs};
 use mh_dxil::meta::{
     cache_meta_matches_request, compute_bundle_crc_ex, set_tier0_vs_meta,
     should_prefer_direct_r16_with_mode, tier0_vs_meta, CacheMatchRequest, MetaFile, MsMeta,
-    VariantMeta, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE, K_META_MAGIC,
-    K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION,
-    VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
-    VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
-    VARIANT_FLAG_PACKED_ATTR,
+    VariantMeta, K_AS_MAX_PAYLOAD_BYTES, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS,
+    K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, KNOWN_VARIANT_FLAGS_MASK,
+    K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED,
+    VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST,
+    VARIANT_FLAG_NAN_SANITIZED, VARIANT_FLAG_PACKED_ATTR, VARIANT_FLAG_REJECTED,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 
@@ -1173,6 +1173,11 @@ fn warn_ps_bary_once(key: u64, msg: &str) {
     }
 }
 
+/// Cheap `SFI0` check for `D3D_SHADER_REQUIRES_BARYCENTRICS` without DXC.
+pub fn ps_requires_barycentrics(ps_bytes: &[u8]) -> bool {
+    !ps_bytes.is_empty() && mh_dxil::dxbc_requires_barycentrics(ps_bytes)
+}
+
 /// Sanitizes a pixel shader that declares `SV_Barycentrics` when the device
 /// does not support barycentrics (Pascal/GTX 1060): strips unused barycentric
 /// input declarations via `mh_dxil::sanitize_ps_barycentrics_ll` and reassembles
@@ -1256,6 +1261,23 @@ pub fn sanitize_ps_barycentrics_bytes(ps_bytes: &[u8]) -> Option<Arc<[u8]>> {
     }
 }
 
+/// Compiles (once per process) a minimal pixel shader used as a last-resort
+/// fallback when a device lacks barycentrics and the shader actually reads
+/// `SV_Barycentrics` (so sanitization cannot strip the declaration). Returns
+/// `None` when DXC is unavailable or compilation fails.
+pub fn fallback_ps_barycentrics_bytes() -> Option<Arc<[u8]>> {
+    static FALLBACK: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            let dxc = global_dxc()?;
+            let hlsl = "float4 main() : SV_Target { return float4(0, 0, 0, 0); }";
+            dxc.compile_hlsl(hlsl, "ps_6_0", "main")
+                .ok()
+                .map(|bytes| Arc::from(bytes.into_boxed_slice()))
+        })
+        .clone()
+}
+
 // ---------------------------------------------------------------------------
 // Translated DXIL bundle cache (`<cacheRoot>/v11/<layout16>/`)
 // ---------------------------------------------------------------------------
@@ -1294,19 +1316,222 @@ pub struct ConvertBundleRequest<'a> {
     pub packed_attr: bool,
 }
 
+/// Returns the canonical per-parity bundle directory:
+/// `<cache_root>/v<abi>/<layout16>` for packed-attribute FALLBACK bundles and
+/// `<cache_root>/v<abi>/<layout16>_np` for non-packed FALLBACK bundles.
+/// The directory parity is the **effective** `VARIANT_FLAG_PACKED_ATTR` from
+/// `meta.fallback.flags` (not the requested/env mode): LINE shaders and MS
+/// without compressible attributes always produce a non-packed layout and are
+/// written under `_np`. Legacy caches may still contain non-packed bundles in
+/// `<layout16>`; readers accept that legacy form when packing is requested.
+pub fn bundle_dir_for_parity(cache_root: &Path, layout_hash: u64, packed_attr: bool) -> PathBuf {
+    let base = cache_root.join(format!("v{CONVERT_ABI_CURRENT}"));
+    if packed_attr {
+        base.join(format!("{layout_hash:016x}"))
+    } else {
+        base.join(format!("{layout_hash:016x}_np"))
+    }
+}
+
+/// Parity compatibility between a requested packing mode (`PACKED_ATTR` env)
+/// and the effective FALLBACK flag stored in `meta.bin`:
+/// - `effective_packed = true` is only valid when packing was requested;
+/// - `effective_packed = false` is valid for both modes (LINE / no compressible
+///   attributes can only produce the non-packed layout, and legacy
+///   `<layout16>` non-packed bundles remain loadable with `PACKED_ATTR=on`).
+#[inline]
+pub fn bundle_parity_compatible(requested_packed: bool, effective_packed: bool) -> bool {
+    !effective_packed || requested_packed
+}
+
+fn bundle_dir_is_nonpacked(bundle_dir: &Path) -> bool {
+    bundle_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with("_np"))
+}
+
+/// Validates meta flag bits and cross-flag invariants that both runtime cache
+/// loaders rely on (fail-closed against corrupted `meta.bin`).
+fn bundle_flags_valid(meta: &MetaFile) -> bool {
+    let fast = meta.fast.flags;
+    let fb = meta.fallback.flags;
+    if (fast & !KNOWN_VARIANT_FLAGS_MASK) != 0
+        || (fb & !KNOWN_VARIANT_FLAGS_MASK) != 0
+    {
+        return false;
+    }
+    let forbidden_fb = VARIANT_FLAG_INDEX_R16
+        | VARIANT_FLAG_COMPACTED
+        | VARIANT_FLAG_NAN_FREE_FAST
+        | VARIANT_FLAG_REJECTED;
+    if (fb & forbidden_fb) != 0
+        || (fb & VARIANT_FLAG_AVAILABLE) == 0
+        || (fb & VARIANT_FLAG_NAN_SANITIZED) == 0
+    {
+        return false;
+    }
+    if (fast & VARIANT_FLAG_PACKED_ATTR) != 0 {
+        return false;
+    }
+    let fast_avail = (fast & VARIANT_FLAG_AVAILABLE) != 0;
+    let fast_index_only = (fast & VARIANT_FLAG_INDEX_ONLY) != 0;
+    if fast_avail != fast_index_only {
+        return false;
+    }
+    if fast_avail {
+        if meta.fast.cs_size == 0 || meta.fast.vs_size == 0 {
+            return false;
+        }
+    } else if meta.fast.cs_size != 0 || meta.fast.vs_size != 0 {
+        return false;
+    }
+    if (fast & VARIANT_FLAG_NAN_FREE_FAST) != 0
+        && (fast & VARIANT_FLAG_NAN_SANITIZED) != 0
+    {
+        return false;
+    }
+    if (fast
+        & (VARIANT_FLAG_COMPACTED | VARIANT_FLAG_INDEX_R16 | VARIANT_FLAG_NAN_FREE_FAST))
+        != 0
+    {
+        // These fast-only flags require AVAILABLE|INDEX_ONLY (already true
+        // when fast_avail, checked above).
+        if !fast_avail {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_checked_artifact(
+    dir: &Path,
+    name: &str,
+    expect_size: u32,
+    expect_crc: u32,
+) -> Option<Vec<u8>> {
+    if expect_size == 0 && expect_crc != 0 {
+        return None;
+    }
+    let bytes = match fs::read(dir.join(name)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && expect_size == 0 => Vec::new(),
+        Err(_) => return None,
+    };
+    if bytes.len() != expect_size as usize || crc32_ieee(&bytes) != expect_crc {
+        return None;
+    }
+    Some(bytes)
+}
+
+struct ValidatedBundleArtifacts {
+    fast_cs: Vec<u8>,
+    fast_vs: Vec<u8>,
+    fallback_cs: Vec<u8>,
+    fallback_vs: Vec<u8>,
+    as_cs: Vec<u8>,
+    tier0_vs: Vec<u8>,
+    crc: u32,
+}
+
+/// Reads and validates every bundle artifact referenced by `meta` (sizes,
+/// per-artifact CRC32s, AS/Tier-0 reserved-field coherence) and verifies the
+/// full bundle CRC with `compute_bundle_crc_ex`. Fail-closed on any mismatch.
+fn load_validated_bundle_artifacts(
+    bundle_dir: &Path,
+    meta: &MetaFile,
+) -> Option<ValidatedBundleArtifacts> {
+    let fast_cs = read_checked_artifact(
+        bundle_dir,
+        "fast_cs.dxil",
+        meta.fast.cs_size,
+        meta.fast.cs_crc32,
+    )?;
+    let fast_vs = read_checked_artifact(
+        bundle_dir,
+        "fast_vs.dxil",
+        meta.fast.vs_size,
+        meta.fast.vs_crc32,
+    )?;
+    let fallback_cs = read_checked_artifact(
+        bundle_dir,
+        "fallback_cs.dxil",
+        meta.fallback.cs_size,
+        meta.fallback.cs_crc32,
+    )?;
+    let fallback_vs = read_checked_artifact(
+        bundle_dir,
+        "fallback_vs.dxil",
+        meta.fallback.vs_size,
+        meta.fallback.vs_crc32,
+    )?;
+    let as_cs = if meta.dxil_as_hash != 0 {
+        if meta.reserved[0] == 0
+            || meta.reserved[1] == 0
+            || meta.reserved[2] == 0
+            || meta.reserved[2] > K_AS_MAX_PAYLOAD_BYTES
+        {
+            return None;
+        }
+        read_checked_artifact(
+            bundle_dir,
+            "as_cs.dxil",
+            meta.reserved[0],
+            meta.reserved[1],
+        )?
+    } else {
+        Vec::new()
+    };
+    let tier0_vs = if meta.dxil_as_hash == 0 {
+        match tier0_vs_meta(meta) {
+            Some((sz, crc)) => {
+                if meta.reserved[2] != 0 {
+                    return None;
+                }
+                read_checked_artifact(bundle_dir, "tier0_vs.dxil", sz, crc)?
+            }
+            None => {
+                if meta.reserved[0] != 0 || meta.reserved[1] != 0 || meta.reserved[2] != 0 {
+                    return None;
+                }
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let crc = compute_bundle_crc_ex(
+        meta,
+        &fast_cs,
+        &fast_vs,
+        &fallback_cs,
+        &fallback_vs,
+        (!as_cs.is_empty()).then_some(as_cs.as_slice()),
+        (!tier0_vs.is_empty()).then_some(tier0_vs.as_slice()),
+    );
+    if crc != meta.bundle_crc32 {
+        return None;
+    }
+    Some(ValidatedBundleArtifacts {
+        fast_cs,
+        fast_vs,
+        fallback_cs,
+        fallback_vs,
+        as_cs,
+        tier0_vs,
+        crc,
+    })
+}
+
 pub fn cached_bundle_exists(cache_root: &Path, layout_hash: u64) -> bool {
     if cache_root.as_os_str().is_empty() || layout_hash == 0 {
         return false;
     }
-    let p = cache_root
-        .join(format!("v{CONVERT_ABI_CURRENT}"))
-        .join(format!("{layout_hash:016x}"))
-        .join("meta.bin");
-    p.is_file()
-}
-
-fn read_opt(path: &Path) -> Vec<u8> {
-    fs::read(path).unwrap_or_default()
+    [true, false].iter().any(|&packed| {
+        bundle_dir_for_parity(cache_root, layout_hash, packed)
+            .join("meta.bin")
+            .is_file()
+    })
 }
 
 pub fn write_gfx_state_sidecar_if_missing(bundle_dir: &Path, pod_state: &[u8]) {
@@ -1371,7 +1596,9 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
         || meta.version != K_META_VERSION
         || meta.header_size != K_META_HEADER_SIZE as u16
         || meta.convert_abi != CONVERT_ABI_CURRENT
+        || meta.reserved0 != 0
         || meta.layout_hash != req.layout_hash
+        || !bundle_flags_valid(&meta)
     {
         return None;
     }
@@ -1391,62 +1618,17 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
     if !cache_meta_matches_request(&meta, &match_req) {
         return None;
     }
-    if !req.packed_attr && (meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0 {
+    let meta_packed = (meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0;
+    if !bundle_parity_compatible(req.packed_attr, meta_packed) {
         return None;
     }
-
-    let fast_cs = read_opt(&bundle_dir.join("fast_cs.dxil"));
-    let fast_vs = read_opt(&bundle_dir.join("fast_vs.dxil"));
-    let fallback_cs = read_opt(&bundle_dir.join("fallback_cs.dxil"));
-    let fallback_vs = read_opt(&bundle_dir.join("fallback_vs.dxil"));
-    let as_cs = if req.as_hash64 != 0 {
-        read_opt(&bundle_dir.join("as_cs.dxil"))
-    } else {
-        Vec::new()
-    };
-    let tier0_vs = if req.as_hash64 == 0 && meta.dxil_as_hash == 0 {
-        match tier0_vs_meta(&meta) {
-            Some((size, crc)) => {
-                let bytes = read_opt(&bundle_dir.join("tier0_vs.dxil"));
-                if bytes.is_empty()
-                    || bytes.len() != size as usize
-                    || crc32_ieee(&bytes) != crc
-                {
-                    return None;
-                }
-                bytes
-            }
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-
-    if meta.fast.cs_size != fast_cs.len() as u32
-        || meta.fast.vs_size != fast_vs.len() as u32
-        || meta.fallback.cs_size != fallback_cs.len() as u32
-        || meta.fallback.vs_size != fallback_vs.len() as u32
-    {
+    // Canonical `_np` directories never hold packed-attribute FALLBACK
+    // artifacts; `<layout16>` accepts both packed and legacy non-packed.
+    if bundle_dir_is_nonpacked(bundle_dir) && meta_packed {
         return None;
     }
-    if req.as_hash64 != 0 && (as_cs.is_empty() || meta.reserved[0] != as_cs.len() as u32) {
-        return None;
-    }
-
-    let crc = compute_bundle_crc_ex(
-        &meta,
-        &fast_cs,
-        &fast_vs,
-        &fallback_cs,
-        &fallback_vs,
-        if as_cs.is_empty() { None } else { Some(&as_cs) },
-        if tier0_vs.is_empty() {
-            None
-        } else {
-            Some(&tier0_vs)
-        },
-    );
-    if crc != meta.bundle_crc32 {
+    let arts = load_validated_bundle_artifacts(bundle_dir, &meta)?;
+    if req.as_hash64 != 0 && arts.as_cs.is_empty() {
         return None;
     }
 
@@ -1455,32 +1637,142 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
         from_cache: true,
         bundle_dir: bundle_dir.to_path_buf(),
         meta,
-        artifact_crc32: crc,
-        fast_cs,
-        fast_vs,
-        fallback_cs,
-        fallback_vs,
-        as_cs,
-        tier0_vs,
+        artifact_crc32: arts.crc,
+        fast_cs: arts.fast_cs,
+        fast_vs: arts.fast_vs,
+        fallback_cs: arts.fallback_cs,
+        fallback_vs: arts.fallback_vs,
+        as_cs: arts.as_cs,
+        tier0_vs: arts.tier0_vs,
         reason: "ok".to_string(),
     })
+}
+
+/// Expected metadata for a lazily materialized FALLBACK variant coming from
+/// `meta_index.bin` (zero-parse path). Used to fail closed when the on-disk
+/// bundle was produced with a different layout/parity or was overwritten by a
+/// mismatched conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackBundleExpectation {
+    pub layout_hash: u64,
+    pub packed_attr: bool,
+    pub bundle_crc: u32,
+    pub max_verts: u32,
+    pub max_prims: u32,
+    pub vertex_bytes: u32,
+    pub max_groups: u32,
+    pub idx_region: u32,
+}
+
+/// Loads `fallback_cs.dxil`/`fallback_vs.dxil` from `bundle_dir` only after
+/// validating `meta.bin` (magic/version/header/ABI/layout hash, FALLBACK
+/// availability + effective PACKED_ATTR parity, known flag bits/combinations,
+/// layout fields, every referenced artifact's size/CRC and the full bundle CRC
+/// via `compute_bundle_crc_ex`) against `exp`. Returns `None` on any mismatch
+/// (fail-closed).
+///
+/// `exp.packed_attr` is the **effective** FALLBACK parity from the expected
+/// bundle metadata and must match `meta.fallback.flags` exactly.
+pub fn load_fallback_bundle_validated(
+    bundle_dir: &Path,
+    exp: &FallbackBundleExpectation,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let meta_bytes = fs::read(bundle_dir.join("meta.bin")).ok()?;
+    let meta_arr: &[u8; 208] = meta_bytes.as_slice().try_into().ok()?;
+    let meta = MetaFile::from_le_bytes(meta_arr);
+    if meta.magic != K_META_MAGIC
+        || meta.version != K_META_VERSION
+        || meta.header_size != K_META_HEADER_SIZE as u16
+        || meta.convert_abi != CONVERT_ABI_CURRENT
+        || meta.reserved0 != 0
+        || meta.layout_hash != exp.layout_hash
+        || !bundle_flags_valid(&meta)
+    {
+        return None;
+    }
+    if meta.fallback.flags & VARIANT_FLAG_AVAILABLE == 0 {
+        return None;
+    }
+    let packed = (meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0;
+    if packed != exp.packed_attr
+        || (bundle_dir_is_nonpacked(bundle_dir) && packed)
+        || meta.fallback.max_verts != exp.max_verts
+        || meta.fallback.max_prims != exp.max_prims
+        || meta.fallback.vertex_bytes != exp.vertex_bytes
+        || meta.fallback.max_groups != exp.max_groups
+        || meta.fallback.idx_region != exp.idx_region
+        || meta.fallback.draw_args_offset != K_DRAW_ARGS_OFFSET
+        || meta.fallback.trash_offset != K_TRASH_OFFSET
+        || exp.bundle_crc == 0
+        || meta.bundle_crc32 != exp.bundle_crc
+        || meta.fallback.cs_size == 0
+        || meta.fallback.vs_size == 0
+    {
+        return None;
+    }
+    let arts = load_validated_bundle_artifacts(bundle_dir, &meta)?;
+    Some((arts.fallback_cs, arts.fallback_vs))
+}
+
+/// Loads the FALLBACK artifacts for `exp` resolving the canonical directory by
+/// the expected **effective** parity: packed bundles live in `<layout16>`,
+/// non-packed bundles canonically in `<layout16>_np`, with legacy non-packed
+/// artifacts in `<layout16>` accepted as a fallback when packing was requested.
+pub fn load_fallback_bundle_for_parity(
+    cache_root: &Path,
+    exp: &FallbackBundleExpectation,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let packed_dir = bundle_dir_for_parity(cache_root, exp.layout_hash, true);
+    let np_dir = bundle_dir_for_parity(cache_root, exp.layout_hash, false);
+    if exp.packed_attr {
+        load_fallback_bundle_validated(&packed_dir, exp)
+    } else {
+        load_fallback_bundle_validated(&np_dir, exp)
+            .or_else(|| load_fallback_bundle_validated(&packed_dir, exp))
+    }
+}
+
+/// Finds a cached bundle compatible with `req`:
+/// - `req.packed_attr == true`: prefers `<layout16>` when it holds a packed
+///   bundle, otherwise the canonical `_np` non-packed bundle, and finally a
+///   legacy non-packed bundle in `<layout16>`;
+/// - `req.packed_attr == false`: only the canonical `_np` non-packed directory
+///   (a legacy `<layout16>` non-packed cache is regenerated into `_np`).
+fn find_cached_bundle(
+    cache_root: &Path,
+    req: &ConvertBundleRequest<'_>,
+) -> Option<TranslatedBundle> {
+    let packed_dir = bundle_dir_for_parity(cache_root, req.layout_hash, true);
+    let np_dir = bundle_dir_for_parity(cache_root, req.layout_hash, false);
+    if req.packed_attr {
+        let hit_packed = load_bundle_from_disk(&packed_dir, req);
+        if let Some(hit) = &hit_packed {
+            if (hit.meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0 {
+                return hit_packed;
+            }
+        }
+        if let Some(hit_np) = load_bundle_from_disk(&np_dir, req) {
+            return Some(hit_np);
+        }
+        hit_packed
+    } else {
+        load_bundle_from_disk(&np_dir, req)
+    }
 }
 
 /// Loads a pre-translated DXIL bundle from `<cacheRoot>/v11/<layout16>/`, or
 /// translates it in-process using `mh-dxil` + `DxcSession` and saves atomically.
 pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundle {
     let cache_root = get_paths().cache_root;
-    let bundle_dir = cache_root
-        .join(format!("v{CONVERT_ABI_CURRENT}"))
-        .join(format!("{:016x}", req.layout_hash));
+    let request_dir = bundle_dir_for_parity(&cache_root, req.layout_hash, req.packed_attr);
 
-    if let Some(hit) = load_bundle_from_disk(&bundle_dir, req) {
+    if let Some(hit) = find_cached_bundle(&cache_root, req) {
         return hit;
     }
 
     let fail = |reason: String| TranslatedBundle {
         ok: false,
-        bundle_dir: bundle_dir.clone(),
+        bundle_dir: request_dir.clone(),
         reason,
         ..Default::default()
     };
@@ -1556,11 +1848,16 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
         Err(e) => return fail(format!("fb_vs_compile_failed: {e}")),
     };
 
+    // Effective parity: `convert_ms` may fall back to the normal float32
+    // layout for LINE shaders or shaders without compressible attributes even
+    // when packing was requested. Canonical persistence follows the effective
+    // flag, not the request.
+    let effective_packed = fb_res.meta.packed_attr;
     let mut fb_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
     if has_as {
         fb_flags |= VARIANT_FLAG_AMPLIFICATION;
     }
-    if fb_res.meta.packed_attr {
+    if effective_packed {
         fb_flags |= VARIANT_FLAG_PACKED_ATTR;
     }
     meta.fallback = VariantMeta {
@@ -1709,7 +2006,8 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
     );
     meta.bundle_crc32 = crc;
 
-    // Persist atomically to cache directory.
+    // Persist atomically to the canonical directory for the effective parity.
+    let bundle_dir = bundle_dir_for_parity(&cache_root, req.layout_hash, effective_packed);
     let _ = fs::create_dir_all(&bundle_dir);
     if !fast_cs.is_empty() {
         let _ = write_atomic(&bundle_dir.join("fast_cs.dxil"), &fast_cs);
@@ -1880,5 +2178,348 @@ mod tests {
         assert_eq!(removed_reason_name(1), "UNKNOWN");
         assert_eq!(pso_stage_name(PsoStage::CsFast), "cs_fast");
         assert_eq!(pso_stage_name(PsoStage::GfxTier0), "gfx_tier0");
+    }
+
+    fn write_parity_bundle(
+        dir: &Path,
+        layout_hash: u64,
+        packed: bool,
+        max_prims: u32,
+        max_groups: u32,
+        cs: &[u8],
+        vs: &[u8],
+    ) -> MetaFile {
+        fs::create_dir_all(dir).unwrap();
+        let mut flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
+        if packed {
+            flags |= VARIANT_FLAG_PACKED_ATTR;
+        }
+        let mut meta = MetaFile {
+            magic: K_META_MAGIC,
+            version: K_META_VERSION,
+            header_size: K_META_HEADER_SIZE as u16,
+            convert_abi: CONVERT_ABI_CURRENT,
+            reserved0: 0,
+            layout_hash,
+            mesh_group_id: 0x1111,
+            dxil_ms_hash: 0xAAAA,
+            dxil_ps_hash: 0,
+            dxil_as_hash: 0,
+            root_sig_hash: 0xBBBB,
+            fast: VariantMeta::default(),
+            fallback: VariantMeta {
+                max_verts: 64,
+                max_prims,
+                vertex_bytes: if packed { 16 } else { 32 },
+                max_groups,
+                idx_region: max_groups * max_prims * 12,
+                draw_args_offset: K_DRAW_ARGS_OFFSET,
+                trash_offset: K_TRASH_OFFSET,
+                numthreads_x: 128,
+                numthreads_y: 1,
+                numthreads_z: 1,
+                index_size: 4,
+                flags,
+                cs_size: cs.len() as u32,
+                vs_size: vs.len() as u32,
+                cs_crc32: crc32_ieee(cs),
+                vs_crc32: crc32_ieee(vs),
+                reserved: [0; 2],
+            },
+            bundle_crc32: 0,
+            reserved: [0; 3],
+        };
+        meta.bundle_crc32 = compute_bundle_crc_ex(&meta, &[], &[], cs, vs, None, None);
+        fs::write(dir.join("fallback_cs.dxil"), cs).unwrap();
+        fs::write(dir.join("fallback_vs.dxil"), vs).unwrap();
+        fs::write(dir.join("meta.bin"), meta.to_le_bytes()).unwrap();
+        fs::write(
+            dir.join("bundle.crc32"),
+            format!("{:08x}\n", meta.bundle_crc32),
+        )
+        .unwrap();
+        meta
+    }
+
+    fn test_bundle_req(layout_hash: u64, packed: bool) -> ConvertBundleRequest<'static> {
+        ConvertBundleRequest {
+            ms_bytes: &[],
+            ps_bytes: &[],
+            as_bytes: &[],
+            ms_meta: MsMeta::default(),
+            layout_hash,
+            mesh_group_id: 0x1111,
+            ms_hash64: 0xAAAA,
+            ps_hash64: 0,
+            as_hash64: 0,
+            root_sig_hash64: 0xBBBB,
+            allow_fast: false,
+            force_fallback: true,
+            trust_asset_finite: false,
+            packed_attr: packed,
+        }
+    }
+
+    #[test]
+    fn bundle_parity_dirs_and_strict_parity_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "mh_emu_cache_parity_{}_{}",
+            std::process::id(),
+            0x1234u32
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let layout = 0x0123_4567_89AB_CDEFu64;
+        let packed_dir = bundle_dir_for_parity(&root, layout, true);
+        let np_dir = bundle_dir_for_parity(&root, layout, false);
+        assert_ne!(packed_dir, np_dir);
+        assert_eq!(packed_dir.file_name().unwrap(), "0123456789abcdef");
+        assert_eq!(np_dir.file_name().unwrap(), "0123456789abcdef_np");
+
+        let packed_meta = write_parity_bundle(
+            &packed_dir,
+            layout,
+            true,
+            64,
+            1024,
+            b"PACKED_FB_CS",
+            b"PACKED_FB_VS",
+        );
+        let np_meta = write_parity_bundle(
+            &np_dir,
+            layout,
+            false,
+            32,
+            512,
+            b"NP_FB_CS",
+            b"NP_FB_VS",
+        );
+        assert_ne!(packed_meta.bundle_crc32, np_meta.bundle_crc32);
+
+        // Compatible request rules: packed meta is rejected for req=false;
+        // non-packed meta is accepted for both req=true and req=false.
+        let req_packed = test_bundle_req(layout, true);
+        let req_np = test_bundle_req(layout, false);
+        assert!(load_bundle_from_disk(&packed_dir, &req_np).is_none());
+        let hit_np_via_packed_req = load_bundle_from_disk(&np_dir, &req_packed).unwrap();
+        assert_eq!(hit_np_via_packed_req.meta.fallback.max_prims, 32);
+        assert_eq!(hit_np_via_packed_req.fallback_cs, b"NP_FB_CS");
+        let hit_p = load_bundle_from_disk(&packed_dir, &req_packed).unwrap();
+        assert_eq!(hit_p.meta.fallback.max_prims, 64);
+        assert_eq!(hit_p.fallback_cs, b"PACKED_FB_CS");
+        let hit_np = load_bundle_from_disk(&np_dir, &req_np).unwrap();
+        assert_eq!(hit_np.meta.fallback.max_prims, 32);
+        assert_eq!(hit_np.fallback_cs, b"NP_FB_CS");
+        // A `_np` directory must never hold packed-attribute meta.
+        let bad_np_layout = 0x0F0F_0F0F_0F0F_0F0F;
+        let bad_np_dir = bundle_dir_for_parity(&root, bad_np_layout, false);
+        write_parity_bundle(
+            &bad_np_dir,
+            bad_np_layout,
+            true,
+            64,
+            1024,
+            b"BAD_NP_PACKED_CS",
+            b"BAD_NP_PACKED_VS",
+        );
+        let bad_req = test_bundle_req(bad_np_layout, true);
+        assert!(
+            load_bundle_from_disk(&bad_np_dir, &bad_req).is_none(),
+            "packed meta inside _np dir must be rejected"
+        );
+
+        // Both parity bundles coexist unchanged (no overwrite / desync).
+        assert!(cached_bundle_exists(&root, layout));
+        assert_eq!(
+            fs::read(packed_dir.join("fallback_cs.dxil")).unwrap(),
+            b"PACKED_FB_CS"
+        );
+        assert_eq!(
+            fs::read(np_dir.join("fallback_cs.dxil")).unwrap(),
+            b"NP_FB_CS"
+        );
+
+        let exp_p = FallbackBundleExpectation {
+            layout_hash: layout,
+            packed_attr: true,
+            bundle_crc: packed_meta.bundle_crc32,
+            max_verts: 64,
+            max_prims: 64,
+            vertex_bytes: 16,
+            max_groups: 1024,
+            idx_region: 1024 * 64 * 12,
+        };
+        let (cs, vs) = load_fallback_bundle_validated(&packed_dir, &exp_p).unwrap();
+        assert_eq!(cs, b"PACKED_FB_CS");
+        assert_eq!(vs, b"PACKED_FB_VS");
+        // Any mismatch in parity, CRC, fields or artifacts fails closed.
+        let mut bad = exp_p;
+        bad.packed_attr = false;
+        assert!(load_fallback_bundle_validated(&packed_dir, &bad).is_none());
+        bad = exp_p;
+        bad.max_prims = 63;
+        assert!(load_fallback_bundle_validated(&packed_dir, &bad).is_none());
+        bad = exp_p;
+        bad.bundle_crc ^= 1;
+        assert!(load_fallback_bundle_validated(&packed_dir, &bad).is_none());
+        fs::write(packed_dir.join("fallback_vs.dxil"), b"PACKED_FB_VX").unwrap();
+        assert!(load_fallback_bundle_validated(&packed_dir, &exp_p).is_none());
+
+        // Legacy non-packed bundle in `<layout16>` (actual LINE/no-compressible
+        // evidence): accepted when packing is requested; req=false resolves only
+        // the canonical `_np` dir (so it regenerates there).
+        let legacy_layout = 0x1111_2222_3333_4444u64;
+        let legacy_packed_dir = bundle_dir_for_parity(&root, legacy_layout, true);
+        let legacy_np_dir = bundle_dir_for_parity(&root, legacy_layout, false);
+        let legacy_meta = write_parity_bundle(
+            &legacy_packed_dir,
+            legacy_layout,
+            false,
+            16,
+            256,
+            b"LEGACY_NP_CS",
+            b"LEGACY_NP_VS",
+        );
+        let legacy_req_on = test_bundle_req(legacy_layout, true);
+        let legacy_req_off = test_bundle_req(legacy_layout, false);
+        assert!(
+            load_bundle_from_disk(&legacy_packed_dir, &legacy_req_on).is_some(),
+            "legacy non-packed <layout16> must load with req=true"
+        );
+        assert!(
+            find_cached_bundle(&root, &legacy_req_on).is_some(),
+            "req=true must find legacy <layout16> non-packed"
+        );
+        assert!(
+            find_cached_bundle(&root, &legacy_req_off).is_none(),
+            "req=false must not resolve legacy <layout16>; regenerates in _np"
+        );
+        let legacy_exp = FallbackBundleExpectation {
+            layout_hash: legacy_layout,
+            packed_attr: false,
+            bundle_crc: legacy_meta.bundle_crc32,
+            max_verts: 64,
+            max_prims: 16,
+            vertex_bytes: 32,
+            max_groups: 256,
+            idx_region: 256 * 16 * 12,
+        };
+        assert!(
+            load_fallback_bundle_for_parity(&root, &legacy_exp).is_some(),
+            "fallback loader must resolve legacy non-packed <layout16>"
+        );
+        // Canonical `_np` wins over a legacy `<layout16>` when both exist.
+        write_parity_bundle(
+            &legacy_np_dir,
+            legacy_layout,
+            false,
+            16,
+            256,
+            b"CANON_NP_CS",
+            b"CANON_NP_VS",
+        );
+        let canon_hit = find_cached_bundle(&root, &legacy_req_on).unwrap();
+        assert_eq!(canon_hit.bundle_dir, legacy_np_dir);
+        assert_eq!(canon_hit.fallback_cs, b"CANON_NP_CS");
+
+        // Known-flags validation and full-bundle CRC fail closed.
+        let flags_layout = 0x2222_3333_4444_5555u64;
+        let flags_packed_dir = bundle_dir_for_parity(&root, flags_layout, true);
+        let mut flags_meta = write_parity_bundle(
+            &flags_packed_dir,
+            flags_layout,
+            true,
+            16,
+            256,
+            b"FLAGS_CS",
+            b"FLAGS_VS",
+        );
+        flags_meta.fallback.flags |= 1 << 31; // unknown flag bit
+        flags_meta.bundle_crc32 =
+            compute_bundle_crc_ex(&flags_meta, &[], &[], b"FLAGS_CS", b"FLAGS_VS", None, None);
+        fs::write(flags_packed_dir.join("meta.bin"), flags_meta.to_le_bytes()).unwrap();
+        let flags_req = test_bundle_req(flags_layout, true);
+        assert!(
+            load_bundle_from_disk(&flags_packed_dir, &flags_req).is_none(),
+            "unknown fallback flag bits must be rejected"
+        );
+        let flags_exp = FallbackBundleExpectation {
+            layout_hash: flags_layout,
+            packed_attr: true,
+            bundle_crc: flags_meta.bundle_crc32,
+            max_verts: 64,
+            max_prims: 16,
+            vertex_bytes: 16,
+            max_groups: 256,
+            idx_region: 256 * 16 * 12,
+        };
+        assert!(load_fallback_bundle_validated(&flags_packed_dir, &flags_exp).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundle_parity_compatibility_truth_table() {
+        // effective packed requires request packed; effective non-packed is
+        // valid/readable for both requests (LINE / no compressible attrs).
+        assert!(bundle_parity_compatible(true, true));
+        assert!(bundle_parity_compatible(true, false));
+        assert!(!bundle_parity_compatible(false, true));
+        assert!(bundle_parity_compatible(false, false));
+    }
+
+    #[test]
+    fn fallback_validation_recomputes_full_bundle_crc_over_fast_artifacts() {
+        let root = std::env::temp_dir().join(format!(
+            "mh_emu_cache_full_crc_{}_{}",
+            std::process::id(),
+            0x5678u32
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let layout = 0x0102_0304_0506_0708u64;
+        let dir = bundle_dir_for_parity(&root, layout, true);
+        let fb_cs = b"FULL_FB_CS";
+        let fb_vs = b"FULL_FB_VS";
+        let mut meta = write_parity_bundle(&dir, layout, true, 16, 256, fb_cs, fb_vs);
+        let fast_cs = b"FULL_FAST_CS";
+        let fast_vs = b"FULL_FAST_VS";
+        meta.fast = VariantMeta {
+            flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_INDEX_ONLY
+                | VARIANT_FLAG_NAN_SANITIZED,
+            cs_size: fast_cs.len() as u32,
+            vs_size: fast_vs.len() as u32,
+            cs_crc32: crc32_ieee(fast_cs),
+            vs_crc32: crc32_ieee(fast_vs),
+            index_size: 4,
+            ..Default::default()
+        };
+        meta.bundle_crc32 = compute_bundle_crc_ex(
+            &meta,
+            fast_cs,
+            fast_vs,
+            fb_cs,
+            fb_vs,
+            None,
+            None,
+        );
+        fs::write(dir.join("fast_cs.dxil"), fast_cs).unwrap();
+        fs::write(dir.join("fast_vs.dxil"), fast_vs).unwrap();
+        fs::write(dir.join("meta.bin"), meta.to_le_bytes()).unwrap();
+        let exp = FallbackBundleExpectation {
+            layout_hash: layout,
+            packed_attr: true,
+            bundle_crc: meta.bundle_crc32,
+            max_verts: meta.fallback.max_verts,
+            max_prims: meta.fallback.max_prims,
+            vertex_bytes: meta.fallback.vertex_bytes,
+            max_groups: meta.fallback.max_groups,
+            idx_region: meta.fallback.idx_region,
+        };
+        assert!(load_fallback_bundle_validated(&dir, &exp).is_some());
+        // Tamper a fast artifact only (fallback artifacts/meta untouched):
+        // the full bundle CRC recomputation must reject it fail-closed.
+        fs::write(dir.join("fast_cs.dxil"), b"FULL_FAST_CX").unwrap();
+        assert!(load_fallback_bundle_validated(&dir, &exp).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

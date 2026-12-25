@@ -22,7 +22,9 @@
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -1108,6 +1110,30 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
     emulated
 }
 
+/// Runs the emulated `ExecuteIndirect` under a panic boundary. A mesh
+/// signature must never degrade to `NotMesh` (which would forward to native
+/// `ExecuteIndirect`), so any panic on a mesh signature becomes `Failed`.
+fn resolve_indirect_outcome(
+    is_mesh: bool,
+    run: impl FnOnce() -> ExecuteIndirectOutcome,
+) -> ExecuteIndirectOutcome {
+    match std::panic::catch_unwind(AssertUnwindSafe(run)) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let outcome = if is_mesh {
+                ExecuteIndirectOutcome::Failed
+            } else {
+                ExecuteIndirectOutcome::NotMesh
+            };
+            logging::warn(format_args!(
+                "stage=mesh_indirect_panic is_mesh={} outcome={:?}",
+                is_mesh, outcome
+            ));
+            outcome
+        }
+    }
+}
+
 /// Emulates `ExecuteIndirect` when the command signature contains
 /// `DISPATCH_MESH`.
 ///
@@ -1122,20 +1148,23 @@ pub unsafe fn handle_execute_indirect(
     count_buf: *mut c_void,
     count_off: u64,
 ) -> ExecuteIndirectOutcome {
-    // SAFETY: Caller guarantees all COM pointers are valid per contract; the
-    // closure resolves the command list's unhooked ops lazily.
-    let outcome = unsafe {
-        atole_mh::try_handle_execute_indirect_mesh(
-            pc_list as *mut ID3D12GraphicsCommandList,
-            sig,
-            max_count,
-            args as *mut ID3D12Resource,
-            args_off,
-            count_buf as *mut ID3D12Resource,
-            count_off,
-            || make_cl_ops(pc_list),
-        )
-    };
+    let is_mesh = atole_mh::is_mesh_command_signature(sig);
+    let outcome = resolve_indirect_outcome(is_mesh, || {
+        // SAFETY: Caller guarantees all COM pointers are valid per contract;
+        // the closure resolves the command list's unhooked ops lazily.
+        unsafe {
+            atole_mh::try_handle_execute_indirect_mesh(
+                pc_list as *mut ID3D12GraphicsCommandList,
+                sig,
+                max_count,
+                args as *mut ID3D12Resource,
+                args_off,
+                count_buf as *mut ID3D12Resource,
+                count_off,
+                || make_cl_ops(pc_list),
+            )
+        }
+    });
     match outcome {
         ExecuteIndirectOutcome::Emulated => {
             INDIRECT_EMULATED.fetch_add(1, Ordering::Relaxed);
@@ -1148,6 +1177,72 @@ pub unsafe fn handle_execute_indirect(
         }
     }
     outcome
+}
+
+// ---------------------------------------------------------------------------
+// ExecuteCommandLists panic-safe TLS trampoline
+// ---------------------------------------------------------------------------
+
+type RawExecuteCommandLists =
+    unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+thread_local! {
+    /// Active unhooked `ExecuteCommandLists` original for this thread.
+    static EXECUTE_LISTS_ORIG: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Whether the real original was already invoked for this call.
+    static EXECUTE_LISTS_ORIG_CALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+// SAFETY: invoked only as the `orig` callback passed to atole-mh on the thread
+// that armed `EXECUTE_LISTS_ORIG`; arguments obey the D3D12 contract.
+unsafe extern "system" fn execute_command_lists_trampoline(
+    queue: *mut ID3D12CommandQueue,
+    num_lists: u32,
+    lists: *const *mut ID3D12CommandList,
+) {
+    let Some(orig_addr) = EXECUTE_LISTS_ORIG.with(|cell| cell.get()) else {
+        return;
+    };
+    EXECUTE_LISTS_ORIG_CALLED.with(|cell| cell.set(true));
+    // SAFETY: `orig_addr` is the caller-provided unhooked original function
+    // with the same ABI shape as `RawExecuteCommandLists`.
+    let orig: RawExecuteCommandLists = unsafe { core::mem::transmute(orig_addr) };
+    // SAFETY: arguments forwarded verbatim from the caller through atole-mh.
+    unsafe { orig(queue as *mut c_void, num_lists, lists as *const *mut c_void) };
+}
+
+/// Runs `body` with the TLS trampoline armed, catching panics so a failed
+/// emulation never crosses FFI. If the original was not yet invoked, the
+/// unhooked method is called directly exactly once; if it already ran, it is
+/// never called again (never double-submit the same lists).
+unsafe fn run_execute_command_lists_guarded(
+    queue: *mut c_void,
+    num_lists: u32,
+    lists: *const *mut c_void,
+    orig: RawExecuteCommandLists,
+    body: impl FnOnce(atole_mh::PfnQueueExecuteCommandLists),
+) {
+    let orig_addr = orig as usize;
+    let prev_orig = EXECUTE_LISTS_ORIG.with(|cell| cell.replace(Some(orig_addr)));
+    let prev_called = EXECUTE_LISTS_ORIG_CALLED.with(|cell| cell.replace(false));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        body(execute_command_lists_trampoline)
+    }));
+    let orig_called = EXECUTE_LISTS_ORIG_CALLED.with(|cell| cell.replace(prev_called));
+    EXECUTE_LISTS_ORIG.with(|cell| cell.set(prev_orig));
+    if result.is_err() {
+        if orig_called {
+            logging::warn(format_args!(
+                "stage=mesh_execute_command_lists_panic original_called=true status=not_resubmitted"
+            ));
+        } else {
+            logging::warn(format_args!(
+                "stage=mesh_execute_command_lists_panic original_called=false status=fallback_forward"
+            ));
+            // SAFETY: same D3D12 ExecuteCommandLists contract as the caller.
+            unsafe { orig(queue, num_lists, lists) };
+        }
+    }
 }
 
 /// Queue `ExecuteCommandLists` wrapper: forwards through
@@ -1163,17 +1258,16 @@ pub unsafe fn handle_execute_command_lists(
     lists: *const *mut c_void,
     orig: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void),
 ) {
-    // SAFETY: The `PfnQueueExecuteCommandLists` signature is ABI-identical to
-    // `orig` (only typed `ID3D12CommandQueue`/`ID3D12CommandList` pointers).
-    let typed_orig: atole_mh::PfnQueueExecuteCommandLists = unsafe { core::mem::transmute(orig) };
-    // SAFETY: Caller guarantees queue/list pointers and `typed_orig`.
+    // SAFETY: Caller guarantees queue/list pointers and the D3D12 contract.
     unsafe {
-        atole_mh::handle_execute_command_lists(
-            queue as *mut ID3D12CommandQueue,
-            num_lists,
-            lists as *const *mut ID3D12CommandList,
-            typed_orig,
-        );
+        run_execute_command_lists_guarded(queue, num_lists, lists, orig, |trampoline| {
+            atole_mh::handle_execute_command_lists(
+                queue as *mut ID3D12CommandQueue,
+                num_lists,
+                lists as *const *mut ID3D12CommandList,
+                trampoline,
+            );
+        });
     }
 }
 
@@ -1426,15 +1520,20 @@ pub unsafe fn register_title_va_backing(
             std::mem::transmute(*vtbl.add(11));
         get_va(resource)
     };
-    // SAFETY: keeps one owning reference for the registry entry.
-    unsafe { add_ref_raw(resource) };
     let previous = {
         let Ok(mut map) = title_va_map().write() else {
-            // SAFETY: undo the reference added above if the lock is poisoned.
-            unsafe { release_raw(resource) };
             return;
         };
         let previous = map.get(&title_va).map(|entry| entry.resource);
+        if previous == Some(resource as usize) {
+            // Re-registering the same resource under the same title VA keeps
+            // the existing registry reference; only the metadata changes.
+            insert_title_va_backing_into(&mut map, title_va, size, resource, gpu_va, desc);
+            return;
+        }
+        // SAFETY: keeps one owning reference for the registry entry. AddRef
+        // does not call back into atole while the map lock is held.
+        unsafe { add_ref_raw(resource) };
         insert_title_va_backing_into(&mut map, title_va, size, resource, gpu_va, desc);
         previous
     };
@@ -1524,6 +1623,64 @@ fn title_va_for_resource_from(
     map.iter()
         .find(|(_, entry)| entry.resource == ptr)
         .map(|(&base, entry)| (base, entry.size))
+}
+
+/// Pure registry lookup: number of title-VA entries owned by `resource`.
+fn title_va_ref_count_for_resource_from(
+    map: &std::collections::BTreeMap<u64, TitleVaBacking>,
+    resource: usize,
+) -> usize {
+    if resource == 0 {
+        return 0;
+    }
+    map.values()
+        .filter(|entry| entry.resource == resource)
+        .count()
+}
+
+/// Pure registry cleanup: removes every entry backed by `resource` and
+/// returns the removed title virtual addresses.
+fn remove_title_va_backings_for_resource_from(
+    map: &mut std::collections::BTreeMap<u64, TitleVaBacking>,
+    resource: usize,
+) -> Vec<u64> {
+    if resource == 0 {
+        return Vec::new();
+    }
+    let removed: Vec<u64> = map
+        .iter()
+        .filter(|(_, entry)| entry.resource == resource)
+        .map(|(&base, _)| base)
+        .collect();
+    for base in &removed {
+        map.remove(base);
+    }
+    removed
+}
+
+/// Number of title-VA registry entries (and therefore registry-owned COM
+/// references) attached to `resource`.
+pub(crate) fn title_va_ref_count_for_resource(resource: *mut c_void) -> usize {
+    if resource.is_null() {
+        return 0;
+    }
+    title_va_map().read().map_or(0, |map| {
+        title_va_ref_count_for_resource_from(&map, resource as usize)
+    })
+}
+
+/// Removes every title-VA entry backed by `resource` and returns how many
+/// owning references the caller must release through the resource's original
+/// `Release`.
+pub(crate) fn remove_title_va_backings_for_resource(resource: *mut c_void) -> usize {
+    if resource.is_null() {
+        return 0;
+    }
+    let mut map = match title_va_map().write() {
+        Ok(map) => map,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    remove_title_va_backings_for_resource_from(&mut map, resource as usize).len()
 }
 
 pub fn title_va_backing_count() -> usize {
@@ -2113,6 +2270,35 @@ mod tests {
     }
 
     #[test]
+    fn title_va_cleanup_removes_every_entry_for_a_resource() {
+        let mut map = std::collections::BTreeMap::new();
+        let desc = D3D12ResourceDesc::default();
+        let first = 0x3000_0000usize as *mut c_void;
+        let second = 0x3000_1000usize as *mut c_void;
+        insert_title_va_backing_into(&mut map, 0x10_0000_0000, 4096, first, 0xAA, &desc);
+        insert_title_va_backing_into(&mut map, 0x20_0000_0000, 4096, first, 0xBB, &desc);
+        insert_title_va_backing_into(&mut map, 0x30_0000_0000, 4096, second, 0xCC, &desc);
+        assert_eq!(title_va_ref_count_for_resource_from(&map, first as usize), 2);
+        assert_eq!(
+            title_va_ref_count_for_resource_from(&map, second as usize),
+            1
+        );
+        assert_eq!(title_va_ref_count_for_resource_from(&map, 0), 0);
+
+        let removed =
+            remove_title_va_backings_for_resource_from(&mut map, first as usize);
+        assert_eq!(removed, vec![0x10_0000_0000, 0x20_0000_0000]);
+        assert_eq!(title_va_ref_count_for_resource_from(&map, first as usize), 0);
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            title_va_ref_count_for_resource_from(&map, second as usize),
+            1
+        );
+        assert!(remove_title_va_backings_for_resource_from(&mut map, first as usize).is_empty());
+        assert!(remove_title_va_backings_for_resource_from(&mut map, 0).is_empty());
+    }
+
+    #[test]
     fn stream_topology_sanitizer_rewrites_console_subobject_14() {
         let console_word = u64::from_le_bytes([14, 0, 0, 0, 19, 0, 0, 0]);
         let mut words: Vec<u64> = vec![console_word, 0, 0];
@@ -2134,5 +2320,88 @@ mod tests {
         };
         assert!(sanitize_stream_topology(&pc_desc).is_none());
         assert!(sanitize_stream_topology(ptr::null()).is_none());
+    }
+
+    static EXEC_GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static EXEC_GUARD_TEST_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    // SAFETY: test stub matching the `ExecuteCommandLists` contract; it only
+    // counts invocations and never dereferences its arguments.
+    unsafe extern "system" fn exec_guard_test_orig(
+        _queue: *mut c_void,
+        _num: u32,
+        _lists: *const *mut c_void,
+    ) {
+        EXEC_GUARD_TEST_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn execute_command_lists_trampoline_never_double_submits_on_panic() {
+        let _g = EXEC_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Normal path invokes the real original exactly once.
+        EXEC_GUARD_TEST_CALLS.store(0, Ordering::SeqCst);
+        // SAFETY: test stub contract; null queue/lists are never dereferenced.
+        unsafe {
+            run_execute_command_lists_guarded(
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                exec_guard_test_orig,
+                |tramp| {
+                    tramp(ptr::null_mut(), 0, ptr::null());
+                },
+            );
+        }
+        assert_eq!(EXEC_GUARD_TEST_CALLS.load(Ordering::SeqCst), 1);
+
+        // Panic before the original ran: fallback forwards once.
+        EXEC_GUARD_TEST_CALLS.store(0, Ordering::SeqCst);
+        // SAFETY: test stub contract; closure panics before invoking trampoline.
+        unsafe {
+            run_execute_command_lists_guarded(
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                exec_guard_test_orig,
+                |_| panic!("synthetic pre-original panic"),
+            );
+        }
+        assert_eq!(EXEC_GUARD_TEST_CALLS.load(Ordering::SeqCst), 1);
+
+        // Panic after the original ran: must not resubmit the same lists.
+        EXEC_GUARD_TEST_CALLS.store(0, Ordering::SeqCst);
+        // SAFETY: test stub contract; closure calls trampoline then panics.
+        unsafe {
+            run_execute_command_lists_guarded(
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                exec_guard_test_orig,
+                |tramp| {
+                    tramp(ptr::null_mut(), 0, ptr::null());
+                    panic!("synthetic post-original panic");
+                },
+            );
+        }
+        assert_eq!(EXEC_GUARD_TEST_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn execute_indirect_mesh_panic_maps_to_failed_never_not_mesh() {
+        let mesh = resolve_indirect_outcome(true, || panic!("synthetic mesh panic"));
+        assert_eq!(mesh, ExecuteIndirectOutcome::Failed);
+        assert!(!matches!(
+            mesh,
+            ExecuteIndirectOutcome::NotMesh | ExecuteIndirectOutcome::Emulated
+        ));
+        let non_mesh = resolve_indirect_outcome(false, || panic!("synthetic non-mesh panic"));
+        assert_eq!(non_mesh, ExecuteIndirectOutcome::NotMesh);
+        assert_eq!(
+            resolve_indirect_outcome(true, || ExecuteIndirectOutcome::Emulated),
+            ExecuteIndirectOutcome::Emulated
+        );
     }
 }

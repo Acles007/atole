@@ -1777,6 +1777,17 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
+/// Whether a mask that holds lanes outside EXEC where it is written gives zero when read as
+/// data: only under the RT-miss policy ([`super::sites::missed`]), in a program with an
+/// inlined ray-tracing walk (node tests in [`crate::resource::Resources::bvh`]), on the
+/// retry [`super::emit`] makes after every other form refused with [`MASK_ELSEWHERE`].
+/// On a host without DXR no structure view is bound and every query misses (`descriptor_data`
+/// zeroes the walk's structure address the same way), so a walk's lane mask that a ballot
+/// cannot reconstruct is read as no lanes set instead of dropping the program.
+fn missed_mask_elsewhere_zero(missed: bool, has_walk: bool) -> bool {
+    missed && has_walk
+}
+
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
 /// Per IR block: every lane of the wave that started the program runs it â€“ no per-lane branch
@@ -2163,6 +2174,19 @@ thread_local! {
 /// when `f` returns or unwinds (a compile worker that catches a panic goes on with it).
 pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
     crate::with_translation_setting(&SPLIT_JOINS, true, f)
+}
+
+thread_local! {
+    /// See [`with_missed_lane_masks`].
+    static MISSED_LANE_MASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a lane mask that holds lanes outside EXEC where it is written read as zero
+/// when read as data, under the RT-miss policy in a program with an inlined ray-tracing walk
+/// ([`missed_mask_elsewhere_zero`]). [`super::emit`] retries with this once the normal forms
+/// refused the program with [`MASK_ELSEWHERE`]; every other program is still refused.
+pub(super) fn with_missed_lane_masks<T>(f: impl FnOnce() -> T) -> T {
+    crate::with_translation_setting(&MISSED_LANE_MASKS, true, f)
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -6234,6 +6258,15 @@ impl<'a> Lower<'a> {
         if !self.x.st.active.contains(&lo) && !whole && !local_body {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
+            }
+            if MISSED_LANE_MASKS.get()
+                && missed_mask_elsewhere_zero(super::sites::missed(), !self.x.res.bvh.is_empty())
+            {
+                // RT-miss policy: every query of a walk with this program misses, so a mask
+                // of its lanes that a ballot cannot reconstruct reads as no lanes set.
+                let zero = self.s.m.i32(0);
+                self.ballots.insert(lo, (zero, zero));
+                return Ok(zero);
             }
             return Err(MASK_ELSEWHERE);
         }
@@ -21394,6 +21427,202 @@ mod s_buffer_load_tests {
             run_child("no_miss", false);
             run_child("miss_table", true);
             run_child("miss_descriptor", true);
+        }
+    }
+
+    mod mask_elsewhere_tests {
+        use super::*;
+        use crate::ShaderError;
+        use crate::emit::lower::MASK_ELSEWHERE;
+        use crate::emit::lower::int_image_load_tests::dxil_names;
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        use crate::{io, ir, resource, structure};
+
+        const CHILD: &str = "ATOLE_LOWER_MASK_ELSEWHERE_TEST";
+        const RT_ENV: [&str; 2] = ["LARP_RT_MISS", "ATOLE_RT_MISS"];
+
+        /// `s_and_saveexec_b64 sdst, vcc` (SOP1 0x24), wave64.
+        const fn s_and_saveexec_b64_vcc(sdst: u8) -> u32 {
+            0xBE80_0000 | (sdst as u32) << 16 | 0x24 << 8 | 106
+        }
+
+        /// `s_not_b64 sdst, exec` (SOP1 0x08), wave64.
+        const fn s_not_b64_exec(sdst: u8) -> u32 {
+            0xBE80_0000 | (sdst as u32) << 16 | 0x08 << 8 | 126
+        }
+
+        /// `s_mov_b32 sdst, literal`.
+        const fn s_mov_b32_lit(sdst: u8, lit: u32) -> [u32; 2] {
+            [0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | 0xFF, lit]
+        }
+
+        /// `v_cmp_eq_u32 vcc, 0, v0` (VOPC 0xC2), wave64.
+        const fn v_cmp_eq_u32_vcc_v0() -> u32 {
+            0x7C00_0000 | 0xC2 << 17 | 128
+        }
+
+        /// `image_bvh_intersect_ray v[12:15], v[0:10], s[32:39]` (MIMG 0xe6, NSA off).
+        const fn image_bvh_intersect_ray() -> [u32; 2] {
+            [0x3C << 26 | 0x66 << 18 | 0xF << 8 | 1, (32 >> 2) << 16 | 12 << 8]
+        }
+
+        /// A wave64 compute program: `~EXEC` is written to `s[20:21]` after EXEC is a VALU
+        /// compare's mask, then read as data by `v_mov_b32 v0, s20` and stored to a UAV.
+        /// With `has_walk`, an `image_bvh_intersect_ray` over a descriptor made of constants
+        /// gives the program a tracked inlined walk (`Resources::bvh`).
+        fn program(has_walk: bool) -> Result<Vec<u8>, ShaderError> {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            if has_walk {
+                words.extend([s_mov_b32(32, 0x80), s_mov_b32(33, 0x80)]); // word 0, word 1 = 0
+                words.extend_from_slice(&s_mov_b32_lit(35, 0x8100_0000)); // type 8, barycentrics
+                for v in 0..11u8 {
+                    words.push(v_mov_b32(v, 0x80)); // v[0:10] = 0
+                }
+                words.extend_from_slice(&image_bvh_intersect_ray());
+            }
+            words.push(v_mov_b32(0, 0x80));
+            words.push(v_cmp_eq_u32_vcc_v0());
+            words.push(s_and_saveexec_b64_vcc(24));
+            words.push(s_not_b64_exec(20));
+            words.push(v_mov_b32(0, 20));
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            assert_eq!(!res.bvh.is_empty(), has_walk, "walk tracked");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container {
+                digest: [0; 16],
+                version: (0, 0),
+                size: 0,
+                parts: Vec::new(),
+                raw: &[],
+            };
+            let shader = super::super::super::emit(&c, &native, &p, &st, &stage_io, &res)?;
+            if let Ok(mut v) = super::super::super::validator::Validator::load(
+                super::super::super::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            Ok(shader.dxil)
+        }
+
+        fn run_child(mode: &str, rt_miss: bool) {
+            let test = "mask_elsewhere_policy";
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            for name in RT_ENV {
+                cmd.env_remove(name);
+            }
+            if rt_miss {
+                cmd.env("LARP_RT_MISS", "1");
+            }
+            let output = cmd
+                .args([test, "--nocapture"])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child {mode} failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn assert_mask_elsewhere(result: Result<Vec<u8>, ShaderError>) {
+            let err = result.expect_err("expected the MASK_ELSEWHERE refusal");
+            assert!(
+                matches!(
+                    err,
+                    ShaderError::Unsupported { what, .. } if what == MASK_ELSEWHERE
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[test]
+        fn missed_mask_elsewhere_zero_needs_both_policy_and_walk() {
+            assert!(super::super::missed_mask_elsewhere_zero(true, true));
+            assert!(!super::super::missed_mask_elsewhere_zero(true, false));
+            assert!(!super::super::missed_mask_elsewhere_zero(false, true));
+            assert!(!super::super::missed_mask_elsewhere_zero(false, false));
+        }
+
+        #[test]
+        fn mask_elsewhere_policy() {
+            super::super::TEST_HOST_WAVE32.set(Some(false));
+            if let Ok(mode) = std::env::var(CHILD) {
+                match mode.as_str() {
+                    "miss" => {
+                        assert!(super::super::super::sites::missed());
+                        let dxil = program(true).expect("walk lane mask under RT miss");
+                        let loads = inspect_loads(&dxil);
+                        assert!(loads.stored.contains(&Some(0)), "{loads:?}");
+                        assert!(
+                            !dxil_names(&dxil)
+                                .iter()
+                                .any(|n| n == "dx.op.waveActiveBallot"),
+                            "the masked read was balloted instead of zeroed"
+                        );
+                    }
+                    "no_miss" => {
+                        assert!(!super::super::super::sites::missed());
+                        assert_mask_elsewhere(program(true));
+                    }
+                    "miss_no_walk" => {
+                        assert!(super::super::super::sites::missed());
+                        assert_mask_elsewhere(program(false));
+                    }
+                    other => panic!("unknown child mode {other}"),
+                }
+                return;
+            }
+            run_child("miss", true);
+            run_child("no_miss", false);
+            run_child("miss_no_walk", true);
         }
     }
 }

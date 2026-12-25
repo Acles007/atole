@@ -4232,11 +4232,17 @@ pub fn add_group_offset(
 ) -> Result<GroupOffsetResult, DxilError> {
     ensure_type(m, "%dx.types.Handle", "{ i8* }");
     ensure_type(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
-    ensure_type(m, "%struct.EmuGroupOffset", "{ <3 x i32> }");
+    // 16-byte CBV (`[ox,oy,oz,nx]`): dword 3 carries `nx` (>= 1 on direct
+    // DispatchMesh, 0 on ExecuteIndirect where the engine binds zeros) so the
+    // FAST VS can select magic vs udiv division from the CBV instead of
+    // reading past the 12-byte indirect argument record. DXC validates
+    // `extractvalue ..., 3` only when the declared CBV size covers 16 B; the
+    // engine upload slot already provides 6 dwords (256 B slot).
+    ensure_type(m, "%struct.EmuGroupOffset", "{ <4 x i32> }");
     let mut lst = m.list_of(&res[2])?;
     let cbv_id = lst.len() as i64;
     let nid = m.add_md(&format!(
-        "!{{i32 {cbv_id}, %struct.EmuGroupOffset* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, i32 12, null}}"
+        "!{{i32 {cbv_id}, %struct.EmuGroupOffset* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, i32 16, null}}"
     ));
     lst.push(format!("!{nid}"));
     res[2] = format!("!{}", m.add_md(&format!("!{{{}}}", lst.join(", "))));
@@ -4268,7 +4274,7 @@ pub fn add_group_offset(
         );
         let _ = writeln!(
             out,
-            "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hc, %dx.types.ResourceProperties {{ i32 13, i32 12 }})"
+            "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hc, %dx.types.ResourceProperties {{ i32 13, i32 16 }})"
         );
     }
     let _ = writeln!(
@@ -4293,8 +4299,9 @@ pub struct GroupBoundsResult {
 /// - index 0 -> `%emu.ox`, `%emu.oy`, `%emu.oz`, `%emu.dimx` (`nx`)
 /// - index 1 -> `%emu.dimy` (`ny`), `%emu.dimz` (`nz`)
 ///
-/// Used by the Tier-0 direct pull-VS converter. The legacy 3-dword
-/// [`add_group_offset`] layout is intentionally left untouched.
+/// Used by the Tier-0 direct pull-VS converter. Its own 24-byte
+/// `%struct.EmuGroupBounds` / `<6 x i32>` layout is independent from
+/// [`add_group_offset`] (which now declares a 16-byte `<4 x i32>` CBV).
 pub fn add_group_bounds(
     m: &mut IrModule,
     res: &mut [String],

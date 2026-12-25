@@ -21,9 +21,10 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::panic::AssertUnwindSafe;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use atole_amd_fallback::{far_shadow_mesh, ShadowSkip};
 use atole_mh::ExecuteIndirectOutcome;
 use mh_d3d12_raw::guids::{
     guid_eq, IID_ID3D12_COMMAND_LIST, IID_ID3D12_DEVICE_CHILD, IID_ID3D12_GRAPHICS_COMMAND_LIST6,
@@ -127,6 +128,15 @@ const _: () = assert!(core::mem::offset_of!(ConsoleList, newer) == 1376);
 const _: () = assert!(core::mem::offset_of!(ConsoleList, state) == INLINE_SIZE);
 const _: () = assert!(size_of::<ConsoleList>() == INLINE_SIZE + size_of::<*mut ListState>());
 
+/// Per-command-list far-shadow guard state (`ATOLE_SKIP_SHADOW_MESH`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ShadowMeshState {
+    /// Resource size `(width, height)` of the DSV bound with zero RTVs.
+    depth_only_size: Option<(u32, u32)>,
+    /// First viewport `[x, y, width, height]` bound on the list.
+    first_viewport: Option<[f32; 4]>,
+}
+
 /// Immutable per-wrapper state kept outside the title-visible layout.
 struct ListState {
     pc_list: *mut c_void,
@@ -136,6 +146,8 @@ struct ListState {
     newer: bool,
     private: Mutex<Vec<([u8; 16], Vec<u8>)>>,
     uploads: Mutex<Vec<Vec<u8>>>,
+    /// Shadow-cascade skip tracking (cleared on Reset/ClearState/destroy).
+    shadow_mesh: Mutex<ShadowMeshState>,
 }
 
 #[derive(Default)]
@@ -298,6 +310,72 @@ unsafe fn pc_of(this: *mut ConsoleList) -> *mut c_void {
     state_of(this).map_or(ptr::null_mut(), |state| state.pc_list)
 }
 
+// ---------------------------------------------------------------------------
+// Far-shadow mesh skip guard (`ATOLE_SKIP_SHADOW_MESH=far|all|off|keep=N`)
+// ---------------------------------------------------------------------------
+
+static SHADOW_MESH_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic count of mesh draws omitted by the far-shadow guard.
+pub fn shadow_mesh_skipped_count() -> u64 {
+    SHADOW_MESH_SKIPS.load(Ordering::Relaxed)
+}
+
+/// Pure decision helper: skips a mesh draw only when the bound target is a
+/// depth-only atlas cell that [`far_shadow_mesh`] classifies as far. Missing
+/// depth-only/viewport state, non-square viewports, non-atlas depth maps and
+/// `ShadowSkip::Off` all keep the draw.
+fn should_skip_shadow_mesh(skip: ShadowSkip, state: &ShadowMeshState) -> bool {
+    let Some((depth_w, depth_h)) = state.depth_only_size else {
+        return false;
+    };
+    let Some([vp_x, vp_y, vp_w, vp_h]) = state.first_viewport else {
+        return false;
+    };
+    far_shadow_mesh(skip, depth_w, depth_h, vp_x, vp_y, vp_w, vp_h)
+}
+
+fn clear_shadow_mesh_state(state: &ListState) {
+    let mut guard = state
+        .shadow_mesh
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = ShadowMeshState::default();
+}
+
+/// Releases the upload blocks allocated through `AllocateUpload` for the
+/// previous recording session. Pointers returned from `AllocateUpload` are
+/// only valid until the command list is reset/closed.
+fn clear_list_uploads(state: &ListState) {
+    state
+        .uploads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+// SAFETY: `this` is null or our live console list wrapper pointer.
+unsafe fn shadow_mesh_should_skip(this: *mut ConsoleList) -> bool {
+    let skip = crate::d3d12_host::runtime_shadow_skip();
+    if skip == ShadowSkip::Off {
+        return false;
+    }
+    let Some(state) = state_of(this) else {
+        return false;
+    };
+    let guard = state
+        .shadow_mesh
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    should_skip_shadow_mesh(skip, &guard)
+}
+
+/// Only `NotMesh` ExecuteIndirect calls may fall through to the host slot;
+/// emulated and failed mesh signatures never reach native dispatch.
+fn execute_indirect_forwards_native(outcome: ExecuteIndirectOutcome) -> bool {
+    matches!(outcome, ExecuteIndirectOutcome::NotMesh)
+}
+
 /// Reads a raw function pointer from `pc`'s vtable at `slot`.
 unsafe fn pc_slot(pc: *mut c_void, slot: usize) -> Option<*const ()> {
     if pc.is_null() {
@@ -383,7 +461,11 @@ unsafe fn release_wrapper(
                 crate::d3d12_host::forget_list_root_context(pc_list);
             }
             if !state_ptr.is_null() {
-                drop(Box::from_raw(state_ptr));
+                // SAFETY: `state_ptr` is our live boxed ListState until dropped.
+                clear_shadow_mesh_state(unsafe { &*state_ptr });
+                clear_list_uploads(unsafe { &*state_ptr });
+                // SAFETY: last reference; reclaim the per-wrapper state.
+                drop(unsafe { Box::from_raw(state_ptr) });
             }
             if !pc_list.is_null() {
                 release_pc(pc_list);
@@ -555,6 +637,7 @@ unsafe fn create_command_list_x_inner(
         newer,
         private: Mutex::new(Vec::new()),
         uploads: Mutex::new(Vec::new()),
+        shadow_mesh: Mutex::new(ShadowMeshState::default()),
     });
     let list = Box::new(ConsoleList {
         functions: table.as_ptr(),
@@ -900,6 +983,10 @@ unsafe fn reset_core(
     )
     .unwrap_or(E_FAIL);
     if hr >= 0 {
+        if let Some(state) = state_of(this) {
+            clear_shadow_mesh_state(state);
+            clear_list_uploads(state);
+        }
         crate::d3d12_host::forget_list_root_context(pc);
         if !real_pipeline.is_null() {
             crate::d3d12_host::note_list_pso(pc, real_pipeline);
@@ -947,6 +1034,9 @@ unsafe extern "system" fn list_reset_x(
 unsafe extern "system" fn list_clear_state(this: *mut ConsoleList, pso: *mut c_void) {
     trace("op=clear_state");
     catch_ffi(11, (), || unsafe {
+        if let Some(state) = state_of(this) {
+            clear_shadow_mesh_state(state);
+        }
         let pc = pc_of(this);
         if pc.is_null() {
             return;
@@ -983,6 +1073,21 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
             ));
         }
         if !is_emu {
+            let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
+            if !pso.is_null()
+                && (g_active || c_active)
+                && atole_mh::track::tracked_pso(pc as usize) == pso as usize
+            {
+                // Same non-emulated PSO while emulation owns host state: no
+                // need to restore/bind the host state just to re-set it.
+                if trace_on() {
+                    crate::logging::info(format_args!(
+                        "stage=trace_cl op=set_pipeline_state_unchanged pso=0x{:x}",
+                        pso as usize
+                    ));
+                }
+                return;
+            }
             crate::mh_bridge::flush_pending_if_any(pc);
             crate::mh_bridge::restore_host_state_if_active(pc, true, true);
         }
@@ -1161,6 +1266,15 @@ unsafe fn dispatch_mesh_core(this: *mut ConsoleList, x: u32, y: u32, z: u32) {
     if pc.is_null() {
         return;
     }
+    if shadow_mesh_should_skip(this) {
+        SHADOW_MESH_SKIPS.fetch_add(1, Ordering::Relaxed);
+        if trace_on() {
+            crate::logging::info(format_args!(
+                "stage=trace_cl op=dispatch_mesh_skipped_shadow x={x} y={y} z={z}"
+            ));
+        }
+        return;
+    }
     let _ = crate::mh_bridge::handle_dispatch_mesh(pc, x, y, z);
 }
 
@@ -1228,6 +1342,15 @@ unsafe extern "system" fn list_execute_indirect(
             }
             return;
         }
+        if atole_mh::is_mesh_command_signature(signature) && shadow_mesh_should_skip(this) {
+            SHADOW_MESH_SKIPS.fetch_add(1, Ordering::Relaxed);
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=execute_indirect_skipped_shadow max={max_count}"
+                ));
+            }
+            return;
+        }
         let outcome = crate::mh_bridge::handle_execute_indirect(
             pc,
             signature,
@@ -1237,30 +1360,27 @@ unsafe extern "system" fn list_execute_indirect(
             count,
             count_offset,
         );
-        match outcome {
-            ExecuteIndirectOutcome::Emulated | ExecuteIndirectOutcome::Failed => {}
-            ExecuteIndirectOutcome::NotMesh => {
-                crate::mh_bridge::flush_emu_state_if_active(pc);
-                let _ = pc_call!(
-                    pc,
-                    59,
-                    unsafe extern "system" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        u32,
-                        *mut c_void,
-                        u64,
-                        *mut c_void,
-                        u64,
-                    ),
-                    signature,
-                    max_count,
-                    args,
-                    args_offset,
-                    count,
-                    count_offset
-                );
-            }
+        if execute_indirect_forwards_native(outcome) {
+            crate::mh_bridge::flush_emu_state_if_active(pc);
+            let _ = pc_call!(
+                pc,
+                59,
+                unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    u32,
+                    *mut c_void,
+                    u64,
+                    *mut c_void,
+                    u64,
+                ),
+                signature,
+                max_count,
+                args,
+                args_offset,
+                count,
+                count_offset
+            );
         }
     });
 }
@@ -1328,6 +1448,7 @@ unsafe extern "system" fn list_copy_texture_region(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        atole_mh::notify_resource_mutated(dst as usize);
         let _ = pc_call!(
             pc,
             16,
@@ -1367,6 +1488,7 @@ unsafe extern "system" fn list_copy_texture_region_x(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        atole_mh::notify_resource_mutated(dst as usize);
         let _ = pc_call!(
             pc,
             16,
@@ -1482,6 +1604,7 @@ unsafe extern "system" fn list_resolve_subresource(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        atole_mh::notify_resource_mutated(dst as usize);
         let _ = pc_call!(
             pc,
             19,
@@ -1544,6 +1667,21 @@ unsafe extern "system" fn list_rs_set_viewports(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        let first_viewport = if count > 0 && !viewports.is_null() {
+            // SAFETY: the title passes `count` readable console viewports;
+            // each viewport is six f32 values (x, y, w, h, min_z, max_z).
+            let raw = *(viewports as *const [f32; 6]);
+            Some([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            None
+        };
+        if let Some(state) = state_of(this) {
+            let mut guard = state
+                .shadow_mesh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.first_viewport = first_viewport;
+        }
         if trace_on() {
             static LOGGED: std::sync::atomic::AtomicU32 =
                 std::sync::atomic::AtomicU32::new(0);
@@ -1856,6 +1994,18 @@ unsafe extern "system" fn list_om_set_render_targets(
             translated_depth =
                 crate::console_heap::translate_cpu_handle(*depth);
         }
+        let depth_only_size = if count == 0 && has_depth && translated_depth != 0 {
+            crate::d3d12_host::dsv_dimensions(translated_depth)
+        } else {
+            None
+        };
+        if let Some(state) = state_of(this) {
+            let mut guard = state
+                .shadow_mesh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.depth_only_size = depth_only_size;
+        }
         let mut pc_count = count;
         let pc_handles: *const D3D12CpuDescriptorHandle = if one_range != 0
             && !handles.is_null()
@@ -2163,6 +2313,23 @@ unsafe fn set_root_signature_core(
     let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
     let active = if graphics { g_active } else { c_active };
     if active {
+        if atole_mh::track::root_signature_unchanged_while_active(
+            pc as usize,
+            graphics,
+            rs as usize,
+        ) {
+            // Re-setting the same root signature while emulation owns this
+            // stage is a no-op: keep the emulated bindings cached so the host
+            // root signature is not bounced (host_gfx_rs/emu_gfx_rs ping-pong)
+            // and a later host restore still replays the tracked state.
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=set_root_signature_unchanged graphics={graphics} rs=0x{:x}",
+                    rs as usize
+                ));
+            }
+            return;
+        }
         if graphics {
             crate::mh_bridge::prepare_new_graphics_root_signature(pc);
         } else {
@@ -2537,6 +2704,26 @@ unsafe fn set_root_va_core(
     crate::mh_bridge::flush_pending_if_any(pc);
     crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
     atole_mh::track::on_cmd_root_va(pc as usize, graphics, va_kind, slot_index, address);
+    // Resolve the host root parameter first so unused slots never trigger a
+    // title-memory shadow upload/copy.
+    let lookup = crate::d3d12_host::host_root_param(
+        pc,
+        graphics,
+        va_kind.min(2) as u8,
+        slot_index,
+    );
+    let (host_param, is_host_binding) = match lookup {
+        crate::d3d12_host::RootParamLookup::Host(host_param) => (host_param, true),
+        crate::d3d12_host::RootParamLookup::Unused => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_va_unused graphics={graphics} kind={va_kind} title_slot={slot_index} title_va=0x{address:x}"
+                ));
+            }
+            return;
+        }
+        crate::d3d12_host::RootParamLookup::Unknown => (slot_index, false),
+    };
     // Title GPU virtual addresses map to host PC buffer VAs through the
     // backing registered by CreateResourceAtAddress; passing the raw console
     // address fails D3D12 debug-layer validation (and raises 0x87d).
@@ -2579,24 +2766,6 @@ unsafe fn set_root_va_core(
         (true, 1) => 40,
         (false, _) => 41,
         (true, _) => 42,
-    };
-    let lookup = crate::d3d12_host::host_root_param(
-        pc,
-        graphics,
-        va_kind.min(2) as u8,
-        slot_index,
-    );
-    let (host_param, is_host_binding) = match lookup {
-        crate::d3d12_host::RootParamLookup::Host(host_param) => (host_param, true),
-        crate::d3d12_host::RootParamLookup::Unused => {
-            if trace_on() {
-                crate::logging::info(format_args!(
-                    "stage=trace_cl op=root_va_unused graphics={graphics} kind={va_kind} title_slot={slot_index} title_va=0x{address:x}"
-                ));
-            }
-            return;
-        }
-        crate::d3d12_host::RootParamLookup::Unknown => (slot_index, false),
     };
     if trace_on() {
         crate::logging::info(format_args!(
@@ -3549,6 +3718,7 @@ mod tests {
                 newer,
                 private: Mutex::new(Vec::new()),
                 uploads: Mutex::new(Vec::new()),
+                shadow_mesh: Mutex::new(ShadowMeshState::default()),
             });
             let list = Box::new(ConsoleList {
                 functions: table.as_ptr(),
@@ -3809,5 +3979,170 @@ mod tests {
         for value in [6, 17, 18, 19, 20] {
             assert_eq!(map_console_ia_primitive_topology(value), 4);
         }
+    }
+
+    #[repr(C)]
+    struct FakeListPc {
+        vtbl: *const usize,
+    }
+
+    // SAFETY: test command-list Reset slot; `_this` and args are not dereferenced.
+    unsafe extern "system" fn fake_list_reset_ok(
+        _this: *mut c_void,
+        _allocator: *mut c_void,
+        _pipeline: *mut c_void,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    // SAFETY: test command-list Reset slot; `_this` and args are not dereferenced.
+    unsafe extern "system" fn fake_list_reset_fail(
+        _this: *mut c_void,
+        _allocator: *mut c_void,
+        _pipeline: *mut c_void,
+    ) -> HRESULT {
+        E_FAIL
+    }
+
+    #[test]
+    fn uploads_clear_on_successful_reset_only() {
+        let mut vtbl = [0usize; 16];
+        vtbl[10] = fake_list_reset_ok as *const () as usize;
+        let mut fake_pc = FakeListPc {
+            vtbl: vtbl.as_ptr(),
+        };
+        let pc = &mut fake_pc as *mut FakeListPc as *mut c_void;
+        let wrapper = unsafe { TestWrapper::new(pc, ptr::null_mut()) };
+        assert!(!unsafe { list_allocate_upload(wrapper.ptr, 64, 16) }.is_null());
+        let state = unsafe { state_of(wrapper.ptr) }.expect("live state");
+        assert_eq!(
+            state
+                .uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+        assert_eq!(
+            unsafe { reset_core(wrapper.ptr, ptr::null_mut(), ptr::null_mut()) },
+            S_OK
+        );
+        assert!(state
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+
+        assert!(!unsafe { list_allocate_upload(wrapper.ptr, 32, 16) }.is_null());
+        let mut fail_vtbl = [0usize; 16];
+        fail_vtbl[10] = fake_list_reset_fail as *const () as usize;
+        fake_pc.vtbl = fail_vtbl.as_ptr();
+        let _ = std::hint::black_box(fake_pc.vtbl);
+        assert_eq!(
+            unsafe { reset_core(wrapper.ptr, ptr::null_mut(), ptr::null_mut()) },
+            E_FAIL
+        );
+        assert_eq!(
+            state
+                .uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "failed Reset keeps the active recording session's uploads"
+        );
+        assert_eq!(
+            unsafe { release_wrapper(wrapper.ptr, noop_release_pc, false) },
+            0
+        );
+    }
+
+    #[test]
+    fn shadow_mesh_guard_skips_only_far_atlas_cells() {
+        let state = |depth: Option<(u32, u32)>, vp: Option<[f32; 4]>| ShadowMeshState {
+            depth_only_size: depth,
+            first_viewport: vp,
+        };
+        let atlas_vp = |x: f32, y: f32| {
+            state(Some((4096, 4096)), Some([x, y, 1024.0, 1024.0]))
+        };
+        // 4096 atlas with a 1024 viewport -> 4 columns; keep=2 keeps cells 0,1.
+        assert!(!should_skip_shadow_mesh(
+            ShadowSkip::Keep(2),
+            &atlas_vp(0.0, 0.0)
+        ));
+        assert!(!should_skip_shadow_mesh(
+            ShadowSkip::Keep(2),
+            &atlas_vp(1024.0, 0.0)
+        ));
+        assert!(should_skip_shadow_mesh(
+            ShadowSkip::Keep(2),
+            &atlas_vp(2048.0, 0.0)
+        ));
+        assert!(should_skip_shadow_mesh(
+            ShadowSkip::Keep(2),
+            &atlas_vp(3072.0, 3072.0)
+        ));
+        assert!(should_skip_shadow_mesh(
+            ShadowSkip::Keep(2),
+            &atlas_vp(0.0, 1024.0)
+        ));
+        // Off never skips.
+        assert!(!should_skip_shadow_mesh(
+            ShadowSkip::Off,
+            &atlas_vp(3072.0, 3072.0)
+        ));
+        // Non-square viewport is not a cascade atlas cell.
+        let non_square = state(
+            Some((4096, 4096)),
+            Some([3072.0, 3072.0, 1024.0, 512.0]),
+        );
+        assert!(!should_skip_shadow_mesh(ShadowSkip::Keep(2), &non_square));
+        // Depth-only plain shadow map (viewport fills it) is not an atlas.
+        let plain = state(
+            Some((1024, 1024)),
+            Some([0.0, 0.0, 1024.0, 1024.0]),
+        );
+        assert!(!should_skip_shadow_mesh(ShadowSkip::Keep(2), &plain));
+        // Missing depth-only state (RTV bound or unknown DSV) never skips.
+        let no_depth = state(None, Some([3072.0, 3072.0, 1024.0, 1024.0]));
+        assert!(!should_skip_shadow_mesh(ShadowSkip::Keep(2), &no_depth));
+    }
+
+    #[test]
+    fn execute_indirect_native_forward_is_only_not_mesh() {
+        assert!(!execute_indirect_forwards_native(
+            ExecuteIndirectOutcome::Emulated
+        ));
+        assert!(!execute_indirect_forwards_native(
+            ExecuteIndirectOutcome::Failed
+        ));
+        assert!(execute_indirect_forwards_native(
+            ExecuteIndirectOutcome::NotMesh
+        ));
+    }
+
+    #[test]
+    fn unchanged_active_root_signature_is_not_rebound() {
+        let cl = 0xC105_0E01usize;
+        atole_mh::track::on_cmd_reset(cl, 0);
+        atole_mh::track::on_cmd_set_root_signature(cl, true, 0x1111);
+        // Not dirty (host owns the stage) -> not skipped.
+        assert!(!atole_mh::track::root_signature_unchanged_while_active(
+            cl, true, 0x1111
+        ));
+        // Emulation-only (graphics) dirty: same RS is skip-eligible.
+        atole_mh::track::mark_emu_graphics_dirty(cl);
+        assert!(atole_mh::track::root_signature_unchanged_while_active(
+            cl, true, 0x1111
+        ));
+        assert!(!atole_mh::track::root_signature_unchanged_while_active(
+            cl, true, 0x2222
+        ));
+        // Compute is untouched (no dirty flag), so compute RS is not skipped.
+        assert!(!atole_mh::track::root_signature_unchanged_while_active(
+            cl, false, 0
+        ));
+        atole_mh::track::on_cmd_destroyed(cl);
     }
 }

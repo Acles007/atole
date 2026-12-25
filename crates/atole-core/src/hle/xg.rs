@@ -156,6 +156,240 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
 
 const MIPS: usize = 15;
 
+/// PC DXGI format for a console format word: console depth/stencil encodings
+/// 118..120 map to PC 45..47 (the reverse of the console's PC-facing forms).
+pub(crate) fn pc_format(format: u32) -> u32 {
+    match format {
+        118 => 45,
+        119 => 46,
+        120 => 47,
+        other => other,
+    }
+}
+
+/// Typeless DXGI formats (no element interpretation for a shader view).
+fn is_typeless_format(format: u32) -> bool {
+    matches!(
+        format,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90
+            | 92 | 94 | 97
+    )
+}
+
+/// Parsed description and tiling of a placed texture view backed by title
+/// memory (`resource_words` is the console's 14-word resource description).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // width/height/depth fields kept for diagnostics and tests
+pub(crate) struct PlacedTextureShape {
+    /// PC `D3D12_RESOURCE_DESC` used to create the host texture.
+    pub(crate) pc_desc: mh_d3d12_raw::types::D3D12ResourceDesc,
+    pub(crate) dimension: Dimension,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth_or_array: u32,
+    pub(crate) mips: u32,
+    /// Array slices (1 for 3D textures, which carry depth inside a mip).
+    pub(crate) slices: u32,
+    pub(crate) element_bytes: u32,
+    /// Bytes of the tiled plane (also the title-memory copy length).
+    pub(crate) plane_bytes: u64,
+    pub(crate) layout: Layout,
+}
+
+fn resource_desc_from_words(words: &[u32; 14]) -> ResourceDesc {
+    ResourceDesc {
+        dimension: words[0],
+        alignment: u64::from(words[2]) | u64::from(words[3]) << 32,
+        width: u64::from(words[4]) | u64::from(words[5]) << 32,
+        height: words[6],
+        depth_or_array: (words[7] & 0xffff) as u16,
+        mips: (words[7] >> 16) as u16,
+        format: words[8],
+        samples: words[9],
+        quality: words[10],
+        layout: words[11],
+        flags: words[12],
+    }
+}
+
+/// Parses a placed texture resource description into a host-creatable shape.
+/// Returns `None` for anything out of scope or unsupported (buffers/1D,
+/// invalid extents, mips/samples/quality, stencil/typeless/unknown formats,
+/// unknown swizzle layouts and non-addressable XOR modes).
+pub(crate) fn placed_texture_shape(words: &[u32; 14]) -> Option<PlacedTextureShape> {
+    let desc = resource_desc_from_words(words);
+    const TEXTURE_2D: u32 = 3;
+    const TEXTURE_3D: u32 = 4;
+    let dimension = match desc.dimension {
+        TEXTURE_2D => Dimension::Tex2d,
+        TEXTURE_3D => Dimension::Tex3d,
+        _ => return None,
+    };
+    let width = u32::try_from(desc.width).ok()?;
+    let height = desc.height;
+    if width == 0 || width > 16384 || height == 0 || height > 16384 {
+        return None;
+    }
+    let depth_or_array = u32::from(desc.depth_or_array);
+    if depth_or_array == 0 || depth_or_array > 2048 {
+        return None;
+    }
+    if desc.mips > 15 || desc.samples != 1 || desc.quality != 0 {
+        return None;
+    }
+    let fmt = super::xg_texture::format(desc.format)?;
+    if fmt.stencil || is_typeless_format(desc.format) {
+        return None;
+    }
+    let depth3d = if dimension == Dimension::Tex3d {
+        depth_or_array
+    } else {
+        1
+    };
+    let full_mips = 32 - width.max(height).max(depth3d).max(1).leading_zeros();
+    if u32::from(desc.mips) > full_mips {
+        return None;
+    }
+    let texture = texture(&desc)?;
+    if texture.planes.len() != 1 {
+        return None;
+    }
+    let layout = &texture.planes[0].layout;
+    if !layout.addressable() || layout.mips.is_empty() || layout.mips.len() > MIPS {
+        return None;
+    }
+    let mips = u32::try_from(layout.mips.len()).ok()?;
+    let slices = if dimension == Dimension::Tex3d {
+        1
+    } else {
+        depth_or_array
+    };
+    let plane_bytes = layout.size;
+    if plane_bytes == 0 {
+        return None;
+    }
+    let element_bytes = layout.desc.element_bytes;
+    let pc_desc = mh_d3d12_raw::types::D3D12ResourceDesc {
+        dimension: desc.dimension,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: desc.depth_or_array,
+        mip_levels: u16::try_from(mips).ok()?,
+        format: pc_format(desc.format),
+        sample_desc: mh_d3d12_raw::types::DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 0,
+        flags: 0,
+    };
+    Some(PlacedTextureShape {
+        pc_desc,
+        dimension,
+        width,
+        height,
+        depth_or_array,
+        mips,
+        slices,
+        element_bytes,
+        plane_bytes,
+        layout: layout.clone(),
+    })
+}
+
+/// Whether an SRV description (`view_desc_words` already in PC layout with
+/// `pc_format` applied to word 0) is valid for the host texture of `shape`.
+/// Rejects buffers, MSAA, cube and mismatched dimensions or ranges.
+pub(crate) fn placed_texture_view_fits(
+    shape: &PlacedTextureShape,
+    view_dimension: u32,
+    view_desc_words: &[u32; 10],
+) -> bool {
+    if view_desc_words[0] != shape.pc_desc.format {
+        return false;
+    }
+    let first_mip = view_desc_words[4];
+    let mip_levels = view_desc_words[5];
+    if first_mip >= shape.mips {
+        return false;
+    }
+    if mip_levels != 0 && mip_levels > shape.mips - first_mip {
+        return false;
+    }
+    match view_dimension {
+        // D3D12_SRV_DIMENSION_TEXTURE2D: a plain 2D view requires a single
+        // slice resource (array resources need TEXTURE2D_ARRAY on PC). Word 6
+        // is PlaneSlice and must be zero: the host texture has one plane.
+        4 => shape.dimension == Dimension::Tex2d && shape.slices == 1 && view_desc_words[6] == 0,
+        // D3D12_SRV_DIMENSION_TEXTURE2D_ARRAY; word 8 is PlaneSlice.
+        5 => {
+            if shape.dimension != Dimension::Tex2d || view_desc_words[8] != 0 {
+                return false;
+            }
+            let first_slice = view_desc_words[6];
+            let array_size = view_desc_words[7];
+            if first_slice >= shape.slices {
+                return false;
+            }
+            array_size == 0 || array_size <= shape.slices - first_slice
+        }
+        // D3D12_SRV_DIMENSION_TEXTURE3D
+        8 => shape.dimension == Dimension::Tex3d,
+        // Buffer, 1D, MSAA, cube, ray tracing and unknown dimensions.
+        _ => false,
+    }
+}
+
+/// Detiles one subresource (`slice * mips + mip`) of a placed texture into a
+/// 256-byte row-pitch linear buffer suitable for `WriteToSubresource`.
+/// Returns `(row_pitch, depth_pitch)`.
+pub(crate) fn detile_placed_texture_subresource(
+    shape: &PlacedTextureShape,
+    tiled: &[u8],
+    subresource: u32,
+    linear: &mut Vec<u8>,
+) -> Result<(u32, u32), Error> {
+    let layout = &shape.layout;
+    if !layout.addressable() {
+        return Err(Error::Unsupported);
+    }
+    if shape.mips == 0 || subresource >= shape.mips.saturating_mul(shape.slices) {
+        return Err(Error::Invalid);
+    }
+    let mip = subresource % shape.mips;
+    let slice = subresource / shape.mips;
+    let m = layout.mips.get(mip as usize).ok_or(Error::Invalid)?;
+    let element_bytes = shape.element_bytes as usize;
+    let row_bytes = (m.width as usize)
+        .checked_mul(element_bytes)
+        .ok_or(Error::TooSmall)?;
+    if row_bytes == 0 {
+        return Err(Error::TooSmall);
+    }
+    let row_pitch = row_bytes
+        .checked_add(255)
+        .ok_or(Error::TooSmall)?
+        & !255usize;
+    let depth_pitch = row_pitch
+        .checked_mul(m.height as usize)
+        .ok_or(Error::TooSmall)?;
+    let linear_len = depth_pitch
+        .checked_mul(m.depth as usize)
+        .ok_or(Error::TooSmall)?;
+    if row_pitch > u32::MAX as usize || depth_pitch > u32::MAX as usize {
+        return Err(Error::TooSmall);
+    }
+    let plane_len = usize::try_from(shape.plane_bytes).map_err(|_| Error::TooSmall)?;
+    if tiled.len() < plane_len {
+        return Err(Error::TooSmall);
+    }
+    linear.clear();
+    linear.resize(linear_len, 0);
+    layout.detile(tiled, mip, slice, linear, row_pitch, depth_pitch)?;
+    Ok((row_pitch as u32, depth_pitch as u32))
+}
+
 /// One mip in the layout the title reads (offsets 0x00, 0x08, 0x10 and
 /// 0x1c are read by the title; the rest follow the library's
 /// older public shape).
@@ -688,5 +922,383 @@ mod tests {
             assert!(read == data, "volume mip {i} changed");
         }
         assert_eq!(release(this), 0);
+    }
+
+    fn placed_words(
+        dimension: u32,
+        width: u64,
+        height: u32,
+        depth_or_array: u16,
+        mips: u16,
+        format: u32,
+        layout: u32,
+    ) -> [u32; 14] {
+        let mut words = [0u32; 14];
+        words[0] = dimension;
+        words[2] = 0x1234_5678;
+        words[4] = width as u32;
+        words[5] = (width >> 32) as u32;
+        words[6] = height;
+        words[7] = u32::from(depth_or_array) | u32::from(mips) << 16;
+        words[8] = format;
+        words[9] = 1;
+        words[10] = 0;
+        words[11] = layout;
+        words[12] = 0;
+        words
+    }
+
+    #[test]
+    fn placed_texture_shape_parses_observed_console_descriptions() {
+        const SW_4KB_S: u32 = 0x100 | Swizzle::SW_4KB_S.0;
+        let mut words = placed_words(3, 256, 128, 1, 0, 61, SW_4KB_S);
+        words[1] = 0xdead_beef; // padding ignored
+        words[13] = 0xfeed_face; // padding ignored
+        let shape = placed_texture_shape(&words).expect("2D R8_UNORM 256x128");
+        assert_eq!(shape.pc_desc.dimension, 3);
+        assert_eq!(shape.pc_desc.alignment, 0);
+        assert_eq!(shape.pc_desc.width, 256);
+        assert_eq!(shape.pc_desc.height, 128);
+        assert_eq!(shape.pc_desc.depth_or_array_size, 1);
+        assert_eq!(shape.pc_desc.mip_levels, 9, "mips=0 resolves the full chain");
+        assert_eq!(shape.pc_desc.format, 61);
+        assert_eq!(shape.pc_desc.sample_desc.count, 1);
+        assert_eq!(shape.pc_desc.sample_desc.quality, 0);
+        assert_eq!(shape.pc_desc.layout, 0);
+        assert_eq!(shape.pc_desc.flags, 0);
+        assert_eq!(shape.dimension, Dimension::Tex2d);
+        assert_eq!(shape.element_bytes, 1);
+        assert_eq!(shape.mips, 9);
+        assert_eq!(shape.slices, 1);
+        assert_eq!(shape.plane_bytes, shape.layout.size);
+        assert!(shape.plane_bytes > 0);
+        assert!(shape.layout.addressable());
+
+        let one = placed_texture_shape(&placed_words(3, 1, 1, 1, 0, 28, SW_4KB_S))
+            .expect("2D 1x1 RGBA8");
+        assert_eq!(one.mips, 1);
+        assert_eq!(one.pc_desc.format, 28);
+        assert!(one.plane_bytes > 0);
+
+        let volume = placed_texture_shape(&placed_words(4, 1, 1, 1, 0, 28, SW_4KB_S))
+            .expect("3D 1x1x1 RGBA8");
+        assert_eq!(volume.dimension, Dimension::Tex3d);
+        assert_eq!(volume.pc_desc.dimension, 4);
+        assert_eq!(volume.pc_desc.depth_or_array_size, 1);
+        assert_eq!(volume.mips, 1);
+        assert_eq!(volume.slices, 1);
+
+        let linear = placed_texture_shape(&placed_words(3, 16, 16, 1, 0, 28, 1))
+            .expect("linear 2D");
+        assert_eq!(linear.pc_desc.layout, 0);
+        assert_eq!(linear.mips, 5, "16x16 full chain");
+        assert_eq!(linear.plane_bytes, linear.layout.size);
+        assert!(linear.layout.addressable());
+    }
+
+    #[test]
+    fn placed_texture_shape_remaps_console_formats_and_rejects_bad_descs() {
+        assert_eq!(pc_format(118), 45);
+        assert_eq!(pc_format(119), 46);
+        assert_eq!(pc_format(120), 47);
+        assert_eq!(pc_format(61), 61);
+        const SW_4KB_S: u32 = 0x100 | Swizzle::SW_4KB_S.0;
+
+        // Buffer and 1D are out of scope.
+        assert!(placed_texture_shape(&placed_words(1, 64, 1, 1, 1, 28, 1)).is_none());
+        assert!(placed_texture_shape(&placed_words(2, 64, 1, 1, 1, 28, 0x100)).is_none());
+        // Extents.
+        assert!(placed_texture_shape(&placed_words(3, 0, 8, 1, 0, 28, SW_4KB_S)).is_none());
+        assert!(placed_texture_shape(&placed_words(3, 8, 0, 1, 0, 28, SW_4KB_S)).is_none());
+        assert!(placed_texture_shape(&placed_words(3, 16385, 8, 1, 0, 28, SW_4KB_S)).is_none());
+        assert!(placed_texture_shape(&placed_words(3, 8, 16385, 1, 0, 28, SW_4KB_S)).is_none());
+        assert!(placed_texture_shape(&placed_words(3, 8, 8, 2049, 0, 28, SW_4KB_S)).is_none());
+        assert!(placed_texture_shape(&placed_words(3, 8, 8, 0, 0, 28, SW_4KB_S)).is_none());
+        // Mips, samples, quality.
+        assert!(placed_texture_shape(&placed_words(3, 8, 8, 1, 16, 28, SW_4KB_S)).is_none());
+        assert!(placed_texture_shape(&placed_words(3, 256, 128, 1, 10, 61, SW_4KB_S)).is_none());
+        let mut samples = placed_words(3, 8, 8, 1, 0, 28, SW_4KB_S);
+        samples[9] = 2;
+        assert!(placed_texture_shape(&samples).is_none());
+        samples[9] = 0;
+        assert!(placed_texture_shape(&samples).is_none());
+        let mut quality = placed_words(3, 8, 8, 1, 0, 28, SW_4KB_S);
+        quality[10] = 1;
+        assert!(placed_texture_shape(&quality).is_none());
+        // Unknown, typeless and stencil formats.
+        for format in [0, 66, 27, 60, 45, 118] {
+            assert!(
+                placed_texture_shape(&placed_words(3, 8, 8, 1, 0, format, SW_4KB_S)).is_none(),
+                "format {format} must be rejected"
+            );
+        }
+        // Unknown layouts, invalid swizzles and XOR modes.
+        for layout in [2, 0x1ff, 0x100 | 17, 0x100 | 23, 0x100 | 24] {
+            assert!(
+                placed_texture_shape(&placed_words(3, 8, 8, 1, 0, 28, layout)).is_none(),
+                "layout 0x{layout:x} must be rejected"
+            );
+        }
+    }
+
+    fn srv_words(
+        format: u32,
+        dimension: u32,
+        first_mip: u32,
+        mip_levels: u32,
+        first_slice: u32,
+        array_size: u32,
+    ) -> [u32; 10] {
+        [
+            format,
+            dimension,
+            0x1688,
+            0,
+            first_mip,
+            mip_levels,
+            first_slice,
+            array_size,
+            0,
+            0,
+        ]
+    }
+
+    #[test]
+    fn placed_texture_view_fits_validates_ranges_and_dimensions() {
+        const SW_4KB_S: u32 = 0x100 | Swizzle::SW_4KB_S.0;
+        let flat = placed_texture_shape(&placed_words(3, 64, 64, 1, 0, 28, SW_4KB_S))
+            .expect("2D 64x64");
+        assert_eq!(flat.mips, 7);
+        assert!(placed_texture_view_fits(
+            &flat,
+            4,
+            &srv_words(28, 4, 0, 0, 0, 0)
+        ));
+        assert!(placed_texture_view_fits(
+            &flat,
+            4,
+            &srv_words(28, 4, 2, 5, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &flat,
+            4,
+            &srv_words(61, 4, 0, 0, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &flat,
+            4,
+            &srv_words(28, 4, 7, 0, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &flat,
+            4,
+            &srv_words(28, 4, 2, 6, 0, 0)
+        ));
+        // Array view of a single-slice 2D texture.
+        assert!(placed_texture_view_fits(
+            &flat,
+            5,
+            &srv_words(28, 5, 0, 0, 0, 0)
+        ));
+        assert!(placed_texture_view_fits(
+            &flat,
+            5,
+            &srv_words(28, 5, 0, 0, 0, 1)
+        ));
+        assert!(!placed_texture_view_fits(
+            &flat,
+            5,
+            &srv_words(28, 5, 0, 0, 1, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &flat,
+            5,
+            &srv_words(28, 5, 0, 0, 0, 2)
+        ));
+        let mut plane_slice = srv_words(28, 4, 0, 0, 0, 0);
+        plane_slice[6] = 1;
+        assert!(!placed_texture_view_fits(&flat, 4, &plane_slice));
+        let mut array_plane = srv_words(28, 5, 0, 0, 0, 0);
+        array_plane[8] = 1;
+        assert!(!placed_texture_view_fits(&flat, 5, &array_plane));
+
+        let array = placed_texture_shape(&placed_words(3, 16, 16, 3, 0, 28, SW_4KB_S))
+            .expect("2D array");
+        assert_eq!(array.slices, 3);
+        assert!(!placed_texture_view_fits(
+            &array,
+            4,
+            &srv_words(28, 4, 0, 0, 0, 0)
+        ));
+        assert!(placed_texture_view_fits(
+            &array,
+            5,
+            &srv_words(28, 5, 0, 0, 2, 1)
+        ));
+        assert!(placed_texture_view_fits(
+            &array,
+            5,
+            &srv_words(28, 5, 0, 0, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &array,
+            5,
+            &srv_words(28, 5, 0, 0, 3, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &array,
+            5,
+            &srv_words(28, 5, 0, 0, 2, 2)
+        ));
+
+        let volume = placed_texture_shape(&placed_words(4, 4, 4, 4, 0, 61, SW_4KB_S))
+            .expect("3D");
+        assert_eq!(volume.mips, 3);
+        assert_eq!(volume.slices, 1);
+        assert!(placed_texture_view_fits(
+            &volume,
+            8,
+            &srv_words(61, 8, 0, 0, 0, 0)
+        ));
+        assert!(placed_texture_view_fits(
+            &volume,
+            8,
+            &srv_words(61, 8, 1, 2, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &volume,
+            8,
+            &srv_words(61, 8, 2, 2, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &volume,
+            4,
+            &srv_words(61, 4, 0, 0, 0, 0)
+        ));
+        assert!(!placed_texture_view_fits(
+            &volume,
+            5,
+            &srv_words(61, 5, 0, 0, 0, 0)
+        ));
+        // Buffer, MSAA, cube and ray tracing dimensions are rejected.
+        for dim in [0, 1, 2, 3, 6, 7, 9, 10, 11, 13] {
+            assert!(
+                !placed_texture_view_fits(&flat, dim, &srv_words(28, dim, 0, 0, 0, 0)),
+                "view dimension {dim} must be rejected"
+            );
+        }
+    }
+
+    fn linear_pitch(width: u32, element_bytes: u32) -> (usize, usize) {
+        let row_bytes = width as usize * element_bytes as usize;
+        let row_pitch = row_bytes.next_multiple_of(256);
+        (row_pitch, row_bytes)
+    }
+
+    fn detile_roundtrip(shape: &PlacedTextureShape) {
+        let layout = &shape.layout;
+        let mut tiled = vec![0u8; shape.plane_bytes as usize];
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for slice in 0..shape.slices {
+            for mip in 0..shape.mips {
+                let sub = slice * shape.mips + mip;
+                let m = &layout.mips[mip as usize];
+                let (row_pitch, row_bytes) = linear_pitch(m.width, shape.element_bytes);
+                let depth_pitch = row_pitch * m.height as usize;
+                let mut linear = vec![0u8; depth_pitch * m.depth as usize];
+                for z in 0..m.depth as usize {
+                    for y in 0..m.height as usize {
+                        for x in 0..row_bytes {
+                            let value = (0x31 + sub as usize * 17 + z * 29 + y * 13 + x * 7) as u8;
+                            linear[z * depth_pitch + y * row_pitch + x] = value;
+                        }
+                    }
+                }
+                layout
+                    .tile(&mut tiled, mip, slice, &linear, row_pitch, depth_pitch)
+                    .expect("tile fixture");
+                expected.push(linear);
+            }
+        }
+        let mut linear = Vec::new();
+        for (sub, want) in expected.iter().enumerate() {
+            let (row_pitch, depth_pitch) =
+                detile_placed_texture_subresource(shape, &tiled, sub as u32, &mut linear)
+                    .expect("detile subresource");
+            let m = &layout.mips[(sub as u32 % shape.mips) as usize];
+            let (want_row_pitch, _) = linear_pitch(m.width, shape.element_bytes);
+            assert_eq!(row_pitch as usize, want_row_pitch);
+            assert_eq!(depth_pitch as usize, want_row_pitch * m.height as usize);
+            assert_eq!(&linear, want, "subresource {sub} mismatch");
+        }
+        let too_far = shape.mips * shape.slices;
+        assert_eq!(
+            detile_placed_texture_subresource(shape, &tiled, too_far, &mut linear),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            detile_placed_texture_subresource(shape, &tiled[..1], 0, &mut linear),
+            Err(Error::TooSmall)
+        );
+    }
+
+    #[test]
+    fn placed_texture_detile_roundtrips_2d_array_and_3d() {
+        const SW_4KB_S: u32 = 0x100 | Swizzle::SW_4KB_S.0;
+        let flat = placed_texture_shape(&placed_words(3, 4, 4, 1, 0, 61, SW_4KB_S))
+            .expect("2D 4x4");
+        detile_roundtrip(&flat);
+        let wide = placed_texture_shape(&placed_words(3, 64, 64, 1, 0, 28, SW_4KB_S))
+            .expect("2D 64x64");
+        detile_roundtrip(&wide);
+        let array = placed_texture_shape(&placed_words(3, 8, 8, 2, 0, 28, SW_4KB_S))
+            .expect("2D 8x8 array");
+        detile_roundtrip(&array);
+        let volume = placed_texture_shape(&placed_words(4, 4, 4, 4, 0, 61, SW_4KB_S))
+            .expect("3D 4x4x4");
+        detile_roundtrip(&volume);
+        let linear = placed_texture_shape(&placed_words(3, 4, 4, 1, 0, 28, 1))
+            .expect("linear 2D");
+        detile_roundtrip(&linear);
+        let linear_volume = placed_texture_shape(&placed_words(4, 4, 4, 4, 0, 28, 1))
+            .expect("linear 3D");
+        detile_roundtrip(&linear_volume);
+    }
+
+    #[test]
+    fn placed_texture_detile_rejects_xor_swizzle_layout() {
+        let xor = Swizzle::SW_4KB_R_X;
+        assert!(xor.xor());
+        let texture = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth_or_array: 1,
+            mips: 1,
+            format: 61,
+            samples: 1,
+            swizzle: xor,
+        })
+        .expect("valid XOR layout");
+        assert!(!texture.planes[0].layout.addressable());
+        let shape = PlacedTextureShape {
+            pc_desc: mh_d3d12_raw::types::D3D12ResourceDesc::default(),
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth_or_array: 1,
+            mips: 1,
+            slices: 1,
+            element_bytes: 1,
+            plane_bytes: texture.planes[0].layout.size,
+            layout: texture.planes[0].layout.clone(),
+        };
+        let tiled = vec![0u8; shape.plane_bytes as usize];
+        let mut linear = Vec::new();
+        assert_eq!(
+            detile_placed_texture_subresource(&shape, &tiled, 0, &mut linear),
+            Err(Error::Unsupported)
+        );
+        assert!(placed_texture_shape(&placed_words(3, 4, 4, 1, 1, 61, 0x100 | xor.0)).is_none());
     }
 }

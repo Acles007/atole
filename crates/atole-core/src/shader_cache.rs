@@ -22,10 +22,31 @@
 //! A corrupt file or unknown format version never aborts startup: the cache
 //! opens empty with [`ShaderCache::file_corrupt`] set and subsequent writes
 //! rewrite a valid file atomically (temporary file + rename).
+//!
+//! Once the serialized cache grows beyond `JOURNAL_THRESHOLD_BYTES`, new or
+//! replaced entries are appended to an auxiliary journal
+//! (`<cache>.journal`) instead of rewriting the whole main file. The journal
+//! header is `ATSHJRNL\0` + format version u32 (= 1), followed by records with
+//! exactly the same layout as a v1 file entry:
+//!
+//! ```text
+//! record*: key digest [32]
+//!          canonical key length u32 | canonical key bytes
+//!          stage u8
+//!          payload length u32 | payload bytes
+//!          payload BLAKE3 digest [32]
+//! ```
+//!
+//! The journal is replayed after the main file on open (later records win); a
+//! trailing incomplete record left by a crash is ignored, while a complete
+//! record with an invalid digest is discarded and counted in
+//! `corrupt_entries`. When the journal reaches its compaction threshold it is
+//! folded back into the main file atomically during open.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::agility;
@@ -54,6 +75,23 @@ const TRAILER_LEN: usize = 32;
 /// stage (1) + payload length (4) + payload digest (32); canonical key has at
 /// least one byte.
 const MIN_ENTRY_LEN: usize = 32 + 4 + 1 + 4 + 32;
+
+/// Suffix appended to the main cache file name for the append-only journal.
+const JOURNAL_FILE_SUFFIX: &str = ".journal";
+/// Magic bytes at the start of the journal file.
+const JOURNAL_MAGIC: &[u8] = b"ATSHJRNL\0";
+/// On-disk format version written in the journal header.
+const JOURNAL_FORMAT_VERSION: u32 = 1;
+const JOURNAL_HEADER_LEN: usize = JOURNAL_MAGIC.len() + 4;
+
+/// Serialized cache size above which writes switch from a full atomic rewrite
+/// of the main file to appending single-entry records to the journal.
+const JOURNAL_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+/// Journal size at or above which the next open folds it into the main file.
+const COMPACT_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+/// Journal record count at or above which the next open folds it into the
+/// main file.
+const COMPACT_JOURNAL_RECORDS: usize = 256;
 
 const KEY_DOMAIN: &[u8] = b"atole-shader-key-v1\0";
 const HASH_TAG: &[u8] = b"shader_hash\0";
@@ -202,6 +240,61 @@ struct CacheEntry {
     payload_digest: [u8; 32],
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CacheLimits {
+    journal_threshold_bytes: usize,
+    compact_journal_bytes: usize,
+    compact_journal_records: usize,
+    max_cache_bytes: usize,
+}
+
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self {
+            journal_threshold_bytes: JOURNAL_THRESHOLD_BYTES,
+            compact_journal_bytes: COMPACT_JOURNAL_BYTES,
+            compact_journal_records: COMPACT_JOURNAL_RECORDS,
+            max_cache_bytes: MAX_CACHE_FILE_BYTES,
+        }
+    }
+}
+
+fn journal_path_for(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(JOURNAL_FILE_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Length of the canonical key serialization without allocating it.
+fn canonical_key_len(key: &ShaderCacheKey) -> usize {
+    KEY_DOMAIN.len()
+        + HASH_TAG.len()
+        + 32
+        + STAGE_TAG.len()
+        + 1
+        + DRIVER_TAG.len()
+        + 8
+        + AGILITY_TAG.len()
+        + 8
+        + key.agility_version.len()
+        + FLAGS_TAG.len()
+        + 32
+}
+
+/// Exact serialized length of one v1 entry record.
+fn entry_record_len(entry: &CacheEntry) -> usize {
+    32 + 4 + canonical_key_len(&entry.key) + 1 + 4 + entry.payload.len() + 32
+}
+
+/// Exact serialized size of a full v1 cache file holding `entries`.
+fn estimated_file_bytes(entries: &BTreeMap<[u8; 32], CacheEntry>) -> usize {
+    let mut total = HEADER_LEN + TRAILER_LEN;
+    for entry in entries.values() {
+        total = total.saturating_add(entry_record_len(entry));
+    }
+    total
+}
+
 /// Versioned, integrity-checked on-disk shader cache.
 #[derive(Debug)]
 pub struct ShaderCache {
@@ -211,6 +304,16 @@ pub struct ShaderCache {
     misses: u64,
     corrupt_entries: u64,
     corrupt_file: bool,
+    /// True when the main file was missing or corrupt on open and must be
+    /// rewritten in full before journal appends are allowed.
+    needs_main_rewrite: bool,
+    /// True when new entries are appended to the journal instead of rewriting
+    /// the whole main file.
+    journal_mode: bool,
+    journal_threshold_bytes: usize,
+    compact_journal_bytes: usize,
+    compact_journal_records: usize,
+    max_cache_bytes: usize,
 }
 
 impl ShaderCache {
@@ -221,8 +324,17 @@ impl ShaderCache {
     /// incompatible files also open empty with [`Self::file_corrupt`] set so
     /// startup is never blocked. The file is rewritten on the next write.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, ShaderCacheError> {
+        Self::open_with_limits(path.into(), CacheLimits::default())
+    }
+
+    fn open_with_limits(
+        path: impl Into<PathBuf>,
+        limits: CacheLimits,
+    ) -> Result<Self, ShaderCacheError> {
         let path = path.into();
         policy::ensure_outside_repo(&path).map_err(ShaderCacheError::Policy)?;
+        let journal_path = journal_path_for(&path);
+        policy::ensure_outside_repo(&journal_path).map_err(ShaderCacheError::Policy)?;
 
         let mut cache = Self {
             path,
@@ -231,30 +343,87 @@ impl ShaderCache {
             misses: 0,
             corrupt_entries: 0,
             corrupt_file: false,
+            needs_main_rewrite: false,
+            journal_mode: false,
+            journal_threshold_bytes: limits.journal_threshold_bytes,
+            compact_journal_bytes: limits.compact_journal_bytes,
+            compact_journal_records: limits.compact_journal_records,
+            max_cache_bytes: limits.max_cache_bytes,
         };
 
+        let mut main_valid = false;
         match std::fs::metadata(&cache.path) {
             Ok(meta) => {
                 if meta.len() > MAX_CACHE_FILE_BYTES as u64 {
                     cache.corrupt_file = true;
                     cache.corrupt_entries = 1;
-                    return Ok(cache);
-                }
-                let bytes = std::fs::read(&cache.path).map_err(|err| io_error(&cache.path, err))?;
-                match parse_cache_file(&bytes) {
-                    Some(parsed) => {
-                        cache.entries = parsed.entries;
-                        cache.corrupt_entries = parsed.rejected;
+                    cache.needs_main_rewrite = true;
+                } else {
+                    let bytes =
+                        std::fs::read(&cache.path).map_err(|err| io_error(&cache.path, err))?;
+                    match parse_cache_file(&bytes) {
+                        Some(parsed) => {
+                            cache.entries = parsed.entries;
+                            cache.corrupt_entries = parsed.rejected;
+                            main_valid = true;
+                        }
+                        None => {
+                            cache.entries.clear();
+                            cache.corrupt_file = true;
+                            cache.corrupt_entries = 1;
+                            cache.needs_main_rewrite = true;
+                        }
                     }
-                    None => {
-                        cache.entries.clear();
-                        cache.corrupt_file = true;
-                        cache.corrupt_entries = 1;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                cache.needs_main_rewrite = true;
+            }
+            Err(err) => return Err(io_error(&cache.path, err)),
+        }
+
+        let mut journal_records = 0u64;
+        let mut journal_bytes_len = 0usize;
+        match std::fs::metadata(&journal_path) {
+            Ok(meta) => {
+                if meta.len() > MAX_CACHE_FILE_BYTES as u64 {
+                    cache.corrupt_entries += 1;
+                    truncate_journal_file(&journal_path, 0)?;
+                } else {
+                    journal_bytes_len = meta.len() as usize;
+                    if meta.len() > 0 {
+                        let bytes = std::fs::read(&journal_path)
+                            .map_err(|err| io_error(&journal_path, err))?;
+                        let parsed = parse_journal(&bytes, &mut cache.entries);
+                        cache.corrupt_entries += parsed.rejected;
+                        if bytes.len() >= JOURNAL_HEADER_LEN && !parsed.header_valid {
+                            cache.corrupt_entries += 1;
+                        }
+                        journal_records = parsed.records;
+                        if parsed.valid_len < bytes.len() {
+                            truncate_journal_file(&journal_path, parsed.valid_len as u64)?;
+                        }
                     }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_error(&cache.path, err)),
+            Err(err) => return Err(io_error(&journal_path, err)),
+        }
+
+        let estimated = estimated_file_bytes(&cache.entries);
+        let should_compact = main_valid
+            && journal_records > 0
+            && (journal_bytes_len >= cache.compact_journal_bytes
+                || journal_records >= cache.compact_journal_records as u64);
+        if should_compact {
+            let bytes = serialize_file(&cache.entries)?;
+            write_atomic(&cache.path, &bytes)?;
+            remove_journal_if_exists(&journal_path)?;
+            cache.needs_main_rewrite = false;
+            cache.journal_mode = estimated > cache.journal_threshold_bytes;
+        } else {
+            cache.journal_mode =
+                main_valid && !cache.needs_main_rewrite && estimated > cache.journal_threshold_bytes;
         }
         Ok(cache)
     }
@@ -310,10 +479,12 @@ impl ShaderCache {
         }
     }
 
-    /// Inserts or replaces `key` and atomically persists the cache file.
+    /// Inserts or replaces `key` and persists it.
     ///
-    /// On write failure the in-memory map is rolled back and the temporary
-    /// file is removed.
+    /// Small caches rewrite the whole cache file atomically; larger caches
+    /// append a single self-verifying record to the journal. On write failure
+    /// the in-memory map is left unchanged (or rolled back) and temporary
+    /// files are removed.
     pub fn put(&mut self, key: ShaderCacheKey, payload: &[u8]) -> Result<(), ShaderCacheError> {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(ShaderCacheError::PayloadTooLarge {
@@ -321,15 +492,44 @@ impl ShaderCache {
                 max: MAX_PAYLOAD_BYTES,
             });
         }
-        let digest = key.key_digest();
+        let key_bytes = key.canonical_bytes();
+        let digest = *blake3::hash(&key_bytes).as_bytes();
         let entry = CacheEntry {
             key,
             key_digest: digest,
             payload: payload.to_vec(),
             payload_digest: *blake3::hash(payload).as_bytes(),
         };
+
+        let old_len = self
+            .entries
+            .get(&digest)
+            .map(entry_record_len)
+            .unwrap_or(0);
+        let total = estimated_file_bytes(&self.entries)
+            .saturating_sub(old_len)
+            .saturating_add(entry_record_len(&entry));
+        if total > self.max_cache_bytes {
+            return Err(ShaderCacheError::CacheTooLarge {
+                len: total,
+                max: self.max_cache_bytes,
+            });
+        }
+
+        if self.journal_mode {
+            self.append_journal_record(&entry, &key_bytes)?;
+            self.entries.insert(digest, entry);
+            return Ok(());
+        }
+
         let previous = self.entries.insert(digest, entry);
-        if let Err(err) = self.persist() {
+        let persist_result = match serialize_file(&self.entries) {
+            Ok(bytes) => write_atomic(&self.path, &bytes).and_then(|()| {
+                remove_journal_if_exists(&journal_path_for(&self.path))
+            }),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = persist_result {
             match previous {
                 Some(entry) => {
                     self.entries.insert(digest, entry);
@@ -340,15 +540,21 @@ impl ShaderCache {
             }
             return Err(err);
         }
+        self.needs_main_rewrite = false;
+        self.journal_mode = total > self.journal_threshold_bytes;
         Ok(())
     }
 
-    /// Drops every entry and atomically persists an empty valid cache file.
+    /// Drops every entry, atomically persists an empty valid cache file and
+    /// removes the journal.
     pub fn invalidate_all(&mut self) -> Result<(), ShaderCacheError> {
         let empty = BTreeMap::new();
         let bytes = serialize_file(&empty)?;
         write_atomic(&self.path, &bytes)?;
+        remove_journal_if_exists(&journal_path_for(&self.path))?;
         self.entries.clear();
+        self.needs_main_rewrite = false;
+        self.journal_mode = false;
         Ok(())
     }
 
@@ -383,9 +589,120 @@ impl ShaderCache {
         &self.path
     }
 
-    fn persist(&self) -> Result<(), ShaderCacheError> {
-        let bytes = serialize_file(&self.entries)?;
-        write_atomic(&self.path, &bytes)
+    fn append_journal_record(
+        &self,
+        entry: &CacheEntry,
+        key_bytes: &[u8],
+    ) -> Result<(), ShaderCacheError> {
+        let journal_path = journal_path_for(&self.path);
+        policy::ensure_outside_repo(&journal_path).map_err(ShaderCacheError::Policy)?;
+        if let Some(parent) = journal_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|err| io_error(parent, err))?;
+            }
+        }
+        let mut record = Vec::with_capacity(entry_record_len(entry));
+        let key_len = u32::try_from(key_bytes.len()).map_err(|_| {
+            ShaderCacheError::CacheTooLarge {
+                len: key_bytes.len(),
+                max: self.max_cache_bytes,
+            }
+        })?;
+        let payload_len = u32::try_from(entry.payload.len()).map_err(|_| {
+            ShaderCacheError::CacheTooLarge {
+                len: entry.payload.len(),
+                max: self.max_cache_bytes,
+            }
+        })?;
+        record.extend_from_slice(&entry.key_digest);
+        record.extend_from_slice(&key_len.to_le_bytes());
+        record.extend_from_slice(key_bytes);
+        record.push(entry.key.stage);
+        record.extend_from_slice(&payload_len.to_le_bytes());
+        record.extend_from_slice(&entry.payload);
+        record.extend_from_slice(&entry.payload_digest);
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&journal_path)
+            .map_err(|err| io_error(&journal_path, err))?;
+        let header = journal_header_bytes();
+        let len = file
+            .metadata()
+            .map_err(|err| io_error(&journal_path, err))?
+            .len();
+        let header_ok = if len < header.len() as u64 {
+            false
+        } else {
+            let mut existing = [0u8; JOURNAL_HEADER_LEN];
+            file.seek(SeekFrom::Start(0))
+                .map_err(|err| io_error(&journal_path, err))?;
+            file.read_exact(&mut existing)
+                .map_err(|err| io_error(&journal_path, err))?;
+            existing == header
+        };
+        let base_len = if header_ok {
+            usize::try_from(len).unwrap_or(usize::MAX)
+        } else {
+            header.len()
+        };
+        let new_journal_len = base_len.saturating_add(record.len());
+        if new_journal_len > self.max_cache_bytes {
+            return Err(ShaderCacheError::CacheTooLarge {
+                len: new_journal_len,
+                max: self.max_cache_bytes,
+            });
+        }
+        if !header_ok {
+            file.set_len(0)
+                .map_err(|err| io_error(&journal_path, err))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|err| io_error(&journal_path, err))?;
+            file.write_all(&header)
+                .map_err(|err| io_error(&journal_path, err))?;
+        } else {
+            file.seek(SeekFrom::End(0))
+                .map_err(|err| io_error(&journal_path, err))?;
+        }
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(&record)?;
+            file.flush()?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            // Leave the journal at the last complete boundary so a retry does
+            // not append after a torn record.
+            let _ = file.set_len(base_len as u64);
+            return Err(io_error(&journal_path, err));
+        }
+        Ok(())
+    }
+}
+
+fn journal_header_bytes() -> [u8; JOURNAL_HEADER_LEN] {
+    let mut header = [0u8; JOURNAL_HEADER_LEN];
+    header[..JOURNAL_MAGIC.len()].copy_from_slice(JOURNAL_MAGIC);
+    header[JOURNAL_MAGIC.len()..].copy_from_slice(&JOURNAL_FORMAT_VERSION.to_le_bytes());
+    header
+}
+
+fn truncate_journal_file(path: &Path, len: u64) -> Result<(), ShaderCacheError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|err| io_error(path, err))?;
+    file.set_len(len).map_err(|err| io_error(path, err))
+}
+
+fn remove_journal_if_exists(path: &Path) -> Result<(), ShaderCacheError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(path, err)),
     }
 }
 
@@ -558,6 +875,104 @@ fn parse_cache_file(bytes: &[u8]) -> Option<ParsedFile> {
     Some(ParsedFile { entries, rejected })
 }
 
+struct ParsedJournal {
+    /// Number of complete, valid records applied.
+    records: u64,
+    /// Number of complete records discarded for failed integrity checks.
+    rejected: u64,
+    /// Byte offset just after the last valid record (or after the header).
+    valid_len: usize,
+    /// True when the header magic and version were recognized.
+    header_valid: bool,
+}
+
+fn parse_journal(bytes: &[u8], entries: &mut BTreeMap<[u8; 32], CacheEntry>) -> ParsedJournal {
+    if bytes.len() < JOURNAL_HEADER_LEN
+        || &bytes[..JOURNAL_MAGIC.len()] != JOURNAL_MAGIC
+        || u32::from_le_bytes(
+            bytes[JOURNAL_MAGIC.len()..JOURNAL_HEADER_LEN]
+                .try_into()
+                .unwrap_or([0; 4]),
+        ) != JOURNAL_FORMAT_VERSION
+    {
+        return ParsedJournal {
+            records: 0,
+            rejected: 0,
+            valid_len: 0,
+            header_valid: false,
+        };
+    }
+
+    let mut pos = JOURNAL_HEADER_LEN;
+    let mut valid_len = JOURNAL_HEADER_LEN;
+    let mut records = 0u64;
+    let mut rejected = 0u64;
+    while pos < bytes.len() {
+        let mut r = Reader::new(&bytes[pos..]);
+        // A record cut short at the end of the journal (crash mid-append) is
+        // ignored without discarding the valid prefix.
+        let Some(key_digest) = r.array32() else {
+            break;
+        };
+        let Some(key_len) = r.u32() else {
+            break;
+        };
+        if key_len as usize > MAX_KEY_BYTES {
+            rejected += 1;
+            break;
+        }
+        let Some(key_bytes) = r.take(key_len as usize) else {
+            break;
+        };
+        let Some(stage) = r.u8() else {
+            break;
+        };
+        let Some(payload_len) = r.u32() else {
+            break;
+        };
+        if payload_len as usize > MAX_PAYLOAD_BYTES {
+            rejected += 1;
+            break;
+        }
+        let Some(payload) = r.take(payload_len as usize) else {
+            break;
+        };
+        let Some(payload_digest) = r.array32() else {
+            break;
+        };
+        let consumed = r.pos;
+        let Some(key) = parse_canonical_key(key_bytes) else {
+            rejected += 1;
+            break;
+        };
+        if key.stage != stage
+            || key.key_digest() != key_digest
+            || blake3::hash(payload).as_bytes() != &payload_digest
+        {
+            rejected += 1;
+            break;
+        }
+        entries.insert(
+            key_digest,
+            CacheEntry {
+                key,
+                key_digest,
+                payload: payload.to_vec(),
+                payload_digest,
+            },
+        );
+        records += 1;
+        pos += consumed;
+        valid_len = pos;
+    }
+    ParsedJournal {
+        records,
+        rejected,
+        valid_len,
+        header_valid: true,
+    }
+}
+
 fn serialize_file(entries: &BTreeMap<[u8; 32], CacheEntry>) -> Result<Vec<u8>, ShaderCacheError> {
     let count = u32::try_from(entries.len()).map_err(|_| ShaderCacheError::CacheTooLarge {
         len: usize::MAX,
@@ -682,6 +1097,22 @@ mod tests {
                     .is_some_and(|name| name.contains(".tmp-"))
             })
             .collect()
+    }
+
+    fn encoded_record_len(key: &ShaderCacheKey, payload_len: usize) -> usize {
+        32 + 4 + key.canonical_bytes().len() + 1 + 4 + payload_len + 32
+    }
+
+    fn journal_mode_limits() -> CacheLimits {
+        CacheLimits {
+            journal_threshold_bytes: 1,
+            ..CacheLimits::default()
+        }
+    }
+
+    fn truncate_file(path: &Path, len: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(len).unwrap();
     }
 
     #[test]
@@ -999,5 +1430,381 @@ mod tests {
             assert!(cache.is_empty());
             assert!(cache.file_corrupt(), "len={}", bytes.len());
         }
+    }
+
+    #[test]
+    fn journal_transition_on_threshold_and_append_keeps_main_unchanged() {
+        let temp = TempDir::new("journal-transition");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let mut cache = ShaderCache::open(&path).unwrap();
+        let key1 = sample_key(0, 21);
+        let key2 = sample_key(1, 22);
+        let key3 = sample_key(2, 23);
+
+        cache.put(key1.clone(), b"first-entry").unwrap();
+        assert!(path.exists());
+        assert!(!journal.exists());
+        assert!(!cache.journal_mode);
+
+        // Put the threshold at the current serialized size so the next put
+        // crosses it and persists the main file once before switching.
+        let threshold = estimated_file_bytes(&cache.entries);
+        cache.journal_threshold_bytes = threshold;
+        cache.put(key2.clone(), b"second-entry").unwrap();
+        assert!(cache.journal_mode);
+        assert!(!journal.exists());
+        let main_after_crossing = std::fs::read(&path).unwrap();
+        let parsed = parse_cache_file(&main_after_crossing).unwrap();
+        assert_eq!(parsed.entries.len(), 2);
+
+        cache.put(key3.clone(), b"third-entry").unwrap();
+        assert!(journal.exists());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            main_after_crossing,
+            "journal append must not rewrite the main file"
+        );
+        let journal_bytes = std::fs::read(&journal).unwrap();
+        assert!(journal_bytes.starts_with(JOURNAL_MAGIC));
+        assert_eq!(
+            &journal_bytes[JOURNAL_MAGIC.len()..JOURNAL_HEADER_LEN],
+            &JOURNAL_FORMAT_VERSION.to_le_bytes()
+        );
+        assert_eq!(
+            journal_bytes.len(),
+            JOURNAL_HEADER_LEN + encoded_record_len(&key3, b"third-entry".len())
+        );
+        assert!(tmp_files(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn reopen_replays_main_and_journal() {
+        let temp = TempDir::new("journal-replay");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let limits = journal_mode_limits();
+        let main_key = sample_key(0, 31);
+        let journal_key = sample_key(0, 32);
+        {
+            let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+            // First put creates the main file, then crosses the threshold.
+            cache.put(main_key.clone(), b"main-entry").unwrap();
+            assert!(cache.journal_mode);
+            assert!(!journal.exists());
+            cache.put(journal_key.clone(), b"journal-entry").unwrap();
+            assert!(journal.exists());
+        }
+        let main_entries = parse_cache_file(&std::fs::read(&path).unwrap())
+            .unwrap()
+            .entries;
+        assert_eq!(main_entries.len(), 1);
+        assert!(main_entries.contains_key(&main_key.key_digest()));
+
+        let mut reopened = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(!reopened.file_corrupt());
+        assert_eq!(reopened.corrupt_entries(), 0);
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.get(&main_key), Some(b"main-entry".to_vec()));
+        assert_eq!(
+            reopened.get(&journal_key),
+            Some(b"journal-entry".to_vec())
+        );
+    }
+
+    #[test]
+    fn journal_replaces_existing_entry_and_reopen_uses_latest() {
+        let temp = TempDir::new("journal-replace");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let main_key = sample_key(0, 41);
+        let old_key = sample_key(0, 42);
+        let new_key = sample_key(0, 43);
+        {
+            let mut cache = ShaderCache::open(&path).unwrap();
+            cache.put(main_key.clone(), b"main-payload").unwrap();
+            cache.put(old_key.clone(), b"old-payload").unwrap();
+        }
+        let main_before = std::fs::read(&path).unwrap();
+        let limits = journal_mode_limits();
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(cache.journal_mode);
+        cache.put(new_key.clone(), b"journal-new").unwrap();
+        cache.put(old_key.clone(), b"new-payload").unwrap();
+        assert!(journal.exists());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            main_before,
+            "existing large main file must not be rewritten"
+        );
+        assert_eq!(cache.len(), 3);
+
+        let mut reopened = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(!reopened.file_corrupt());
+        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened.get(&main_key), Some(b"main-payload".to_vec()));
+        assert_eq!(reopened.get(&new_key), Some(b"journal-new".to_vec()));
+        assert_eq!(reopened.get(&old_key), Some(b"new-payload".to_vec()));
+    }
+
+    #[test]
+    fn truncated_journal_tail_is_ignored_and_repaired() {
+        let temp = TempDir::new("journal-truncated-tail");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let limits = journal_mode_limits();
+        let main_key = sample_key(0, 51);
+        let key2 = sample_key(0, 52);
+        let key3 = sample_key(0, 53);
+        let key4 = sample_key(0, 54);
+        {
+            let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+            cache.put(main_key.clone(), b"main").unwrap();
+            cache.put(key2.clone(), b"second").unwrap();
+            cache.put(key3.clone(), b"third").unwrap();
+        }
+        let full_len = std::fs::metadata(&journal).unwrap().len();
+        truncate_file(&journal, full_len - 5);
+
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(!cache.file_corrupt());
+        assert_eq!(cache.corrupt_entries(), 0);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&main_key), Some(b"main".to_vec()));
+        assert_eq!(cache.get(&key2), Some(b"second".to_vec()));
+        assert_eq!(cache.get(&key3), None);
+        assert_eq!(
+            std::fs::metadata(&journal).unwrap().len(),
+            (JOURNAL_HEADER_LEN + encoded_record_len(&key2, b"second".len())) as u64
+        );
+        assert!(tmp_files(temp.path()).is_empty());
+
+        // Subsequent appends continue after the repaired valid prefix.
+        cache.put(key4.clone(), b"fourth").unwrap();
+        let mut reopened = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened.get(&key2), Some(b"second".to_vec()));
+        assert_eq!(reopened.get(&key4), Some(b"fourth".to_vec()));
+        assert_eq!(reopened.corrupt_entries(), 0);
+    }
+
+    #[test]
+    fn corrupt_journal_record_is_counted_and_stops_replay() {
+        let temp = TempDir::new("journal-corrupt-record");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let limits = journal_mode_limits();
+        let main_key = sample_key(0, 61);
+        let key2 = sample_key(0, 62);
+        let key3 = sample_key(0, 63);
+        {
+            let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+            cache.put(main_key.clone(), b"main").unwrap();
+            cache.put(key2.clone(), b"journal-good-one").unwrap();
+            cache.put(key3.clone(), b"journal-after-corrupt").unwrap();
+        }
+        let mut bytes = std::fs::read(&journal).unwrap();
+        let needle = b"journal-good-one";
+        let pos = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        bytes[pos] ^= 0x01;
+        std::fs::write(&journal, &bytes).unwrap();
+
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(!cache.file_corrupt());
+        assert_eq!(cache.corrupt_entries(), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&main_key), Some(b"main".to_vec()));
+        assert_eq!(cache.get(&key2), None);
+        assert_eq!(cache.get(&key3), None);
+        assert_eq!(
+            std::fs::metadata(&journal).unwrap().len(),
+            JOURNAL_HEADER_LEN as u64
+        );
+    }
+
+    #[test]
+    fn open_compacts_journal_when_threshold_exceeded() {
+        for (index, (compact_bytes, compact_records)) in
+            [(1usize, usize::MAX), (usize::MAX, 1usize)]
+                .into_iter()
+                .enumerate()
+        {
+            let temp = TempDir::new(&format!("journal-compact-{index}"));
+            let path = temp.cache_path();
+            let journal = journal_path_for(&path);
+            let limits = CacheLimits {
+                journal_threshold_bytes: 1,
+                compact_journal_bytes: compact_bytes,
+                compact_journal_records: compact_records,
+                max_cache_bytes: MAX_CACHE_FILE_BYTES,
+            };
+            let main_key = sample_key(0, 70 + index as u8);
+            let journal_key = sample_key(0, 72 + index as u8);
+            {
+                let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+                cache.put(main_key.clone(), b"main-entry").unwrap();
+                cache.put(journal_key.clone(), b"journal-entry").unwrap();
+                assert!(journal.exists());
+            }
+
+            let mut reopened = ShaderCache::open_with_limits(&path, limits).unwrap();
+            assert!(!journal.exists(), "case {index}: journal must be removed");
+            assert!(!reopened.file_corrupt());
+            assert_eq!(reopened.corrupt_entries(), 0);
+            assert_eq!(reopened.len(), 2);
+            assert_eq!(reopened.get(&main_key), Some(b"main-entry".to_vec()));
+            assert_eq!(
+                reopened.get(&journal_key),
+                Some(b"journal-entry".to_vec())
+            );
+            assert!(tmp_files(temp.path()).is_empty());
+            let main_entries = parse_cache_file(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .entries;
+            assert_eq!(main_entries.len(), 2);
+        }
+    }
+
+    #[test]
+    fn journal_append_failure_rolls_back_map() {
+        let temp = TempDir::new("journal-append-failure");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let limits = journal_mode_limits();
+        let key1 = sample_key(0, 81);
+        let key2 = sample_key(0, 82);
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        cache.put(key1.clone(), b"original").unwrap();
+        assert!(cache.journal_mode);
+        assert!(!journal.exists());
+
+        std::fs::create_dir(&journal).unwrap();
+        let err = cache.put(key2.clone(), b"second").unwrap_err();
+        assert!(matches!(err, ShaderCacheError::Io { .. }));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&key1), Some(b"original".to_vec()));
+        assert_eq!(cache.get(&key2), None);
+
+        let err = cache.put(key1.clone(), b"replacement").unwrap_err();
+        assert!(matches!(err, ShaderCacheError::Io { .. }));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&key1), Some(b"original".to_vec()));
+        assert!(tmp_files(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn invalidate_all_removes_journal_and_writes_empty_main() {
+        let temp = TempDir::new("journal-invalidate");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let limits = journal_mode_limits();
+        let key1 = sample_key(0, 91);
+        let key2 = sample_key(0, 92);
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        cache.put(key1.clone(), b"main").unwrap();
+        cache.put(key2.clone(), b"journal").unwrap();
+        assert!(journal.exists());
+
+        cache.invalidate_all().unwrap();
+        assert!(cache.is_empty());
+        assert!(!journal.exists());
+        assert!(path.exists());
+        assert!(tmp_files(temp.path()).is_empty());
+        let reopened = ShaderCache::open(&path).unwrap();
+        assert!(reopened.is_empty());
+        assert!(!reopened.file_corrupt());
+        assert_eq!(reopened.corrupt_entries(), 0);
+
+        let fresh = sample_key(0, 93);
+        cache.put(fresh.clone(), b"fresh").unwrap();
+        assert!(!journal.exists());
+        let mut reopened = ShaderCache::open(&path).unwrap();
+        assert_eq!(reopened.get(&fresh), Some(b"fresh".to_vec()));
+    }
+
+    #[test]
+    fn journal_logical_size_limit_is_enforced() {
+        let temp = TempDir::new("journal-size-limit");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let max_cache_bytes = 700usize;
+        let limits = CacheLimits {
+            journal_threshold_bytes: 1,
+            max_cache_bytes,
+            ..CacheLimits::default()
+        };
+        let key1 = sample_key(0, 101);
+        let key2 = sample_key(0, 102);
+        let key3 = sample_key(0, 103);
+        let payload = b"1234567890";
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        cache.put(key1.clone(), payload).unwrap();
+        cache.put(key2.clone(), payload).unwrap();
+        assert!(journal.exists());
+        let journal_before = std::fs::read(&journal).unwrap();
+
+        let expected_total = estimated_file_bytes(&cache.entries)
+            .saturating_add(encoded_record_len(&key3, payload.len()));
+        assert!(expected_total > max_cache_bytes);
+        let err = cache.put(key3.clone(), payload).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderCacheError::CacheTooLarge { len, max }
+                if len == expected_total && max == max_cache_bytes
+        ));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&key1), Some(payload.to_vec()));
+        assert_eq!(cache.get(&key2), Some(payload.to_vec()));
+        assert_eq!(cache.get(&key3), None);
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
+
+        let large = vec![b'x'; 500];
+        let err = cache.put(key1.clone(), &large).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderCacheError::CacheTooLarge { max, .. } if max == max_cache_bytes
+        ));
+        assert_eq!(cache.get(&key1), Some(payload.to_vec()));
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
+        assert!(tmp_files(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn corrupt_main_forces_full_rewrite_before_journal() {
+        let temp = TempDir::new("journal-corrupt-main");
+        let path = temp.cache_path();
+        let journal = journal_path_for(&path);
+        let limits = journal_mode_limits();
+        let key1 = sample_key(0, 111);
+        let key2 = sample_key(0, 112);
+        let key3 = sample_key(0, 113);
+        {
+            let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+            cache.put(key1.clone(), b"main").unwrap();
+            cache.put(key2.clone(), b"journal").unwrap();
+            assert!(journal.exists());
+        }
+        std::fs::write(&path, b"corrupt main file").unwrap();
+
+        let mut cache = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(cache.file_corrupt());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&key2), Some(b"journal".to_vec()));
+        assert!(!cache.journal_mode);
+        assert!(journal.exists());
+
+        cache.put(key3.clone(), b"after-cure").unwrap();
+        assert!(cache.journal_mode);
+        assert!(!journal.exists());
+        assert!(std::fs::read(&path).unwrap().starts_with(CACHE_MAGIC));
+        let mut reopened = ShaderCache::open_with_limits(&path, limits).unwrap();
+        assert!(!reopened.file_corrupt());
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.get(&key2), Some(b"journal".to_vec()));
+        assert_eq!(reopened.get(&key3), Some(b"after-cure".to_vec()));
+        assert!(tmp_files(temp.path()).is_empty());
     }
 }

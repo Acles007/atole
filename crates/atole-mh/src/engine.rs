@@ -14,7 +14,10 @@ use core::ptr;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 use mh_abi::hash::{
     compute_layout_hash, compute_stream_fast_hash, fast_hash64, fnv1a64, sha256_u64, LayoutKey,
@@ -80,30 +83,34 @@ use mh_d3d12_raw::{ComPtr, DxcSession, RealD3D12, GUID, HRESULT};
 use mh_dxil::dxbc::{null_vs_bytecode, shader_needs_native16};
 use mh_dxil::meta::{
     extract_ms_meta_from_dxbc, MsMeta, K_AS_DISPATCH_ARGS_OFFSET, K_AS_HEADER_OFFSET,
-    K_DRAW_ARGS_OFFSET, K_DRAW_ARGS_REGION_BYTES, K_INDIRECT_COUNT_OFFSET, K_MAX_FAST_GROUPS,
+    K_DRAW_ARGS_OFFSET, K_INDIRECT_COUNT_OFFSET, K_MAX_FAST_GROUPS,
     K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_SCRATCH_TOTAL,
     VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
     VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
+    VARIANT_FLAG_PACKED_ATTR,
 };
 
 use crate::cache::{
-    auto_fast_enabled, cached_bundle_exists, capture_enabled, capture_log, capture_pso,
-    convert_or_load_bundle, get_paths, get_pipeline_library_ptr, get_pso_cache_state,
-    global_registry, hr_symbolic_name, init_pso_cache_locked, is_device_removed_hr,
-    is_pso_variant_failed, log_driver_pso_failure, lookup_cached_pso, lower_ps_if_needed,
-    mark_pso_variant_failed, packed_attr_enabled, pso_stage_name, queue_shader_sidecar,
-    removed_reason_field, should_log_pso_failure_detail, trace_cl_rs_event, trace_roots_enabled,
-    trace_roots_event, write_failure_json, write_gfx_state_sidecar_if_missing,
-    ConvertBundleRequest,
+    auto_fast_enabled, bundle_parity_compatible, cached_bundle_exists, capture_enabled,
+    capture_log, capture_pso, convert_or_load_bundle, get_paths, get_pipeline_library_ptr,
+    get_pso_cache_state, global_registry, hr_symbolic_name, init_pso_cache_locked,
+    is_device_removed_hr, is_pso_variant_failed, load_fallback_bundle_for_parity,
+    log_driver_pso_failure, lookup_cached_pso, lower_ps_if_needed, mark_pso_variant_failed,
+    packed_attr_enabled, pso_stage_name, queue_shader_sidecar, removed_reason_field,
+    should_log_pso_failure_detail, trace_cl_rs_event, trace_roots_enabled, trace_roots_event,
+    write_failure_json, write_gfx_state_sidecar_if_missing, ConvertBundleRequest,
+    FallbackBundleExpectation,
 };
 use crate::logic::{
     analyze_command_signature, assign_upload_slot_execution, barrier_fusion_enabled_from_env,
     choose_variant_for_pso, compute_chunk_dims, compute_indirect_batch_range,
     count_prep_chunk_groups, find_free_scratch_base, indirect_norm_range,
-    is_cacheable_pso_failure_hr, pack_fast_udiv_magic, plan_cs_emission_order,
-    plan_upload_growth, release_reserved_upload_slot, reserve_upload_ring_existing,
-    scratch_batch_full, scratch_owner_active, scratch_owner_should_drain,
-    scratch_owner_should_release_unsubmitted, scratch_owner_should_seal, tier0_mode_from_env, valid_bytecode_length,
+    is_cacheable_pso_failure_hr, min_inflight_upload_fence, pack_fast_udiv_magic,
+    plan_cs_emission_order, plan_upload_growth, release_reserved_upload_slot,
+    reserve_upload_ring_existing, scratch_batch_full, scratch_owner_active,
+    scratch_owner_should_drain, scratch_owner_should_release_unsubmitted,
+    scratch_owner_should_seal, tier0_mode_from_env, upload_ring_has_reserved,
+    valid_bytecode_length,
     validate_auto_fast_variant, validate_fallback_variant, validate_fast_variant,
     validate_prefix_args_against_root_params, CommandSignatureLayout,
     FallbackCheckInput, FastCheckInput, FastReject,
@@ -115,15 +122,16 @@ use crate::root_sig::{ensure_rs_variants, get_rs_info, RsParamLayout};
 use crate::standin::{is_supported_pso_riid, EmuStandInPso};
 use crate::stream::{inspect_stream_bytes, sanitize_gfx_pipeline_flags, AlignedStreamBuf, StreamView};
 use crate::topo_cache::{
-    build_topo_deps_key, current_inv_snapshot, is_upload_heap_va, notify_pso_released,
-    plan_topo_miss, resolve_topo_deps, sanitize_resolved_index_count, topo_cache_budget_bytes,
-    topo_cache_enabled, try_promote_pending_rb, TopoCacheStore, TopoCompactor, TopoDeps,
-    TopoGpuEntry, TopoRbHandle, TopologyCacheKey, COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
+    build_topo_deps_key_into, current_inv_snapshot, is_upload_heap_va, note_topo_dynamic_skip,
+    notify_pso_released, plan_topo_miss, resolve_topo_deps, sanitize_resolved_index_count,
+    topo_cache_budget_bytes, topo_cache_enabled, try_promote_pending_rb, TopoCacheStore,
+    TopoCompactor, TopoDeps, TopoDynamicSig, TopoGpuEntry, TopoMissPlan, TopoRbHandle,
+    TopologyCacheKey, COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
 };
 use crate::track::{
     any_emu_active, any_pending_dispatches, find_cl_state, get_cl_state, set_emu_active,
-    set_has_pending_dispatches, BindState, ClState, PendingDispatch, RootArg, EMU_SCRATCH_READ,
-    SCRATCH_NO_SLOT,
+    set_has_pending_dispatches, BindState, BoundRootArg, ClState, PendingDispatch, RootArg,
+    ShrinkCbCacheEntry, EMU_SCRATCH_READ, SCRATCH_NO_SLOT,
 };
 
 // ---------------------------------------------------------------------------
@@ -136,6 +144,14 @@ const UPLOAD_SLOT_BYTES: u64 = 256;
 /// once the cap is reached reservations degrade gracefully (partial accepted,
 /// callers never duplicate/partially draw a chunk).
 const UPLOAD_MAX_BLOCKS: usize = 32;
+/// Bounded wait budget when all upload slots / scratch owners are held by
+/// in-flight submitted GPU work whose fence has not completed yet.
+const FENCE_WAIT_BUDGET_MS: u64 = 2000;
+const FENCE_WAIT_POLL_US: u64 = 100;
+/// Generous bounded wait when pacing blocks a new submission behind an
+/// uncompleted in-flight cap slot (never hangs the game thread forever).
+const PACING_WAIT_BUDGET_MS: u64 = 5_000;
+const PACING_WAIT_SLICE_MS: u32 = 500;
 /// Dims payload (`[nx, ny, nz, 0, magic_x, magic_y, 0, 0]`) lives at +128 B
 /// inside each 256-byte upload slot; compact-mode off data lives at +0 B.
 const UPLOAD_DIMS_OFFSET: u64 = 128;
@@ -143,6 +159,9 @@ const UPLOAD_DIMS_U32_OFFSET: usize = (UPLOAD_DIMS_OFFSET / 4) as usize;
 const UPLOAD_SLOT_U32S: usize = (UPLOAD_SLOT_BYTES / 4) as usize;
 const EMU_OFF_DWORDS: u32 = 6;
 const TIER0_MAX_GROUPS: u32 = 65535;
+/// Upper bound on TopologyCache chunks planned per dispatch (bounded
+/// pre-allocation; larger grids fall back to the generic FAST path).
+const MAX_TOPO_BATCH_CHUNKS: u64 = 4096;
 const MAX_INDIRECT_COMMANDS: u32 = 4096;
 const MAX_INDIRECT_RECORD_STRIDE: u32 = 512;
 const INDIRECT_NORM_BYTES: u64 = (MAX_INDIRECT_COMMANDS as u64) * (MAX_INDIRECT_RECORD_STRIDE as u64);
@@ -454,8 +473,30 @@ impl GpuProfiler {
 
 const K_SCRATCH_READ: D3D12ResourceStates = EMU_SCRATCH_READ;
 
-const K_NORM_READ_STATE: D3D12ResourceStates =
-    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+const K_NORM_READ_STATE: D3D12ResourceStates = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+    | D3D12_RESOURCE_STATE_COPY_SOURCE
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+/// Combined read state required by the emulated ExecuteIndirect loop when the
+/// game argument buffer is the source of records (`count_buf == null`): the
+/// emulated CS/AS reads it via root SRV, ExecuteIndirect consumes it as
+/// argument/count buffer, and prefix copies read it as CopySource.
+#[inline]
+fn indirect_args_read_state(
+    count_is_null: bool,
+    has_prefix: bool,
+    args_heap: D3D12HeapType,
+) -> Option<D3D12ResourceStates> {
+    if !count_is_null || args_heap == D3D12_HEAP_TYPE_UPLOAD {
+        return None;
+    }
+    let mut st = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if has_prefix {
+        st |= D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    Some(st)
+}
 
 // ---------------------------------------------------------------------------
 // Unhooked COM callback tables supplied by `mh-proxy`
@@ -696,9 +737,13 @@ pub fn on_device_destroyed(dev: *mut c_void) {
         g.remove(&key);
     }
     if let Some(slot) = find_emu_device(key) {
-        if let Ok(mut d) = slot.inner.lock() {
-            d.topo_cache.clear_pending_release();
-        }
+        // Serialize with `handle_execute_command_lists` (which holds
+        // `submit_mu` and may wait on `pacing_event` outside `inner`) before
+        // closing the event handle, then clear under `inner`.
+        let _submit_guard = slot.submit_mu.lock().unwrap_or_else(|p| p.into_inner());
+        let mut d = slot.inner.lock().unwrap_or_else(|p| p.into_inner());
+        d.topo_cache.clear_pending_release();
+        d.close_pacing_event();
     }
 }
 
@@ -775,6 +820,7 @@ struct DeferredFallback {
     vs_bytes: Vec<u8>,
     layout_hash: u64,
     bundle_crc: u32,
+    packed_attr: bool,
     max_prims: u32,
     max_verts: u32,
     vertex_bytes: u32,
@@ -1670,7 +1716,11 @@ struct ScratchOwner {
     kind: ScratchOwnerKind,
     base: u64,
     fence: u64,
+    /// Live (read/written) ranges reserved by this owner.
     ranges: Vec<(u64, u64)>,
+    /// Write-only trash write footprints (`[base+K_TRASH_OFFSET, +16B)`).
+    /// Trash may overlap other owners' trash but never any live range.
+    trash: Vec<(u64, u64)>,
 }
 
 /// Diagnostic view of one active scratch owner range (for GPU tests and
@@ -1706,6 +1756,10 @@ struct EmuDevice {
     /// GPU VA of the 256-byte zeroed upload buffer (used as zero-off CBV).
     zero_va: u64,
     fence: Option<ComPtr<ID3D12Fence>>,
+    /// Lazily-created Win32 auto-reset event used by in-flight submission
+    /// pacing (`ID3D12Fence::SetEventOnCompletion` + `WaitForSingleObject`).
+    /// Only created when the pacing cap is actually reached.
+    pacing_event: Option<HANDLE>,
     /// Dedicated TopologyCache fence (readback compactor + retirement).
     /// Best-effort: if creation failed it stays `None` and the compactor fails closed.
     topo_fence: Option<ComPtr<ID3D12Fence>>,
@@ -1727,15 +1781,36 @@ struct EmuDevice {
     count_prep_pso: Option<ComPtr<ID3D12PipelineState>>,
     internal_sigs: InternalSigMap,
     upload_ring: UploadRingState,
-    submit_mu: Mutex<()>,
     first_queue: AtomicUsize,
     multi_queue_disabled: AtomicBool,
     profiler: GpuProfiler,
     topo_cache: TopoCacheStore<TopoGpuEntry>,
     topo_compactor: TopoCompactor,
+    /// Reusable scratch for `build_topo_deps_key_into` (zero allocation on
+    /// TopologyCache hits after warm-up).
+    topo_tracked_vas_scratch: Vec<u64>,
+    /// Diagnostic counters for TopologyCache batch planning (tests).
+    topo_plan_calls: u64,
+    topo_can_admit_calls: u64,
 }
 
 impl EmuDevice {
+    /// Releases the lazily-created pacing event handle. Must be called under
+    /// the device `inner` lock (or from `Drop`); taking the handle first makes
+    /// repeated cleanup safe and leaves `pacing_event = None` so a recreated
+    /// device lazily allocates a fresh event.
+    fn close_pacing_event(&mut self) {
+        if let Some(h) = self.pacing_event.take() {
+            if !h.is_null() {
+                // SAFETY: `h` was created by `CreateEventW`, owned solely by
+                // this device, and is only accessed under `inner`/Drop.
+                unsafe {
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+
     fn completed_device_fence(&self) -> u64 {
         self.fence
             .as_ref()
@@ -1754,6 +1829,16 @@ impl EmuDevice {
             .retain(|o| !scratch_owner_should_drain(o.fence, completed));
     }
 
+    /// Lowest in-flight scratch-owner submission fence value that has not
+    /// completed yet (`None` if only unsubmitted/free owners remain).
+    fn min_inflight_scratch_fence(&self, completed: u64) -> Option<u64> {
+        self.scratch_owners
+            .iter()
+            .filter(|o| o.fence != 0 && o.fence > completed)
+            .map(|o| o.fence)
+            .min()
+    }
+
     fn scratch_owner_present(
         &self,
         owner_cl: u64,
@@ -1768,13 +1853,12 @@ impl EmuDevice {
         })
     }
 
-    fn scratch_ranges_overlap_other(
-        &self,
-        owner_cl: u64,
-        _kind: ScratchOwnerKind,
-        _base: u64,
-        ranges: &[(u64, u64)],
-    ) -> bool {
+    /// True when `alloc` (live or trash) cannot coexist with any active owner
+    /// from a distinct CL: live-vs-live, live-vs-trash and trash-vs-live
+    /// overlap conflict; trash-vs-trash overlap is allowed (write-only sinks).
+    fn scratch_alloc_conflicts_other(&self, owner_cl: u64, alloc: &ScratchSlotAlloc) -> bool {
+        let cand_live = alloc.live_ranges();
+        let (cand_tlo, cand_thi) = alloc.trash_range();
         for o in &self.scratch_owners {
             // Only isolate between distinct command lists: within the same CL
             // scratch reuse is ordered by its K_SCRATCH_READ -> UAV ->
@@ -1783,9 +1867,24 @@ impl EmuDevice {
             if o.owner_cl == owner_cl {
                 continue;
             }
-            for &(alo, ahi) in ranges {
-                for &(blo, bhi) in &o.ranges {
-                    if alo < bhi && blo < ahi && alo < ahi && blo < bhi {
+            for &(alo, ahi) in &cand_live {
+                if alo >= ahi {
+                    continue;
+                }
+                for &(olo, ohi) in &o.ranges {
+                    if alo < ohi && olo < ahi {
+                        return true;
+                    }
+                }
+                for &(tlo, thi) in &o.trash {
+                    if alo < thi && tlo < ahi {
+                        return true;
+                    }
+                }
+            }
+            if cand_tlo < cand_thi {
+                for &(olo, ohi) in &o.ranges {
+                    if cand_tlo < ohi && olo < cand_thi {
                         return true;
                     }
                 }
@@ -1800,20 +1899,24 @@ impl EmuDevice {
         gen: u64,
         kind: ScratchOwnerKind,
         base: u64,
-        ranges: &[(u64, u64)],
+        alloc: &ScratchSlotAlloc,
     ) {
         if let Some(o) = self.scratch_owners.iter_mut().find(|o| {
             scratch_owner_active(o.owner_cl, o.gen, owner_cl, gen)
                 && o.kind == kind
                 && o.base == base
         }) {
-            for &(lo, hi) in ranges {
-                if !(lo == 0 && hi == 0) && !o.ranges.contains(&(lo, hi)) {
+            for &(lo, hi) in &alloc.live_ranges() {
+                if lo < hi && !o.ranges.contains(&(lo, hi)) {
                     o.ranges.push((lo, hi));
                     if trace_slots_enabled() {
                         trace_scratch_slot(owner_cl, kind, base, lo, hi);
                     }
                 }
+            }
+            let (tlo, thi) = alloc.trash_range();
+            if tlo < thi && !o.trash.contains(&(tlo, thi)) {
+                o.trash.push((tlo, thi));
             }
         }
     }
@@ -1837,6 +1940,12 @@ impl EmuDevice {
     }
 }
 
+impl Drop for EmuDevice {
+    fn drop(&mut self) {
+        self.close_pacing_event();
+    }
+}
+
 // SAFETY: Synchronized by `record_mu` / `inner` / `submit_mu`.
 unsafe impl Send for EmuDevice {}
 // SAFETY: Synchronized by `record_mu` / `inner` / `submit_mu`.
@@ -1844,6 +1953,10 @@ unsafe impl Sync for EmuDevice {}
 
 struct EmuDeviceSlot {
     record_mu: Mutex<()>,
+    /// Serializes the whole submission sequence (slot fence assignment ->
+    /// `ExecuteCommandLists` -> upload/topo `Signal`) so two threads can never
+    /// interleave fingerprints and complete a fence before an earlier list ran.
+    submit_mu: Mutex<()>,
     inner: Mutex<EmuDevice>,
 }
 
@@ -1980,6 +2093,7 @@ unsafe fn get_or_create_emu_device(
             let dev_com = unsafe { ComPtr::from_raw(dev) }?;
             let leaked = Box::leak(Box::new(EmuDeviceSlot {
                 record_mu: Mutex::new(()),
+                submit_mu: Mutex::new(()),
                 inner: Mutex::new(EmuDevice {
                     key,
                     dev: dev_com,
@@ -1996,6 +2110,7 @@ unsafe fn get_or_create_emu_device(
                     scratch_fast_slot_count: 0,
                     zero_va: 0,
                     fence: None,
+                    pacing_event: None,
                     topo_fence: None,
                     topo_fence_next: AtomicU64::new(0),
                     dispatch_sig: None,
@@ -2021,12 +2136,14 @@ unsafe fn get_or_create_emu_device(
                         slot_reserva_id: Vec::new(),
                         blocks: Vec::new(),
                     },
-                    submit_mu: Mutex::new(()),
                     first_queue: AtomicUsize::new(0),
                     multi_queue_disabled: AtomicBool::new(false),
                     profiler: GpuProfiler::default(),
                     topo_cache: TopoCacheStore::new(topo_cache_budget_bytes()),
                     topo_compactor: TopoCompactor::default(),
+                    topo_tracked_vas_scratch: Vec::new(),
+                    topo_plan_calls: 0,
+                    topo_can_admit_calls: 0,
                 }),
             }));
             g.insert(key, leaked);
@@ -2387,9 +2504,26 @@ fn release_upload_slots_from(d: &mut EmuDevice, s: &mut ClState, from: usize) {
     s.emu_upload_slots.truncate(from);
 }
 
-/// Uploads each shrunk `Consts` root parameter into its own dedicated 256-byte
-/// upload-ring slot (offset 0, immutable until this recording's fence completes)
-/// and returns `gfx root param index -> CBV VA` pairs.
+#[inline]
+fn shrink_cache_matches(
+    entry: &ShrinkCbCacheEntry,
+    gfx_idx: u32,
+    num_dwords: u32,
+    vals: &[u32],
+) -> bool {
+    if entry.gfx_idx != gfx_idx || entry.num_dwords != num_dwords {
+        return false;
+    }
+    let n = (num_dwords as usize).min(UPLOAD_SLOT_U32S);
+    entry.vals.len() == n
+        && (0..n).all(|j| entry.vals[j] == vals.get(j).copied().unwrap_or(0))
+}
+
+/// Uploads each shrunk `Consts` root parameter into a 256-byte-aligned
+/// upload-ring slot (offset 0, immutable until this recording's fence
+/// completes) and returns `gfx root param index -> CBV VA` pairs. Identical
+/// payloads reuse the CL's still-reserved immutable slot instead of growing
+/// the ring on every draw.
 ///
 /// # Safety
 /// Caller holds the device serialization lock; `ops` are unhooked originals.
@@ -2405,17 +2539,50 @@ unsafe fn upload_shrink_cb_plan(
     if payloads.is_empty() {
         return Some(Vec::new());
     }
+    // Drop cache entries whose slot was released/submitted/recycled.
+    {
+        let u = &d.upload_ring;
+        s.emu_shrink_cb_cache.retain(|e| {
+            let idx = e.slot as usize;
+            idx < u.slot_pending.len()
+                && u.slot_pending[idx] == crate::logic::UPLOAD_SLOT_RESERVED
+                && u.slot_reserva_id.get(idx).copied() == Some(e.reserva_id)
+        });
+    }
+    let mut vas: Vec<(u32, u64)> = Vec::with_capacity(payloads.len());
+    let mut miss_indices: Vec<usize> = Vec::new();
+    for (pi, p) in payloads.iter().enumerate() {
+        let vals: &[u32] = match bs.args.get(p.orig_idx) {
+            Some(RootArg::Consts(v)) => v.as_slice(),
+            _ => &[],
+        };
+        if let Some(e) = s
+            .emu_shrink_cb_cache
+            .iter()
+            .find(|e| shrink_cache_matches(e, p.gfx_idx, p.num_dwords, vals))
+        {
+            vas.push((p.gfx_idx, e.va));
+        } else {
+            vas.push((p.gfx_idx, 0));
+            miss_indices.push(pi);
+        }
+    }
+    if miss_indices.is_empty() {
+        return Some(vas);
+    }
     let before = s.emu_upload_slots.len();
-    let want = payloads.len() as u64;
+    let want = miss_indices.len() as u64;
     // SAFETY: caller holds the device lock and `ops` are unhooked originals.
     let accepted = unsafe { reserve_upload_slots(d, s, want, ops) };
     if accepted < want {
         release_upload_slots_from(d, s, before);
         return None;
     }
-    let mut vas = Vec::with_capacity(payloads.len());
-    for (k, p) in payloads.iter().enumerate() {
-        let slot = s.emu_upload_slots[before + k].slot;
+    let mut new_entries: Vec<ShrinkCbCacheEntry> = Vec::with_capacity(miss_indices.len());
+    for (k, &pi) in miss_indices.iter().enumerate() {
+        let p = &payloads[pi];
+        let reserved = s.emu_upload_slots[before + k];
+        let slot = reserved.slot;
         let slot_va = upload_slot_va(d, slot);
         // SAFETY: `slot` was just reserved and belongs to `d.upload_ring`.
         let ptr = unsafe { upload_slot_ptr(d, slot) };
@@ -2423,18 +2590,31 @@ unsafe fn upload_shrink_cb_plan(
             release_upload_slots_from(d, s, before);
             return None;
         }
-        let n = (p.num_dwords as usize).min(UPLOAD_SLOT_U32S);
         let vals: &[u32] = match bs.args.get(p.orig_idx) {
             Some(RootArg::Consts(v)) => v.as_slice(),
             _ => &[],
         };
+        let n = (p.num_dwords as usize).min(UPLOAD_SLOT_U32S);
+        let padded: Vec<u32> = (0..n).map(|j| vals.get(j).copied().unwrap_or(0)).collect();
         // SAFETY: `ptr` maps `UPLOAD_SLOT_U32S` writable u32s owned by this CL.
         unsafe {
-            for j in 0..n {
-                *ptr.add(j) = vals.get(j).copied().unwrap_or(0);
+            for (j, &v) in padded.iter().enumerate() {
+                *ptr.add(j) = v;
             }
         }
-        vas.push((p.gfx_idx, slot_va));
+        vas[pi].1 = slot_va;
+        new_entries.push(ShrinkCbCacheEntry {
+            gfx_idx: p.gfx_idx,
+            num_dwords: p.num_dwords,
+            vals: padded,
+            slot,
+            reserva_id: reserved.reserva_id,
+            va: slot_va,
+        });
+    }
+    for ne in new_entries {
+        s.emu_shrink_cb_cache.retain(|e| e.gfx_idx != ne.gfx_idx);
+        s.emu_shrink_cb_cache.push(ne);
     }
     Some(vas)
 }
@@ -2452,7 +2632,7 @@ unsafe fn bind_root_args_impl(
     map: Option<&[i32]>,
     shrink: &[(u32, u32)],
     shrink_vas: &[(u32, u64)],
-    mut last: Option<&mut Vec<RootArg>>,
+    mut last: Option<&mut Vec<BoundRootArg>>,
 ) {
     for (i, arg) in bs.args.iter().enumerate() {
         let idx = match map {
@@ -2462,12 +2642,28 @@ unsafe fn bind_root_args_impl(
             },
             None => i as u32,
         };
-        // Delta-binding: skip params whose tracked RootArg is unchanged since
-        // the last bind (root signature changes clear the cache).
+        let is_shrunk = graphics
+            && !shrink.is_empty()
+            && shrink.iter().any(|&(o, _)| o as usize == i);
+        let shrink_va = if is_shrunk {
+            match arg {
+                RootArg::Consts(_) => shrink_vas
+                    .iter()
+                    .find(|&&(gi, _)| gi == idx)
+                    .map(|&(_, va)| va),
+                RootArg::Cbv(va) => Some(*va),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_va = shrink_va.unwrap_or(0);
+        // Delta-binding: skip params whose tracked RootArg AND effective shrunk
+        // CBV VA are unchanged since the last bind (RS changes clear the cache).
         let skip = last
             .as_ref()
             .and_then(|c| c.get(i))
-            .is_some_and(|prev| prev == arg);
+            .is_some_and(|prev| prev.arg == *arg && prev.va == effective_va);
         if !skip {
             if trace_roots_enabled() && !matches!(arg, RootArg::None) {
                 let kind = match arg {
@@ -2491,10 +2687,10 @@ unsafe fn bind_root_args_impl(
             }
             // SAFETY: Caller guarantees `cl` is live and `ops` function pointers are unhooked originals.
             unsafe {
-                if graphics && !shrink.is_empty() && shrink.iter().any(|&(o, _)| o as usize == i) {
+                if is_shrunk {
                     match arg {
                         RootArg::Consts(_) => {
-                            if let Some(&(_, va)) = shrink_vas.iter().find(|&&(gi, _)| gi == idx) {
+                            if let Some(va) = shrink_va {
                                 if let Some(f) = ops.set_graphics_cbv {
                                     f(cl, idx, va);
                                 }
@@ -2563,9 +2759,12 @@ unsafe fn bind_root_args_impl(
         }
         if let Some(cache) = last.as_deref_mut() {
             if cache.len() <= i {
-                cache.resize(i + 1, RootArg::None);
+                cache.resize(i + 1, BoundRootArg::default());
             }
-            cache[i] = arg.clone();
+            cache[i] = BoundRootArg {
+                arg: arg.clone(),
+                va: effective_va,
+            };
         }
     }
 }
@@ -2589,7 +2788,7 @@ unsafe fn bind_root_args_tracked(
     bs: &BindState,
     graphics: bool,
     map: Option<&[i32]>,
-    last: &mut Vec<RootArg>,
+    last: &mut Vec<BoundRootArg>,
 ) {
     // SAFETY: caller upholds the same contract.
     unsafe { bind_root_args_impl(cl, ops, bs, graphics, map, &[], &[], Some(last)) };
@@ -2618,7 +2817,7 @@ unsafe fn bind_gfx_root_args_shrink_tracked(
     map: &[i32],
     shrink: &[(u32, u32)],
     shrink_vas: &[(u32, u64)],
-    last: &mut Vec<RootArg>,
+    last: &mut Vec<BoundRootArg>,
 ) {
     // SAFETY: caller upholds the same contract.
     unsafe { bind_root_args_impl(cl, ops, bs, true, Some(map), shrink, shrink_vas, Some(last)) };
@@ -2682,16 +2881,12 @@ unsafe fn bind_graphics_off(
     }
 }
 
-/// Reserves up to `total_chunks` upload-ring slots, appending reservations to
-/// `s.emu_upload_slots` and returning how many were accepted. The ring is a
-/// sequence of 4096-slot × 256 B blocks: a fast circular scan reuses freed
-/// slots first; when capacity is exhausted new blocks are created lazily via
-/// `ops.create_buffer` up to [`UPLOAD_MAX_BLOCKS`].
+/// One reservation attempt (scan existing blocks, lazily grow up to the cap).
 ///
 /// # Safety
 /// Caller must hold the device serialization lock; `d.fence` (if present) must
 /// be a live COM object and `ops` must hold unhooked originals.
-unsafe fn reserve_upload_slots(
+unsafe fn reserve_upload_slots_once(
     d: &mut EmuDevice,
     s: &mut ClState,
     total_chunks: u64,
@@ -2702,12 +2897,7 @@ unsafe fn reserve_upload_slots(
     }
     let dev_ptr = d.dev.as_ptr();
     let create_buf = ops.create_buffer;
-    let completed = d
-        .fence
-        .as_ref()
-        // SAFETY: `fence` is live and owned by `d`.
-        .map(|f| unsafe { ((*(*f.as_ptr()).vtbl).get_completed_value)(f.as_ptr()) })
-        .unwrap_or(0);
+    let completed = d.completed_device_fence();
     let mut accepted = {
         let u = &mut d.upload_ring;
         reserve_upload_ring_existing(
@@ -2765,6 +2955,191 @@ unsafe fn reserve_upload_slots(
     accepted
 }
 
+static MAX_OBSERVED_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static INFLIGHT_WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static PACING_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum observed active (assigned but not yet fence-completed) emulated
+/// submissions seen at submission time (diagnostic/test counter).
+pub fn debug_max_observed_inflight() -> u64 {
+    MAX_OBSERVED_INFLIGHT.load(Ordering::Relaxed)
+}
+
+/// Number of times a new emulated submission had to pace/wait for the in-flight
+/// cap (`MESH_HYBRID_MAX_INFLIGHT` / test override).
+pub fn debug_inflight_wait_count() -> u64 {
+    INFLIGHT_WAIT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Resets the in-flight pacing diagnostic counters (tests).
+pub fn debug_reset_inflight_stats() {
+    MAX_OBSERVED_INFLIGHT.store(0, Ordering::Relaxed);
+    INFLIGHT_WAIT_COUNT.store(0, Ordering::Relaxed);
+    PACING_WARN_COUNT.store(0, Ordering::Relaxed);
+}
+
+fn log_pacing_warn(msg: &str) {
+    let n = PACING_WARN_COUNT.fetch_add(1, Ordering::Relaxed);
+    if capture_enabled() && (n < 16 || n.is_multiple_of(1024)) {
+        capture_log("warn", msg);
+    }
+}
+
+/// Lazily creates the per-device auto-reset Win32 event used for paced waits.
+// SAFETY: `d` is locked by the caller; event handle is owned by `d`.
+unsafe fn ensure_pacing_event(d: &mut EmuDevice) -> HANDLE {
+    if let Some(h) = d.pacing_event {
+        if !h.is_null() {
+            return h;
+        }
+    }
+    // SAFETY: Null security attributes/name create an unnamed auto-reset event
+    // (`bManualReset = 0`, initially non-signaled); the returned handle is
+    // owned by `d` and closed in `Drop`.
+    let h = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+    if h.is_null() {
+        log_pacing_warn("emu: pacing CreateEventW fallo; se omite espera con evento");
+        return ptr::null_mut();
+    }
+    d.pacing_event = Some(h);
+    h
+}
+
+/// Bounded wait for `fence->GetCompletedValue() >= target`, using the Win32
+/// event with `SetEventOnCompletion` + `WaitForSingleObject` in slices when
+/// available, with a poll fallback. Never blocks beyond `deadline`.
+// SAFETY: `fence` must be a live `ID3D12Fence*`; `event` is either null or a
+// valid Win32 event handle.
+unsafe fn wait_pacing_fence(
+    fence: *mut ID3D12Fence,
+    event: HANDLE,
+    target: u64,
+    deadline: Instant,
+) -> bool {
+    if fence.is_null() {
+        return false;
+    }
+    let mut use_event = !event.is_null();
+    loop {
+        // SAFETY: `fence` is live.
+        let completed = unsafe { ((*(*fence).vtbl).get_completed_value)(fence) };
+        if completed >= target {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        if use_event {
+            // SAFETY: `event` is a valid Win32 event handle owned by the device.
+            // Clear any stale signal from a previous slice/target before arming.
+            let _ = unsafe { ResetEvent(event) };
+            // SAFETY: `fence` is live, `event` is a valid event handle.
+            let hr = unsafe {
+                ((*(*fence).vtbl).set_event_on_completion)(fence, target, event)
+            };
+            if hr < 0 {
+                log_pacing_warn(&format!(
+                    "emu: pacing SetEventOnCompletion fallo hr=0x{:08x}; se usa polling acotado",
+                    hr as u32
+                ));
+                use_event = false;
+            } else {
+                let slice = rem
+                    .min(Duration::from_millis(u64::from(PACING_WAIT_SLICE_MS)))
+                    .as_millis()
+                    .max(1) as u32;
+                // SAFETY: `event` is a valid Win32 event handle.
+                let wr = unsafe { WaitForSingleObject(event, slice) };
+                if wr == WAIT_OBJECT_0 || wr == WAIT_TIMEOUT {
+                    continue;
+                }
+                log_pacing_warn(&format!(
+                    "emu: pacing WaitForSingleObject fallo result={wr}; se usa polling acotado"
+                ));
+                use_event = false;
+            }
+        }
+        let poll = Duration::from_micros(FENCE_WAIT_POLL_US).min(rem);
+        std::thread::sleep(poll.max(Duration::from_micros(1)));
+    }
+}
+
+/// Waits (bounded by `deadline`) until the device fence reaches `target`.
+/// Does not hold any additional lock internally.
+fn wait_device_fence_at_least(d: &EmuDevice, target: u64, deadline: Instant) -> bool {
+    let Some(f) = d.fence.as_ref() else {
+        return false;
+    };
+    loop {
+        // SAFETY: `f` is live and owned by `d`.
+        let completed = unsafe { ((*(*f.as_ptr()).vtbl).get_completed_value)(f.as_ptr()) };
+        if completed >= target {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let poll = Duration::from_micros(FENCE_WAIT_POLL_US).min(rem);
+        std::thread::sleep(poll.max(Duration::from_micros(1)));
+    }
+}
+
+/// Reserves up to `total_chunks` upload-ring slots, appending reservations to
+/// `s.emu_upload_slots` and returning how many were accepted. The ring is a
+/// sequence of 4096-slot × 256 B blocks: a fast circular scan reuses freed
+/// slots first; when capacity is exhausted new blocks are created lazily via
+/// `ops.create_buffer` up to [`UPLOAD_MAX_BLOCKS`]. If only in-flight submitted
+/// slots block the request, waits boundedly on the device fence for completion
+/// so callers avoid dropping draws.
+///
+/// # Safety
+/// Caller must hold the device serialization lock; `d.fence` (if present) must
+/// be a live COM object and `ops` must hold unhooked originals.
+unsafe fn reserve_upload_slots(
+    d: &mut EmuDevice,
+    s: &mut ClState,
+    total_chunks: u64,
+    ops: &EmuClOps,
+) -> u64 {
+    if total_chunks == 0 {
+        return 0;
+    }
+    let mut accepted = 0u64;
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let remaining = total_chunks - accepted;
+        // SAFETY: caller upholds the device lock and ops contract.
+        let more = unsafe { reserve_upload_slots_once(d, s, remaining, ops) };
+        accepted += more;
+        if accepted >= total_chunks {
+            return accepted;
+        }
+        let total_slots = d.upload_ring.blocks.len().saturating_mul(UPLOAD_SLOTS as usize) as u64;
+        if accepted == 0 && total_chunks > total_slots {
+            return accepted;
+        }
+        let completed = d.completed_device_fence();
+        let Some(min_fv) = min_inflight_upload_fence(&d.upload_ring.slot_pending, completed)
+        else {
+            // Only unsubmitted RESERVED/free slots remain: waiting on the GPU
+            // fence cannot make progress (and we must never block a submitter
+            // that needs the device lock to assign a fence).
+            let _unsubmitted = upload_ring_has_reserved(&d.upload_ring.slot_pending);
+            return accepted;
+        };
+        let dl = *deadline.get_or_insert_with(|| {
+            Instant::now() + Duration::from_millis(FENCE_WAIT_BUDGET_MS)
+        });
+        if !wait_device_fence_at_least(d, min_fv, dl) {
+            return accepted;
+        }
+    }
+}
+
 /// Shared single-slot upload reservation (used by the `ExecuteIndirect` path)
 /// with the same multi-block growth logic as [`reserve_upload_slots`].
 ///
@@ -2807,58 +3182,44 @@ fn trace_scratch_slot(cl: u64, kind: ScratchOwnerKind, base: u64, lo: u64, hi: u
     eprintln!("[mh_slot] {msg}");
 }
 
-/// Physical byte ranges touched by one emulated item bound at `base`:
-/// index `[base, base+used_idx)`, vertex `[base+idx_region, +used_vtx)` and
-/// compacted draw-args `[base+K_DRAW_ARGS_OFFSET, +min(used_idx,64KiB))`.
-/// (The trash region is throwaway write-only and excluded from cross-CL
-/// overlap checks; base bounds still reserve space for it.)
-fn scratch_item_ranges(
-    base: u64,
-    used_idx: u64,
-    idx_region: u64,
-    used_vtx: u64,
-    index_only: bool,
-) -> [(u64, u64); 3] {
-    let idx = (base, base.saturating_add(used_idx));
-    let vtx = if !index_only && used_vtx > 0 {
-        let lo = base.saturating_add(idx_region);
-        (lo, lo.saturating_add(used_vtx))
-    } else {
-        (0, 0)
-    };
-    let extra_lo = base.saturating_add(u64::from(K_DRAW_ARGS_OFFSET));
-    let extra_len = used_idx.min(u64::from(K_DRAW_ARGS_REGION_BYTES));
-    [(idx.0, idx.1), vtx, (extra_lo, extra_lo.saturating_add(extra_len))]
-}
-
 /// Ensures `s` owns a FAST/compacted 2 MiB base slot; returns its slot index.
 /// Reuses the CL's own slot when present; candidate slots that collide with
-/// other CLs' active scratch ranges/base are skipped.
+/// other CLs' active scratch live/trash ranges/base are skipped.
 fn ensure_cl_fast_slot(d: &mut EmuDevice, s: &mut ClState) -> Option<u32> {
     d.drain_scratch_owners();
     let gen = s.emu_scratch_gen;
     if s.emu_scratch_fast_slot != SCRATCH_NO_SLOT {
         let base = u64::from(s.emu_scratch_fast_slot) * SCRATCH_SLOT_STRIDE;
         if d.scratch_owner_present(s.id, gen, ScratchOwnerKind::Fast, base) {
+            s.emu_scratch_has_owner = true;
             return Some(s.emu_scratch_fast_slot);
         }
         s.emu_scratch_fast_slot = SCRATCH_NO_SLOT;
     }
     for slot in 0..d.scratch_fast_slot_count {
         let base = u64::from(slot) * SCRATCH_SLOT_STRIDE;
-        let candidate_ranges = scratch_item_ranges(base, SCRATCH_SLOT_STRIDE, 0, 0, true);
+        // Conservative probe for the whole 2 MiB slot window (including
+        // compacted draw-args/count, trash sandbox and tail bound).
+        let Some(probe) = crate::logic::try_alloc_scratch_at_base(
+            &[],
+            &[],
+            slot,
+            base,
+            d.scratch_total_bytes,
+            SCRATCH_SLOT_STRIDE,
+            0,
+            0,
+            true,
+            true,
+            0,
+        ) else {
+            continue;
+        };
         let foreign_base_collision = d
             .scratch_owners
             .iter()
             .any(|o| o.owner_cl != s.id && o.base == base);
-        if !foreign_base_collision
-            && !d.scratch_ranges_overlap_other(
-                s.id,
-                ScratchOwnerKind::Fast,
-                base,
-                &candidate_ranges,
-            )
-        {
+        if !foreign_base_collision && !d.scratch_alloc_conflicts_other(s.id, &probe) {
             d.scratch_owners.push(ScratchOwner {
                 owner_cl: s.id,
                 gen,
@@ -2866,8 +3227,10 @@ fn ensure_cl_fast_slot(d: &mut EmuDevice, s: &mut ClState) -> Option<u32> {
                 base,
                 fence: 0,
                 ranges: Vec::new(),
+                trash: Vec::new(),
             });
             s.emu_scratch_fast_slot = slot;
+            s.emu_scratch_has_owner = true;
             return Some(slot);
         }
     }
@@ -2875,8 +3238,12 @@ fn ensure_cl_fast_slot(d: &mut EmuDevice, s: &mut ClState) -> Option<u32> {
 }
 
 /// Searches the fallback zone `[scratch_fallback_start, scratch_base_max]` for
-/// the first 256-byte-aligned base whose real ranges do not overlap any active
-/// owner (other CLs or other bases of the same CL).
+/// the first 256-byte-aligned base whose live ranges do not overlap any active
+/// owner/pending live or trash range and whose trash never overlaps foreign or
+/// pending live ranges (trash-vs-trash overlap is allowed). Also used for large
+/// index-only partitions (`index_only = true`) when the 2 MiB FAST window does
+/// not fit or all 32 FAST slots are occupied by other CLs.
+#[allow(clippy::too_many_arguments)]
 fn alloc_fallback_base(
     d: &mut EmuDevice,
     owner_cl: u64,
@@ -2885,6 +3252,9 @@ fn alloc_fallback_base(
     used_idx: u64,
     idx_region: u64,
     used_vtx: u64,
+    index_only: bool,
+    compacted: bool,
+    vertex_bytes: u64,
 ) -> Option<u64> {
     let total = d.scratch_total_bytes;
     let start = d.scratch_fallback_start;
@@ -2892,30 +3262,35 @@ fn alloc_fallback_base(
     if start > max {
         return None;
     }
-    // Obstacles from other CLs' active owner ranges + exact base collisions.
-    let mut obstacles: Vec<(u64, u64)> = Vec::new();
+    // Obstacles from other CLs' active owner live/trash ranges + exact bases.
+    let mut obstacles_live: Vec<(u64, u64)> = Vec::new();
+    let mut obstacles_trash: Vec<(u64, u64)> = Vec::new();
     let mut forbidden_bases: Vec<u64> = Vec::new();
     for o in &d.scratch_owners {
         if o.owner_cl == owner_cl {
             continue;
         }
         forbidden_bases.push(o.base);
-        obstacles.extend_from_slice(&o.ranges);
+        obstacles_live.extend_from_slice(&o.ranges);
+        obstacles_trash.extend_from_slice(&o.trash);
     }
-    // Pending allocations of the current batch (own items) are also disjoint.
+    // Pending allocations of the current batch (own items) are also disjoint:
+    // their live ranges forbid candidate live+trash; their trash only forbids
+    // candidate live.
     for a in existing {
-        if a.idx_lo < a.idx_hi {
-            obstacles.push((a.idx_lo, a.idx_hi));
+        for &(lo, hi) in &a.live_ranges() {
+            if lo < hi {
+                obstacles_live.push((lo, hi));
+            }
         }
-        if a.vtx_lo < a.vtx_hi {
-            obstacles.push((a.vtx_lo, a.vtx_hi));
-        }
-        if a.extra_lo < a.extra_hi {
-            obstacles.push((a.extra_lo, a.extra_hi));
+        let (tlo, thi) = a.trash_range();
+        if tlo < thi {
+            obstacles_trash.push((tlo, thi));
         }
     }
     let candidate = find_free_scratch_base(
-        &obstacles,
+        &obstacles_live,
+        &obstacles_trash,
         &forbidden_bases,
         start,
         max,
@@ -2923,7 +3298,9 @@ fn alloc_fallback_base(
         used_idx,
         idx_region,
         used_vtx,
-        false,
+        index_only,
+        compacted,
+        vertex_bytes,
     )?;
     // Final validation against the same pure allocator used everywhere else.
     crate::logic::try_alloc_scratch_at_base(
@@ -2935,7 +3312,9 @@ fn alloc_fallback_base(
         used_idx,
         idx_region,
         used_vtx,
-        false,
+        index_only,
+        compacted,
+        vertex_bytes,
     )?;
     d.scratch_owners.push(ScratchOwner {
         owner_cl,
@@ -2944,144 +3323,263 @@ fn alloc_fallback_base(
         base: candidate,
         fence: 0,
         ranges: Vec::new(),
+        trash: Vec::new(),
     });
     Some(candidate)
 }
 
 /// Reserves the exclusive AS scratch base (`0`) for `s`, serializing AS+MS
-/// reclaim across CLs via the device fence. Returns false if another CL's AS
-/// reservation is still in flight (controlled failure, no shared AS region).
+/// reclaim across CLs via the device fence. Waits boundedly when blocking
+/// foreign owners are already submitted/in flight; returns false only when an
+/// unsubmitted foreign owner blocks progress or the wait budget expires.
 fn ensure_cl_as_owner(d: &mut EmuDevice, s: &mut ClState) -> bool {
-    d.drain_scratch_owners();
-    let gen = s.emu_scratch_gen;
-    // Reuse ONLY an AS owner of the current recording generation.
-    if d.scratch_owners.iter().any(|o| {
-        o.kind == ScratchOwnerKind::As && scratch_owner_active(o.owner_cl, o.gen, s.id, gen)
-    }) {
-        s.emu_scratch_as_owned = true;
-        return true;
+    let deadline = Instant::now() + Duration::from_millis(FENCE_WAIT_BUDGET_MS);
+    loop {
+        d.drain_scratch_owners();
+        let gen = s.emu_scratch_gen;
+        // Reuse ONLY an AS owner of the current recording generation.
+        if d.scratch_owners.iter().any(|o| {
+            o.kind == ScratchOwnerKind::As && scratch_owner_active(o.owner_cl, o.gen, s.id, gen)
+        }) {
+            s.emu_scratch_as_owned = true;
+            s.emu_scratch_has_owner = true;
+            return true;
+        }
+        // Exclusivity across distinct CLs: any AS owner (old or current gen) or
+        // any scratch owner of another CL blocks a new AS reservation.
+        let mut blocked = false;
+        let mut has_unsubmitted_blocker = false;
+        let mut min_fv: Option<u64> = None;
+        for o in &d.scratch_owners {
+            if o.owner_cl == s.id {
+                continue;
+            }
+            blocked = true;
+            if o.fence == 0 {
+                has_unsubmitted_blocker = true;
+            } else {
+                min_fv = Some(min_fv.map_or(o.fence, |m: u64| m.min(o.fence)));
+            }
+        }
+        if !blocked {
+            d.scratch_owners.push(ScratchOwner {
+                owner_cl: s.id,
+                gen,
+                kind: ScratchOwnerKind::As,
+                base: 0,
+                fence: 0,
+                ranges: vec![(0, u64::from(K_SCRATCH_TOTAL))],
+                trash: Vec::new(),
+            });
+            s.emu_scratch_as_owned = true;
+            s.emu_scratch_has_owner = true;
+            if trace_slots_enabled() {
+                trace_scratch_slot(s.id, ScratchOwnerKind::As, 0, 0, u64::from(K_SCRATCH_TOTAL));
+            }
+            return true;
+        }
+        if has_unsubmitted_blocker {
+            return false;
+        }
+        let Some(target) = min_fv else {
+            return false;
+        };
+        let completed = d.completed_device_fence();
+        if target <= completed {
+            continue;
+        }
+        if Instant::now() >= deadline || !wait_device_fence_at_least(d, target, deadline) {
+            return false;
+        }
     }
-    // Exclusivity across distinct CLs: any AS owner (old or current gen) or
-    // any scratch owner of another CL blocks a new AS reservation.
-    if d.scratch_owners
-        .iter()
-        .any(|o| o.kind == ScratchOwnerKind::As && o.owner_cl != s.id)
-    {
-        return false;
-    }
-    if d.scratch_owners.iter().any(|o| o.owner_cl != s.id) {
-        return false;
-    }
-    d.scratch_owners.push(ScratchOwner {
-        owner_cl: s.id,
-        gen,
-        kind: ScratchOwnerKind::As,
-        base: 0,
-        fence: 0,
-        ranges: vec![(0, u64::from(K_SCRATCH_TOTAL))],
-    });
-    s.emu_scratch_as_owned = true;
-    if trace_slots_enabled() {
-        trace_scratch_slot(s.id, ScratchOwnerKind::As, 0, 0, u64::from(K_SCRATCH_TOTAL));
-    }
-    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchAllocError {
+    /// Fusion batch cap reached; caller flushes the batch and retries.
+    BatchFull,
+    /// Occupied by other CLs / in-flight owners; waiting on the device fence
+    /// may free capacity.
+    Occupied,
+    /// Request cannot fit anywhere regardless of occupancy.
+    Infeasible,
+}
+
+fn fallback_base_feasible(
+    d: &EmuDevice,
+    used_idx: u64,
+    idx_region: u64,
+    used_vtx: u64,
+    index_only: bool,
+    compacted: bool,
+    vertex_bytes: u64,
+) -> bool {
+    find_free_scratch_base(
+        &[],
+        &[],
+        &[],
+        d.scratch_fallback_start,
+        d.scratch_base_max,
+        d.scratch_total_bytes,
+        used_idx,
+        idx_region,
+        used_vtx,
+        index_only,
+        compacted,
+        vertex_bytes,
+    )
+    .is_some()
 }
 
 /// Allocates one scratch item for `s`: FAST items use the CL's owned 2 MiB
-/// slot (tight-packed relative to `pending_allocs`), FALLBACK items use one
-/// per-batch base from `emu_scratch_fallback_bases` (index = pending batch
+/// slot (tight-packed relative to `pending_allocs`); oversized index-only items
+/// or FAST items when all 32 FAST slots are occupied by other CLs use a
+/// non-overlapping fallback partition (`index_only = true`). FALLBACK items use
+/// one per-batch base from `emu_scratch_fallback_bases` (index = pending batch
 /// length) or allocate a new non-overlapping base in the fallback zone.
 /// Updates the device owner range union for cross-CL isolation.
 ///
-/// # Safety
-/// Caller holds the device serialization lock (`inner`).
-unsafe fn alloc_cl_scratch_item(
+/// Waiting/retrying for in-flight owners is handled by [`alloc_cl_scratch_item`].
+#[allow(clippy::too_many_arguments)]
+fn alloc_cl_scratch_item_attempt(
     d: &mut EmuDevice,
     s: &mut ClState,
     is_fast: bool,
     used_idx_bytes: u64,
     idx_region: u64,
     used_vtx_bytes: u64,
-) -> Option<ScratchSlotAlloc> {
-    if used_idx_bytes == 0 {
-        return None;
+    compacted: bool,
+    vertex_bytes: u64,
+) -> Result<ScratchSlotAlloc, ScratchAllocError> {
+    if used_idx_bytes == 0 || used_idx_bytes > u64::from(K_SCRATCH_CAP) {
+        return Err(ScratchAllocError::Infeasible);
     }
     // Restore the v0.10.8 fusion batch cap: at most `scratch_ring_slots`
     // (32 by default) pending items per batch. The fusion caller flushes and
     // retries; the immediate path has an empty `pending_allocs`.
     if scratch_batch_full(s.pending_allocs.len(), d.scratch_ring_slots) {
-        return None;
+        return Err(ScratchAllocError::BatchFull);
     }
     d.drain_scratch_owners();
     if is_fast {
-        let slot = ensure_cl_fast_slot(d, s)?;
-        let win_base = u64::from(slot) * SCRATCH_SLOT_STRIDE;
-        let alloc = crate::logic::try_alloc_scratch_windowed(
-            &s.pending_allocs,
-            &[],
-            slot,
-            win_base,
-            SCRATCH_SLOT_STRIDE,
-            SCRATCH_SLOT_STRIDE,
-            d.scratch_total_bytes,
-            used_idx_bytes,
-            idx_region,
-            used_vtx_bytes,
-            true,
-        )?;
-        let ranges =
-            scratch_item_ranges(alloc.base_offset, used_idx_bytes, idx_region, used_vtx_bytes, true);
-        if d.scratch_ranges_overlap_other(s.id, ScratchOwnerKind::Fast, win_base, &ranges) {
-            return None;
-        }
-        d.touch_scratch_owner(
-            s.id,
-            s.emu_scratch_gen,
-            ScratchOwnerKind::Fast,
-            win_base,
-            &ranges,
-        );
-        Some(alloc)
-    } else {
-        let base_idx = s.pending_allocs.len();
-        // Reuse a fallback base already owned by this CL at this batch index.
-        if let Some(&base) = s.emu_scratch_fallback_bases.get(base_idx) {
-            let ranges =
-                scratch_item_ranges(base, used_idx_bytes, idx_region, used_vtx_bytes, false);
-            let fits = ranges
-                .iter()
-                .all(|&(lo, hi)| (lo == 0 && hi == 0) || hi <= d.scratch_total_bytes);
-            if fits
-                && !d.scratch_ranges_overlap_other(
-                    s.id,
-                    ScratchOwnerKind::Fallback,
-                    base,
-                    &ranges,
-                )
-            {
-                if let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
+        if used_idx_bytes <= SCRATCH_SLOT_STRIDE {
+            if let Some(slot) = ensure_cl_fast_slot(d, s) {
+                let win_base = u64::from(slot) * SCRATCH_SLOT_STRIDE;
+                if let Some(alloc) = crate::logic::try_alloc_scratch_windowed(
                     &s.pending_allocs,
                     &[],
-                    base_idx as u32,
-                    base,
+                    slot,
+                    win_base,
+                    SCRATCH_SLOT_STRIDE,
+                    SCRATCH_SLOT_STRIDE,
                     d.scratch_total_bytes,
                     used_idx_bytes,
                     idx_region,
                     used_vtx_bytes,
-                    false,
+                    true,
+                    compacted,
+                    vertex_bytes,
                 ) {
+                    if !d.scratch_alloc_conflicts_other(s.id, &alloc) {
+                        d.touch_scratch_owner(
+                            s.id,
+                            s.emu_scratch_gen,
+                            ScratchOwnerKind::Fast,
+                            win_base,
+                            &alloc,
+                        );
+                        return Ok(alloc);
+                    }
+                }
+            }
+        }
+        // Large index-only partition, window exhausted by trash/count
+        // isolation, or all 32 FAST slots owned by foreign CLs: allocate a safe
+        // non-overlapping fallback base (index only, no vtx).
+        let base_idx = s.pending_allocs.len();
+        let Some(new_base) = alloc_fallback_base(
+            d,
+            s.id,
+            s.emu_scratch_gen,
+            &s.pending_allocs,
+            used_idx_bytes,
+            idx_region,
+            0,
+            true,
+            compacted,
+            vertex_bytes,
+        ) else {
+            return Err(
+                if fallback_base_feasible(
+                    d,
+                    used_idx_bytes,
+                    idx_region,
+                    0,
+                    true,
+                    compacted,
+                    vertex_bytes,
+                ) {
+                    ScratchAllocError::Occupied
+                } else {
+                    ScratchAllocError::Infeasible
+                },
+            );
+        };
+        let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
+            &s.pending_allocs,
+            &[],
+            base_idx as u32,
+            new_base,
+            d.scratch_total_bytes,
+            used_idx_bytes,
+            idx_region,
+            0,
+            true,
+            compacted,
+            vertex_bytes,
+        ) else {
+            return Err(ScratchAllocError::Infeasible);
+        };
+        d.touch_scratch_owner(
+            s.id,
+            s.emu_scratch_gen,
+            ScratchOwnerKind::Fallback,
+            new_base,
+            &alloc,
+        );
+        s.emu_scratch_has_owner = true;
+        Ok(alloc)
+    } else {
+        let base_idx = s.pending_allocs.len();
+        // Reuse a fallback base already owned by this CL at this batch index.
+        if let Some(&base) = s.emu_scratch_fallback_bases.get(base_idx) {
+            if let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
+                &s.pending_allocs,
+                &[],
+                base_idx as u32,
+                base,
+                d.scratch_total_bytes,
+                used_idx_bytes,
+                idx_region,
+                used_vtx_bytes,
+                false,
+                compacted,
+                vertex_bytes,
+            ) {
+                if !d.scratch_alloc_conflicts_other(s.id, &alloc) {
                     d.touch_scratch_owner(
                         s.id,
                         s.emu_scratch_gen,
                         ScratchOwnerKind::Fallback,
                         base,
-                        &ranges,
+                        &alloc,
                     );
-                    return Some(alloc);
+                    s.emu_scratch_has_owner = true;
+                    return Ok(alloc);
                 }
             }
         }
-        let new_base = alloc_fallback_base(
+        let Some(new_base) = alloc_fallback_base(
             d,
             s.id,
             s.emu_scratch_gen,
@@ -3089,8 +3587,25 @@ unsafe fn alloc_cl_scratch_item(
             used_idx_bytes,
             idx_region,
             used_vtx_bytes,
-        )?;
-        let alloc = crate::logic::try_alloc_scratch_at_base(
+            false,
+            compacted,
+            vertex_bytes,
+        ) else {
+            return Err(if fallback_base_feasible(
+                d,
+                used_idx_bytes,
+                idx_region,
+                used_vtx_bytes,
+                false,
+                compacted,
+                vertex_bytes,
+            ) {
+                ScratchAllocError::Occupied
+            } else {
+                ScratchAllocError::Infeasible
+            });
+        };
+        let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
             &s.pending_allocs,
             &[],
             base_idx as u32,
@@ -3100,27 +3615,70 @@ unsafe fn alloc_cl_scratch_item(
             idx_region,
             used_vtx_bytes,
             false,
-        )?;
-        let ranges = scratch_item_ranges(
-            new_base,
-            used_idx_bytes,
-            idx_region,
-            used_vtx_bytes,
-            false,
-        );
+            compacted,
+            vertex_bytes,
+        ) else {
+            return Err(ScratchAllocError::Infeasible);
+        };
         d.touch_scratch_owner(
             s.id,
             s.emu_scratch_gen,
             ScratchOwnerKind::Fallback,
             new_base,
-            &ranges,
+            &alloc,
         );
+        s.emu_scratch_has_owner = true;
         if base_idx < s.emu_scratch_fallback_bases.len() {
             s.emu_scratch_fallback_bases[base_idx] = new_base;
         } else {
             s.emu_scratch_fallback_bases.push(new_base);
         }
-        Some(alloc)
+        Ok(alloc)
+    }
+}
+
+/// Allocates one scratch item for `s`, waiting boundedly for in-flight
+/// submitted owner fences to complete when occupancy blocks the request.
+///
+/// # Safety
+/// Caller holds the device serialization lock (`inner`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn alloc_cl_scratch_item(
+    d: &mut EmuDevice,
+    s: &mut ClState,
+    is_fast: bool,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    used_vtx_bytes: u64,
+    compacted: bool,
+    vertex_bytes: u64,
+) -> Option<ScratchSlotAlloc> {
+    let deadline = Instant::now() + Duration::from_millis(FENCE_WAIT_BUDGET_MS);
+    loop {
+        match alloc_cl_scratch_item_attempt(
+            d,
+            s,
+            is_fast,
+            used_idx_bytes,
+            idx_region,
+            used_vtx_bytes,
+            compacted,
+            vertex_bytes,
+        ) {
+            Ok(alloc) => return Some(alloc),
+            Err(ScratchAllocError::BatchFull) | Err(ScratchAllocError::Infeasible) => return None,
+            Err(ScratchAllocError::Occupied) => {
+                d.drain_scratch_owners();
+                let completed = d.completed_device_fence();
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let target = d.min_inflight_scratch_fence(completed)?;
+                if !wait_device_fence_at_least(d, target, deadline) {
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -3180,6 +3738,29 @@ pub fn debug_scratch_ranges(dev: *mut c_void) -> Vec<ScratchDebugRange> {
         }
     }
     out
+}
+
+/// Diagnostic `(hits, misses)` counters of the device TopologyCache.
+pub fn debug_topo_cache_stats(dev: *mut c_void) -> (u64, u64) {
+    let Some(ds) = find_emu_device(dev as usize) else {
+        return (0, 0);
+    };
+    let Ok(d) = ds.inner.lock() else {
+        return (0, 0);
+    };
+    (d.topo_cache.hits, d.topo_cache.misses)
+}
+
+/// Diagnostic `(plan_topo_miss calls, can_admit_batch calls)` made by
+/// TopologyCache batch planning on the device.
+pub fn debug_topo_plan_stats(dev: *mut c_void) -> (u64, u64) {
+    let Some(ds) = find_emu_device(dev as usize) else {
+        return (0, 0);
+    };
+    let Ok(d) = ds.inner.lock() else {
+        return (0, 0);
+    };
+    (d.topo_plan_calls, d.topo_can_admit_calls)
 }
 
 // ---------------------------------------------------------------------------
@@ -3683,17 +4264,27 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
         return e.fallback.available;
     }
     df.attempted = true;
-    if df.lazy_load_from_disk && (df.cs_bytes.is_empty() || df.vs_bytes.is_empty()) {
-        let dir = get_paths()
-            .cache_root
-            .join(format!("v{CONVERT_ABI_CURRENT}"))
-            .join(format!("{:016x}", df.layout_hash));
-        if df.cs_bytes.is_empty() {
-            df.cs_bytes = std::fs::read(dir.join("fallback_cs.dxil")).unwrap_or_default();
-        }
-        if df.vs_bytes.is_empty() {
-            df.vs_bytes = std::fs::read(dir.join("fallback_vs.dxil")).unwrap_or_default();
-        }
+    if df.lazy_load_from_disk {
+        let exp = FallbackBundleExpectation {
+            layout_hash: df.layout_hash,
+            packed_attr: df.packed_attr,
+            bundle_crc: df.bundle_crc,
+            max_verts: df.max_verts,
+            max_prims: df.max_prims,
+            vertex_bytes: df.vertex_bytes,
+            max_groups: df.max_groups,
+            idx_region: df.idx_region,
+        };
+        let Some((cs, vs)) =
+            load_fallback_bundle_for_parity(&get_paths().cache_root, &exp)
+        else {
+            // Fail-closed: never mix stale meta_index tuple with artifacts from
+            // a different parity/layout.
+            e.deferred_fallback = None;
+            return false;
+        };
+        df.cs_bytes = cs;
+        df.vs_bytes = vs;
     }
     if df.cs_bytes.is_empty() || df.vs_bytes.is_empty() {
         e.deferred_fallback = None;
@@ -4124,7 +4715,14 @@ pub unsafe fn handle_create_mesh_pipeline_state(
             .and_then(|cell| cell.lock().ok().and_then(|st| st.meta_index.clone()));
 
         if let Some(meta_tbl) = meta_arc {
-            if let Some(entry) = meta_tbl.lookup(&q) {
+            let want_packed = packed_attr_enabled();
+            if let Some(entry) = meta_tbl.lookup(&q).filter(|e| {
+                !e.has_flag(mi_flags::FALLBACK_AVAILABLE)
+                    || bundle_parity_compatible(
+                        want_packed,
+                        e.has_flag(mi_flags::FALLBACK_PACKED_ATTR),
+                    )
+            }) {
                 let gfx_aux_hash_z = entry.gfx_aux_hash ^ sanitized_mix;
                 let ps_blocked = !native16 && entry.has_flag(mi_flags::PS_NEEDS_NATIVE16);
                 let fast_ok = !has_as
@@ -4518,6 +5116,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                     vs_bytes: Vec::new(),
                                     layout_hash: entry.layout_hash,
                                     bundle_crc: entry.bundle_crc32,
+                                    packed_attr: entry.has_flag(mi_flags::FALLBACK_PACKED_ATTR),
                                     max_prims: entry.fb_max_prims,
                                     max_verts: entry.fb_max_verts,
                                     vertex_bytes: entry.fb_vertex_bytes,
@@ -5156,6 +5755,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 vs_bytes: conv.fallback_vs,
                 layout_hash,
                 bundle_crc: pso_crc,
+                packed_attr: (conv.meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0,
                 max_prims: conv.meta.fallback.max_prims,
                 max_verts: conv.meta.fallback.max_verts,
                 vertex_bytes: conv.meta.fallback.vertex_bytes,
@@ -5473,10 +6073,9 @@ unsafe fn flush_pending_dispatches_locked(
         return;
     }
 
-    // Emulation is about to mutate both compute and graphics driver state.
+    // Emulation is about to emit both compute and graphics state; each stage
+    // is marked dirty below only when its commands are actually emitted.
     set_emu_active(s, true);
-    s.compute_state_dirty = true;
-    s.graphics_state_dirty = true;
     // Delta-binding caches (reused across the batch; cleared on RS change).
     let args_still_valid_pre =
         s.emu_active && s.emu_bound_gfx_rs != 0 && s.emu_bound_args_ver == s.state_ver;
@@ -5650,6 +6249,7 @@ unsafe fn flush_pending_dispatches_locked(
                 bound_cmp_off_valid = true;
                 bound_cmp_off = off;
             }
+            s.compute_state_dirty = true;
             dispatch(cl, it.nx, it.ny, it.nz);
         }
         s.emu_bound_compute_rs = bound_cmp_rs;
@@ -5771,6 +6371,7 @@ unsafe fn flush_pending_dispatches_locked(
                 bound_gfx_off = off;
             }
             let groups = u64::from(it.nx) * u64::from(it.ny) * u64::from(it.nz);
+            s.graphics_state_dirty = true;
             if it.compacted && !draw_sig_ptr.is_null() {
                 exec_indirect(
                     cl,
@@ -6008,8 +6609,7 @@ pub unsafe fn restore_host_compute_state_if_dirty(
         }
     }
     s.compute_state_dirty = false;
-    s.emu_bound_compute_rs = 0;
-    s.emu_bound_off_valid = false;
+    s.emu_invalidate_all_bindings();
     if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
         set_emu_active(&mut s, false);
     }
@@ -6083,9 +6683,7 @@ pub unsafe fn restore_host_graphics_state_if_dirty(
         set_topo(cl, s.topo);
     }
     s.graphics_state_dirty = false;
-    s.emu_bound_gfx_rs = 0;
-    s.emu_bound_args_ver = 0;
-    s.emu_bound_off_valid = false;
+    s.emu_invalidate_all_bindings();
     if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
         set_emu_active(&mut s, false);
     }
@@ -6139,8 +6737,7 @@ pub unsafe fn prepare_new_compute_root_signature(
         }
     }
     s.compute_state_dirty = false;
-    s.emu_bound_compute_rs = 0;
-    s.emu_bound_off_valid = false;
+    s.emu_invalidate_all_bindings();
     if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
         set_emu_active(&mut s, false);
     }
@@ -6211,9 +6808,7 @@ pub unsafe fn prepare_new_graphics_root_signature(
         set_topo(cl, s.topo);
     }
     s.graphics_state_dirty = false;
-    s.emu_bound_gfx_rs = 0;
-    s.emu_bound_args_ver = 0;
-    s.emu_bound_off_valid = false;
+    s.emu_invalidate_all_bindings();
     if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
         set_emu_active(&mut s, false);
     }
@@ -6233,7 +6828,8 @@ fn cleanup_emu_cl_unsubmitted(cl: *mut c_void) {
     let has_upload = !s.emu_upload_slots.is_empty();
     let has_scratch = s.emu_scratch_fast_slot != SCRATCH_NO_SLOT
         || !s.emu_scratch_fallback_bases.is_empty()
-        || s.emu_scratch_as_owned;
+        || s.emu_scratch_as_owned
+        || s.emu_scratch_has_owner;
     let has_topo_keys = !s.topo_created.is_empty() || !s.topo_used.is_empty();
     if has_topo_rb || has_upload || has_scratch || has_topo_keys {
         if let Some(slot) = find_emu_device(s.emu_device) {
@@ -6336,26 +6932,90 @@ pub fn on_cl_destroyed(cl: *mut c_void) {
     crate::track::on_cmd_destroyed(cl as usize);
 }
 
-/// Fail-safe cleanup for a TopologyCache submission that could not be sealed
-/// (Signal failure, missing dedicated fence, or multi-queue disabled): cancel
-/// every recorded pending use, discard unsubmitted readback slots, and drain
-/// anything whose fence already completed. Never leaves `pending_uses` dangling.
+/// Fail-safe cleanup for a TopologyCache submission whose dedicated fence
+/// could not be sealed (Signal failure, missing dedicated fence, or
+/// multi-queue disable): the command lists were still forwarded to the queue,
+/// so GPU resources may be in use and cannot be dropped/recycled safely.
+/// Seal every pending use and readback slot against an unreachable fence
+/// (`u64::MAX`) so `pending_uses` never dangles and no retired value or
+/// readback slot is ever reused/destroyed while the GPU may reference it.
 fn fail_topo_submission(
     d: &mut EmuDevice,
     uses: &[(u64, u32)],
     slots: &[TopoRbHandle],
 ) {
-    for &(id, count) in uses {
-        d.topo_cache.cancel_pending_use(id, count);
-    }
+    d.topo_cache.seal_submission(uses, u64::MAX);
     for h in slots {
         let _ = d
             .topo_compactor
             .rb_slots
-            .discard_unsubmitted(h.slot, h.token);
+            .mark_submitted(h.slot, h.token, u64::MAX);
     }
     let completed = d.completed_topo_fence();
     d.topo_cache.drain_released(completed);
+}
+
+/// Assigns the next upload/scratch submission fence value and seals all
+/// per-CL metadata under the held device `inner` lock. Shared by the common
+/// (below-cap) path and the post-pacing path so both behave identically.
+#[allow(clippy::too_many_arguments)]
+fn assign_submission_fence_locked(
+    d: &mut EmuDevice,
+    collected_slots: &[UploadSlotRef],
+    collected_scratch_cls: &[(u64, u64)],
+    touched_norm: Option<D3D12ResourceStates>,
+    touched_draw_rec: Option<D3D12ResourceStates>,
+    collected_prof: &mut [(u32, u32, u32, u32, bool)],
+) -> (u64, *mut ID3D12Fence) {
+    let disabled = d.multi_queue_disabled.load(Ordering::Acquire);
+    let mut sv = 0u64;
+    if !disabled {
+        {
+            let u = &mut d.upload_ring;
+            u.fence_next = u.fence_next.wrapping_add(1).max(1);
+            sv = u.fence_next;
+            for r in collected_slots {
+                assign_upload_slot_execution(
+                    r.slot,
+                    r.reserva_id,
+                    sv,
+                    &mut u.slot_pending,
+                    &u.slot_reserva_id,
+                );
+            }
+        }
+        for &(cl_id, gen) in collected_scratch_cls {
+            if sv != 0 {
+                for o in &mut d.scratch_owners {
+                    if scratch_owner_should_seal(o.owner_cl, o.gen, o.fence, cl_id, gen) {
+                        o.fence = sv;
+                    }
+                }
+            }
+        }
+        if let Some(st) = touched_norm {
+            d.committed_norm_state = st;
+        }
+        if let Some(st) = touched_draw_rec {
+            d.committed_draw_rec_state = st;
+        }
+        if profile_gpu_enabled() && !collected_prof.is_empty() {
+            let pending_sv = if sv != 0 { sv } else { 0 };
+            if pending_sv != 0 {
+                for &(ps, nx, ny, nz, fused) in collected_prof.iter() {
+                    d.profiler
+                        .pending
+                        .push((ps, pending_sv, nx, ny, nz, fused));
+                }
+            }
+        }
+    }
+    let fp = d
+        .fence
+        .as_ref()
+        .map(|f| f.as_ptr())
+        .unwrap_or(ptr::null_mut());
+    (sv, fp)
 }
 
 /// Wraps `ID3D12CommandQueue::ExecuteCommandLists` to signal the upload ring fence,
@@ -6394,7 +7054,8 @@ pub unsafe fn handle_execute_command_lists(
             let has_topo_keys = !s.topo_used.is_empty() || !s.topo_created.is_empty();
             let has_scratch = s.emu_scratch_fast_slot != SCRATCH_NO_SLOT
                 || !s.emu_scratch_fallback_bases.is_empty()
-                || s.emu_scratch_as_owned;
+                || s.emu_scratch_as_owned
+                || s.emu_scratch_has_owner;
             if s.emu_upload_slots.is_empty()
                 && s.topo_rb_slots.is_empty()
                 && !has_topo_keys
@@ -6458,18 +7119,30 @@ pub unsafe fn handle_execute_command_lists(
     }
 
     let need_topo = !collected_topo.is_empty() || !collected_topo_uses.is_empty();
-    let (signal_val, fence_ptr) = {
+    // Serialize the whole submission sequence (fence assignment -> real
+    // ExecuteCommandLists -> upload/topo Signal) so concurrent threads can
+    // never complete a higher upload fence value before an earlier command
+    // list has actually executed, which would let slots be recycled too early.
+    let Ok(_submit_guard) = ds.submit_mu.lock() else {
+        // SAFETY: Lock poisoned; still forward original execution.
+        unsafe { orig(queue, num_lists, lists) };
+        return;
+    };
+
+    // In-flight submission pacing (only emulated mesh-hybrid submissions that
+    // passed the early-returns above, and only while multi-queue is enabled).
+    // Below the cap this stays one inner-lock pass (single fence read) with no
+    // event creation or SetEventOnCompletion. At the cap, `inner` is released
+    // during the bounded wait and reacquired to assign/seal the new fence value.
+    let mut pace_wait: Option<(u64, *mut ID3D12Fence, HANDLE)> = None;
+    let mut assignment: Option<(u64, *mut ID3D12Fence)> = None;
+    {
         let Ok(mut d) = ds.inner.lock() else {
             // SAFETY: Lock poisoned; still forward original execution.
             unsafe { orig(queue, num_lists, lists) };
             return;
         };
         let d = &mut *d;
-        let Ok(_submit_guard) = d.submit_mu.lock() else {
-            // SAFETY: Lock poisoned; forward original execution.
-            unsafe { orig(queue, num_lists, lists) };
-            return;
-        };
         let mut disabled = d.multi_queue_disabled.load(Ordering::Acquire);
         if !disabled {
             let qaddr = queue as usize;
@@ -6485,56 +7158,79 @@ pub unsafe fn handle_execute_command_lists(
                 }
             }
         }
-        let mut sv = 0u64;
         if !disabled {
-            {
-                let u = &mut d.upload_ring;
-                u.fence_next = u.fence_next.wrapping_add(1).max(1);
-                sv = u.fence_next;
-                for r in &collected_slots {
-                    assign_upload_slot_execution(
-                        r.slot,
-                        r.reserva_id,
-                        sv,
-                        &mut u.slot_pending,
-                        &u.slot_reserva_id,
-                    );
-                }
-            }
-            for &(cl_id, gen) in &collected_scratch_cls {
-                if sv != 0 {
-                    for o in &mut d.scratch_owners {
-                        if scratch_owner_should_seal(o.owner_cl, o.gen, o.fence, cl_id, gen) {
-                            o.fence = sv;
-                        }
-                    }
-                }
-            }
-            if let Some(st) = touched_norm {
-                d.committed_norm_state = st;
-            }
-            if let Some(st) = touched_draw_rec {
-                d.committed_draw_rec_state = st;
-            }
-            if profile_gpu_enabled() && !collected_prof.is_empty() {
-                let pending_sv = if sv != 0 { sv } else { 0 };
-                if pending_sv != 0 {
-                    for (ps, nx, ny, nz, fused) in collected_prof.drain(..) {
-                        d.profiler.pending.push((ps, pending_sv, nx, ny, nz, fused));
-                    }
+            if let Some(f) = d.fence.as_ref() {
+                let fptr = f.as_ptr();
+                let fence_next = d.upload_ring.fence_next;
+                // SAFETY: `f` is live and owned by `d`.
+                let completed = unsafe { ((*(*fptr).vtbl).get_completed_value)(fptr) };
+                let inflight = fence_next.saturating_sub(completed);
+                let _ = MAX_OBSERVED_INFLIGHT.fetch_max(inflight, Ordering::Relaxed);
+                let cap = crate::logic::max_inflight_submissions();
+                if let Some(target) =
+                    crate::logic::inflight_wait_target(fence_next, completed, cap)
+                {
+                    INFLIGHT_WAIT_COUNT.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: `d` is locked; event is owned by `d`.
+                    let ev = unsafe { ensure_pacing_event(d) };
+                    pace_wait = Some((target, fptr, ev));
                 }
             }
         }
-        let fp = d.fence.as_ref().map(|f| f.as_ptr()).unwrap_or(ptr::null_mut());
-        (sv, fp)
-    };
+        if pace_wait.is_none() {
+            assignment = Some(assign_submission_fence_locked(
+                d,
+                &collected_slots,
+                &collected_scratch_cls,
+                touched_norm,
+                touched_draw_rec,
+                &mut collected_prof,
+            ));
+        }
+    }
+    if let Some((target, fptr, ev)) = pace_wait {
+        let deadline = Instant::now() + Duration::from_millis(PACING_WAIT_BUDGET_MS);
+        // SAFETY: `fptr` is live and owned by the device; `ev` is valid or null.
+        let done = unsafe { wait_pacing_fence(fptr, ev, target, deadline) };
+        if !done {
+            log_pacing_warn(&format!(
+                "emu: pacing MESH_HYBRID_MAX_INFLIGHT wait agotado/fallo target={target}; se continua fail-safe"
+            ));
+        }
+        let Ok(mut d) = ds.inner.lock() else {
+            // SAFETY: Lock poisoned; still forward original execution.
+            unsafe { orig(queue, num_lists, lists) };
+            return;
+        };
+        let d = &mut *d;
+        assignment = Some(assign_submission_fence_locked(
+            d,
+            &collected_slots,
+            &collected_scratch_cls,
+            touched_norm,
+            touched_draw_rec,
+            &mut collected_prof,
+        ));
+    }
+    let (signal_val, fence_ptr) = assignment.unwrap_or((0, ptr::null_mut()));
 
-    // SAFETY: Execute the real command lists on the queue.
+    // SAFETY: Execute the real command lists on the queue. `_submit_guard`
+    // keeps concurrent submissions strictly ordered; `inner` is not held here
+    // so a recording thread waiting on the fence can observe progress.
     unsafe { orig(queue, num_lists, lists) };
     if signal_val != 0 && !fence_ptr.is_null() {
         // SAFETY: `queue` and `fence_ptr` are valid live COM objects.
         unsafe {
-            let _ = ((*(*queue).vtbl).signal)(queue, fence_ptr as *mut c_void, signal_val);
+            let shr = ((*(*queue).vtbl).signal)(queue, fence_ptr as *mut c_void, signal_val);
+            if shr < 0 && capture_enabled() {
+                capture_log(
+                    "warn",
+                    &format!(
+                        "emu: Signal de fence upload fallo hr=0x{:08x} value={}",
+                        shr as u32, signal_val
+                    ),
+                );
+            }
         }
     }
 
@@ -6599,6 +7295,7 @@ pub unsafe fn handle_execute_command_lists(
         }
     }
 
+    drop(_submit_guard);
     if profile_gpu_enabled() && signal_val != 0 && !fence_ptr.is_null() {
         // Opt-in profiling only: wait for this submission so timestamps are printed
         // before short-lived benchmark harnesses exit.
@@ -6637,6 +7334,50 @@ pub unsafe fn handle_execute_command_lists(
 // ---------------------------------------------------------------------------
 // DispatchMesh emulation
 // ---------------------------------------------------------------------------
+
+/// Marks the emulation state for a pure Tier-0 Indexed `TopologyCache` HIT.
+/// This path binds only graphics state (aux gfx RS, PSO, IB, topology, root
+/// args) and never touches compute state, so `compute_state_dirty` must stay
+/// false and compute host state must never be restored on its behalf.
+#[inline]
+fn mark_tier0_indexed_hit(s: &mut ClState) {
+    set_emu_active(s, true);
+    s.graphics_state_dirty = true;
+}
+
+/// Delta-binding plan for one Tier-0 Indexed hit chunk. Reusing the recorded
+/// emulation bindings on consecutive hits keeps every toggle false (no gfx RS
+/// re-bind between DispatchMesh calls without a real state change).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tier0HitBindingPlan {
+    need_gfx_rs: bool,
+    need_args: bool,
+    need_ib: bool,
+    need_off: bool,
+}
+
+fn plan_tier0_hit_bindings(
+    s: &ClState,
+    gfx_rs: usize,
+    ib_va: u64,
+    ib_size: u32,
+    ib_fmt: u32,
+    off: [u32; 6],
+) -> Tier0HitBindingPlan {
+    let need_gfx_rs = !s.emu_active || s.emu_bound_gfx_rs != gfx_rs;
+    let need_args = need_gfx_rs || s.emu_bound_args_ver != s.state_ver;
+    let need_ib = !s.emu_active
+        || s.emu_bound_scratch_va != ib_va
+        || s.emu_bound_ib_size != ib_size
+        || s.emu_bound_ib_fmt != ib_fmt;
+    let need_off = need_gfx_rs || !s.emu_bound_off_valid || s.emu_bound_off != off;
+    Tier0HitBindingPlan {
+        need_gfx_rs,
+        need_args,
+        need_ib,
+        need_off,
+    }
+}
 // SAFETY: Caller guarantees `cl6` is a live `ID3D12GraphicsCommandList6*`.
 unsafe fn get_device_from_cl(cl6: *mut ID3D12GraphicsCommandList6) -> *mut ID3D12Device {
     let mut raw: *mut c_void = ptr::null_mut();
@@ -7057,56 +7798,60 @@ pub unsafe fn handle_dispatch_mesh(
         }
         if let Some(ref deps) = e.topo_deps {
             if deps.eligible {
-                if let Some((deps_hash, tracked_vas)) =
-                    build_topo_deps_key(deps, &s.gfx, is_upload_heap_va)
-                {
+                let pso_key = if e.mesh_group_id != 0 {
+                    e.mesh_group_id
+                } else {
+                    e.layout_hash
+                };
+                // Dynamic-PSO detector: after repeated all-miss dispatches
+                // with varying topology signatures, bypass TopologyCache
+                // completely (no build_key/is_upload_va/plan/contains_active/
+                // compactor/alloc) and fall through to the generic FAST path.
+                let deps_key_opt = if d.topo_cache.topo_dynamic_should_skip(pso_key) {
+                    note_topo_dynamic_skip();
+                    None
+                } else {
+                    let scratch = &mut d.topo_tracked_vas_scratch;
+                    build_topo_deps_key_into(deps, &s.gfx, is_upload_heap_va, scratch)
+                };
+                if let Some(deps_hash) = deps_key_opt {
                     let (Some(v_cs), Some(v_gfx)) = (e.fast.cs.as_ref(), e.fast.gfx.as_ref()) else {
                         return false;
-                    };
-                    let pso_key = if e.mesh_group_id != 0 {
-                        e.mesh_group_id
-                    } else {
-                        e.layout_hash
                     };
                     let (cx, cy, cz) = compute_chunk_dims(x, y, z, e.fast.max_groups);
                     if cx > 0 && cy > 0 && cz > 0 {
                         // Drain retired entries whose per-entry last-use fence
                         // completed and sync global invalidations.
                         d.refresh_topo_retire();
-                        // Strict VRAM admission gate: estimate every chunk's
-                        // persistent entry cost before creating GPU resources.
-                        // If active+pending cannot admit this dispatch within the
+                        // Strict VRAM admission gate with a zero-cost 100%-hit
+                        // fast path:
+                        // - Phase 1 checks whether every chunk is an active,
+                        //   table-independent entry. If so, no `plan_topo_miss`,
+                        //   `required_bytes` or `can_admit_batch` runs here; each
+                        //   chunk is planned once in the emission loop below.
+                        // - Phase 2 (only when a miss/stale table dep is
+                        //   possible) sums new bytes only for chunks that will
+                        //   allocate (inactive or table-dependent active); stable
+                        //   active hits allocate nothing and only count as
+                        //   `touched` so the batch cannot evict them. Plans for
+                        //   non-stable chunks are cached and reused by emission
+                        //   so `plan_topo_miss` runs at most once per chunk.
+                        // If active+pending cannot admit the batch within the
                         // TopologyCache budget (pending never reclaimable, only
                         // completed non-touched entries evictable), fall back to
                         // the non-cached dynamic FAST path instead of retaining
                         // an over-budget value via `hold_retired`.
                         let need_compact = !deps.no_degenerates;
-                        let mut required_bytes = 0u64;
-                        let mut touched: Vec<TopologyCacheKey> = Vec::new();
-                        let mut has_potential_miss = false;
-                        let mut budget_plan_ok = true;
+                        let mut all_stable_hits = true;
                         let mut bz = 0u32;
-                        'budget_plan: while bz < z {
+                        'hit_probe: while bz < z && all_stable_hits {
                             let mut by = 0u32;
-                            while by < y {
+                            while by < y && all_stable_hits {
                                 let mut bx = 0u32;
                                 while bx < x {
                                     let bnx = cx.min(x - bx);
                                     let bny = cy.min(y - by);
                                     let bnz = cz.min(z - bz);
-                                    let Some(bplan) = plan_topo_miss(
-                                        bnx,
-                                        bny,
-                                        bnz,
-                                        e.fast.max_prims,
-                                        deps.max_verts,
-                                        e.fast.max_groups,
-                                        e.fast.index_r16,
-                                        need_compact,
-                                    ) else {
-                                        budget_plan_ok = false;
-                                        break 'budget_plan;
-                                    };
                                     let bkey = TopologyCacheKey {
                                         pso_key,
                                         ox: bx,
@@ -7117,25 +7862,107 @@ pub unsafe fn handle_dispatch_mesh(
                                         nz: bnz,
                                         deps_hash,
                                     };
-                                    if d.topo_cache.contains_active(&bkey) {
-                                        touched.push(bkey);
-                                        if !d.topo_cache.active_is_table_independent(&bkey) {
-                                            has_potential_miss = true;
-                                        }
-                                    } else {
-                                        has_potential_miss = true;
+                                    if !d.topo_cache.active_is_table_independent(&bkey) {
+                                        all_stable_hits = false;
+                                        break 'hit_probe;
                                     }
-                                    required_bytes = required_bytes
-                                        .saturating_add(bplan.alloc_bytes.saturating_add(256));
                                     bx += cx;
                                 }
                                 by += cy;
                             }
                             bz += cz;
                         }
-                        let budget_ok = budget_plan_ok
-                            && (!has_potential_miss
-                                || d.topo_cache.can_admit_batch(&touched, required_bytes));
+                        let mut pre_plans: Vec<Option<TopoMissPlan>> = Vec::new();
+                        let mut pre_any_active = false;
+                        let mut budget_plan_ok = true;
+                        let mut required_bytes = 0u64;
+                        let budget_ok = if all_stable_hits {
+                            true
+                        } else {
+                            let fx = u64::from(x).div_ceil(u64::from(cx));
+                            let fy = u64::from(y).div_ceil(u64::from(cy));
+                            let fz = u64::from(z).div_ceil(u64::from(cz));
+                            let total_chunks =
+                                fx.saturating_mul(fy).saturating_mul(fz);
+                            if total_chunks > MAX_TOPO_BATCH_CHUNKS {
+                                // Bounded early reject: never resize per-chunk
+                                // plan storage from unbounded dispatch dims
+                                // before the FAST dynamic fallback handles it.
+                                budget_plan_ok = false;
+                                false
+                            } else {
+                                pre_plans.resize(total_chunks as usize, None);
+                                let mut touched: Vec<TopologyCacheKey> = Vec::new();
+                                let mut chunk_i = 0usize;
+                                let mut pbz = 0u32;
+                                'budget_plan: while pbz < z {
+                                    let mut pby = 0u32;
+                                    while pby < y {
+                                        let mut pbx = 0u32;
+                                        while pbx < x {
+                                            let bnx = cx.min(x - pbx);
+                                            let bny = cy.min(y - pby);
+                                            let bnz = cz.min(z - pbz);
+                                            let bkey = TopologyCacheKey {
+                                                pso_key,
+                                                ox: pbx,
+                                                oy: pby,
+                                                oz: pbz,
+                                                nx: bnx,
+                                                ny: bny,
+                                                nz: bnz,
+                                                deps_hash,
+                                            };
+                                            if let Some(has_table) =
+                                                d.topo_cache.active_has_table_dep(&bkey)
+                                            {
+                                                pre_any_active = true;
+                                                touched.push(bkey);
+                                                if !has_table {
+                                                    // Stable hit: no new resources;
+                                                    // planned once during emission.
+                                                    chunk_i += 1;
+                                                    pbx += cx;
+                                                    continue;
+                                                }
+                                            }
+                                            d.topo_plan_calls =
+                                                d.topo_plan_calls.saturating_add(1);
+                                            let Some(bplan) = plan_topo_miss(
+                                                bnx,
+                                                bny,
+                                                bnz,
+                                                e.fast.max_prims,
+                                                deps.max_verts,
+                                                e.fast.max_groups,
+                                                e.fast.index_r16,
+                                                need_compact,
+                                            ) else {
+                                                budget_plan_ok = false;
+                                                break 'budget_plan;
+                                            };
+                                            required_bytes = required_bytes.saturating_add(
+                                                bplan.alloc_bytes.saturating_add(256),
+                                            );
+                                            if let Some(slot) = pre_plans.get_mut(chunk_i) {
+                                                *slot = Some(bplan);
+                                            }
+                                            chunk_i += 1;
+                                            pbx += cx;
+                                        }
+                                        pby += cy;
+                                    }
+                                    pbz += cz;
+                                }
+                                if !budget_plan_ok {
+                                    false
+                                } else {
+                                    d.topo_can_admit_calls =
+                                        d.topo_can_admit_calls.saturating_add(1);
+                                    d.topo_cache.can_admit_batch(&touched, required_bytes)
+                                }
+                            }
+                        };
                         if !budget_plan_ok {
                             capture_log(
                                 "warn",
@@ -7164,6 +7991,8 @@ pub unsafe fn handle_dispatch_mesh(
                         let v_cs_ptr = v_cs.as_ptr() as usize;
                         let mut handled_all = true;
                         let mut emitted_any = false;
+                        let mut any_hit = false;
+                        let mut chunk_i = 0usize;
                         let mut oz = 0u32;
                         'topo_outer: while oz < z {
                             let mut oy = 0u32;
@@ -7173,26 +8002,36 @@ pub unsafe fn handle_dispatch_mesh(
                                     let nx = cx.min(x - ox);
                                     let ny = cy.min(y - oy);
                                     let nz = cz.min(z - oz);
-                                    let Some(plan) = plan_topo_miss(
-                                        nx,
-                                        ny,
-                                        nz,
-                                        e.fast.max_prims,
-                                        deps.max_verts,
-                                        e.fast.max_groups,
-                                        e.fast.index_r16,
-                                        need_compact,
-                                    ) else {
-                                        capture_log(
-                                            "warn",
-                                            &format!(
-                                                "emu: TopologyCache omitido (limites/plan invalido nx={nx} ny={ny} nz={nz} max_prims={} max_verts={} max_groups={}); fallback a FAST dinamico",
-                                                e.fast.max_prims, deps.max_verts, e.fast.max_groups
-                                            ),
-                                        );
-                                        handled_all = false;
-                                        break 'topo_outer;
+                                    let plan = if let Some(p) =
+                                        pre_plans.get(chunk_i).and_then(|p| *p)
+                                    {
+                                        p
+                                    } else {
+                                        d.topo_plan_calls =
+                                            d.topo_plan_calls.saturating_add(1);
+                                        let Some(p) = plan_topo_miss(
+                                            nx,
+                                            ny,
+                                            nz,
+                                            e.fast.max_prims,
+                                            deps.max_verts,
+                                            e.fast.max_groups,
+                                            e.fast.index_r16,
+                                            need_compact,
+                                        ) else {
+                                            capture_log(
+                                                "warn",
+                                                &format!(
+                                                    "emu: TopologyCache omitido (limites/plan invalido nx={nx} ny={ny} nz={nz} max_prims={} max_verts={} max_groups={}); fallback a FAST dinamico",
+                                                    e.fast.max_prims, deps.max_verts, e.fast.max_groups
+                                                ),
+                                            );
+                                            handled_all = false;
+                                            break 'topo_outer;
+                                        };
+                                        p
                                     };
+                                    chunk_i += 1;
                                     let max_indices64 = plan.max_indices;
                                     let key = TopologyCacheKey {
                                         pso_key,
@@ -7288,7 +8127,7 @@ pub unsafe fn handle_dispatch_mesh(
                                         resolved,
                                     )) = is_hit
                                     {
-
+                                        any_hit = true;
                                         if !s.pending_dispatches.is_empty() {
                                             // SAFETY: `cl` is live and device locks are held.
                                             unsafe {
@@ -7297,18 +8136,21 @@ pub unsafe fn handle_dispatch_mesh(
                                                 )
                                             };
                                         }
-                                        let need_gfx_rs = !s.emu_active
-                                            || s.emu_bound_gfx_rs != e.gfx_rs as usize;
-                                        let need_args = need_gfx_rs
-                                            || s.emu_bound_args_ver != s.state_ver;
-                                        let need_ib = !s.emu_active
-                                            || s.emu_bound_scratch_va != ib_va
-                                            || s.emu_bound_ib_size != ib_size
-                                            || s.emu_bound_ib_fmt != ib_fmt;
                                         let off = [ox, oy, oz, nx, ny, nz];
-                                        let need_off = need_gfx_rs
-                                            || !s.emu_bound_off_valid
-                                            || s.emu_bound_off != off;
+                                        let bind_plan = plan_tier0_hit_bindings(
+                                            &s,
+                                            e.gfx_rs as usize,
+                                            ib_va,
+                                            ib_size,
+                                            ib_fmt,
+                                            off,
+                                        );
+                                        let Tier0HitBindingPlan {
+                                            need_gfx_rs,
+                                            need_args,
+                                            need_ib,
+                                            need_off,
+                                        } = bind_plan;
                                         let shrink_vas = if need_args
                                             && !e.gfx_cbv_shrink.is_empty()
                                         {
@@ -7336,8 +8178,7 @@ pub unsafe fn handle_dispatch_mesh(
                                         } else {
                                             Vec::new()
                                         };
-                                        set_emu_active(&mut s, true);
-                                        s.graphics_state_dirty = true;
+                                        mark_tier0_indexed_hit(&mut s);
                                         let mut last_gfx_args =
                                             core::mem::take(&mut s.emu_bound_gfx_args);
                                         // SAFETY: `cl` is live; `ops` are unhooked originals; `entry.ib_res` is in INDEX_BUFFER state.
@@ -7440,6 +8281,7 @@ pub unsafe fn handle_dispatch_mesh(
                                             handled_all = false;
                                             break 'topo_outer;
                                         };
+                                        // SAFETY: `ds.inner` lock guards `d`, and `ops` are the unhooked originals.
                                         if need_compact && !unsafe { ensure_topo_compactor(&mut d, ops) } {
                                             handled_all = false;
                                             break 'topo_outer;
@@ -7579,6 +8421,8 @@ pub unsafe fn handle_dispatch_mesh(
                                                     used_idx_miss.max(256),
                                                     u64::from(e.fast.idx_region),
                                                     0,
+                                                    e.fast.compacted,
+                                                    u64::from(e.fast.vertex_bytes),
                                                 )
                                             }) else {
                                                 handled_all = false;
@@ -7868,6 +8712,7 @@ pub unsafe fn handle_dispatch_mesh(
 
                                         let inv = current_inv_snapshot();
                                         let entry_bytes = alloc_bytes + 256;
+                                        let tracked_vas = d.topo_tracked_vas_scratch.clone();
                                         let (entry_id, inserted_active) =
                                             d.topo_cache.insert_or_defer(
                                                 key,
@@ -7883,7 +8728,7 @@ pub unsafe fn handle_dispatch_mesh(
                                                     resolved_index_count: resolved_cnt,
                                                     pending_rb,
                                                 },
-                                                tracked_vas.clone(),
+                                                tracked_vas,
                                                 deps.has_table_dep,
                                                 entry_bytes,
                                                 inv,
@@ -7916,6 +8761,21 @@ pub unsafe fn handle_dispatch_mesh(
                             }
                             oz += cz;
                         }
+                        let dynamic_sig = TopoDynamicSig {
+                            deps_hash,
+                            x,
+                            y,
+                            z,
+                            cx,
+                            cy,
+                            cz,
+                        };
+                        if any_hit || all_stable_hits {
+                            d.topo_cache.topo_dynamic_record_hit(pso_key);
+                        } else if emitted_any {
+                            d.topo_cache
+                                .topo_dynamic_record_all_miss(pso_key, dynamic_sig);
+                        }
                         if handled_all {
                             return true;
                         }
@@ -7930,6 +8790,24 @@ pub unsafe fn handle_dispatch_mesh(
                             }
                             return true;
                         }
+                        } else if budget_plan_ok && !pre_any_active {
+                            // Budget gate rejected an all-miss batch (varying
+                            // dynamic topology fills the budget): the gate will
+                            // reject the same pattern again; record the miss
+                            // signature so the dynamic detector can bypass the
+                            // whole TopologyCache route.
+                            d.topo_cache.topo_dynamic_record_all_miss(
+                                pso_key,
+                                TopoDynamicSig {
+                                    deps_hash,
+                                    x,
+                                    y,
+                                    z,
+                                    cx,
+                                    cy,
+                                    cz,
+                                },
+                            );
                         }
                     }
                 }
@@ -8075,6 +8953,8 @@ pub unsafe fn handle_dispatch_mesh(
                     used_idx_bytes,
                     u64::from(v.idx_region),
                     used_vtx_bytes,
+                    v.compacted,
+                    u64::from(v.vertex_bytes),
                 )
             };
             if alloc.is_none() && !s.pending_dispatches.is_empty() {
@@ -8089,6 +8969,8 @@ pub unsafe fn handle_dispatch_mesh(
                         used_idx_bytes,
                         u64::from(v.idx_region),
                         used_vtx_bytes,
+                        v.compacted,
+                        u64::from(v.vertex_bytes),
                     )
                 };
             }
@@ -8258,6 +9140,8 @@ pub unsafe fn handle_dispatch_mesh(
                 used_idx_bytes.max(256),
                 u64::from(v.idx_region),
                 used_vtx_bytes,
+                v.compacted,
+                u64::from(v.vertex_bytes),
             )
         }) else {
             return false;
@@ -9212,8 +10096,17 @@ fn indirect_pso_ready(
 }
 
 static INDIRECT_SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative number of `ExecuteIndirect(DISPATCH_MESH)` draws omitted by the
+/// emulation engine (diagnostic/test counter; saturation regressions require
+/// this delta to stay `0`).
+pub fn debug_indirect_skip_count() -> u64 {
+    INDIRECT_SKIP_COUNT.load(Ordering::Relaxed)
+}
 
 fn indirect_skip(why: &str) -> bool {
+    INDIRECT_SKIP_COUNT.fetch_add(1, Ordering::Relaxed);
     let n = INDIRECT_SKIP_LOGS.fetch_add(1, Ordering::Relaxed);
     if capture_enabled() && (n < 64 || n.is_multiple_of(4096)) {
         capture_log(
@@ -9768,7 +10661,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
     // SAFETY: `self_`/`d` device locks are held and `ops` are unhooked originals.
     let reserved_slot = unsafe { reserve_one_upload_slot(&mut d, &mut s, ops) };
     if !reserved_slot {
-        return false;
+        return indirect_skip("upload ring sin slot para estado ExecuteIndirect");
     }
     s.emu_device = d.key;
 
@@ -9875,17 +10768,12 @@ unsafe fn handle_execute_indirect_mesh_inner(
         }
     }
 
-    let need_args_copy_restore = count_buf.is_null() && has_prefix && args_heap != D3D12_HEAP_TYPE_UPLOAD;
-    if need_args_copy_restore {
-        let combined = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        let tb = make_transition(
-            args as *mut c_void,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            combined,
-        );
-        // SAFETY: `cl` is live.
-        unsafe { resource_barrier(cl, 1, &tb) };
-    }
+    // When `count_buf` is null the emulated CS/AS reads the argument buffer
+    // through its root SRV (`NON_PIXEL_SHADER_RESOURCE`) while the command
+    // processor consumes the same records as INDIRECT_ARGUMENT; prefix copies
+    // additionally read it as COPY_SOURCE. Keep the combined state for the
+    // whole emulated loop and restore INDIRECT_ARGUMENT only after the loop.
+    let args_read_state = indirect_args_read_state(count_buf.is_null(), has_prefix, args_heap);
 
     let (src_res, src_va, src_base) = if !count_buf.is_null() {
         (
@@ -9941,6 +10829,8 @@ unsafe fn handle_execute_indirect_mesh_inner(
                 used_idx_bytes.max(256),
                 u64::from(v.idx_region),
                 used_vtx_bytes,
+                v.compacted,
+                u64::from(v.vertex_bytes),
             )
         }) else {
             return indirect_skip("scratch sin hueco para ExecuteIndirect");
@@ -9983,6 +10873,16 @@ unsafe fn handle_execute_indirect_mesh_inner(
     } else {
         Vec::new()
     };
+
+    if let Some(st) = args_read_state {
+        let tb = make_transition(
+            args as *mut c_void,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            st,
+        );
+        // SAFETY: `cl` and `args` are live; all fallible allocations already succeeded.
+        unsafe { resource_barrier(cl, 1, &tb) };
+    }
 
     set_emu_active(&mut s, true);
     s.compute_state_dirty = true;
@@ -10283,14 +11183,13 @@ unsafe fn handle_execute_indirect_mesh_inner(
         }
     }
 
-    if need_args_copy_restore {
-        let combined = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if let Some(st) = args_read_state {
         let tb = make_transition(
             args as *mut c_void,
-            combined,
+            st,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         );
-        // SAFETY: `cl` is live.
+        // SAFETY: `cl` and `args` are live.
         unsafe { resource_barrier(cl, 1, &tb) };
     }
 
@@ -11441,6 +12340,56 @@ mod tests {
         crate::track::on_cmd_destroyed(cl_addr);
     }
 
+    #[test]
+    fn tier0_indexed_hit_marks_graphics_only_and_consecutive_hits_reuse_bindings() {
+        let cl_addr = 0xF105_0002usize;
+        crate::track::on_cmd_reset(cl_addr, 0);
+        let arc = crate::track::find_cl_state(cl_addr).unwrap();
+        {
+            let mut s = arc.lock().unwrap();
+            s.pso = 0x2222;
+            s.gfx.rs = 0x1111;
+            s.state_ver = 7;
+            let off = [1, 2, 3, 4, 5, 6];
+            mark_tier0_indexed_hit(&mut s);
+            assert!(s.emu_active);
+            assert!(s.graphics_state_dirty);
+            assert!(!s.compute_state_dirty, "Tier-0 hit must never dirty compute");
+            let first = plan_tier0_hit_bindings(&s, 0xE000, 0x1000, 12, 57, off);
+            assert!(first.need_gfx_rs);
+            assert!(first.need_args);
+            assert!(first.need_ib);
+            assert!(first.need_off);
+            // Record what the hit path binds (aux gfx RS, IB, offset, PSO,
+            // topology, root args version).
+            s.emu_bound_gfx_rs = 0xE000;
+            s.emu_bound_args_ver = s.state_ver;
+            s.emu_bound_scratch_va = 0x1000;
+            s.emu_bound_ib_size = 12;
+            s.emu_bound_ib_fmt = 57;
+            s.emu_bound_off_valid = true;
+            s.emu_bound_off = off;
+            s.emu_bound_topo_tri = true;
+            s.emu_bound_gfx_pso = 0xE100;
+            // Consecutive DispatchMesh hit with no RS/state change must not
+            // re-emit the graphics root signature or any other binding.
+            let second = plan_tier0_hit_bindings(&s, 0xE000, 0x1000, 12, 57, off);
+            assert_eq!(second, Tier0HitBindingPlan::default());
+            mark_tier0_indexed_hit(&mut s);
+            assert!(s.graphics_state_dirty);
+            assert!(!s.compute_state_dirty);
+            // A root-state change only re-emits args (state_ver bump), still
+            // without bouncing the graphics root signature.
+            s.state_ver += 1;
+            let third = plan_tier0_hit_bindings(&s, 0xE000, 0x1000, 12, 57, off);
+            assert!(!third.need_gfx_rs);
+            assert!(third.need_args);
+            assert!(!third.need_ib);
+            assert!(!third.need_off);
+        }
+        crate::track::on_cmd_destroyed(cl_addr);
+    }
+
     static DELTA_OPS_CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "system" fn delta_cnt_gfx_consts(
         _: *mut ID3D12GraphicsCommandList,
@@ -11602,5 +12551,420 @@ mod tests {
         for &a in &cl_addrs {
             crate::track::on_cmd_destroyed(a);
         }
+    }
+
+    #[test]
+    fn partial_restore_invalidates_all_binding_caches_with_emu_active_preserved() {
+        let _g = RESTORE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cl_addr = 0xFEED_2001usize;
+        let cl = cl_ptr(cl_addr);
+        crate::track::on_cmd_destroyed(cl_addr);
+        crate::track::on_cmd_reset(cl_addr, 0);
+        let prime = |s: &mut ClState| {
+            s.pso = 0xABCD;
+            s.gfx.rs = 0x4321;
+            s.gfx.args = vec![RootArg::Cbv(0x8888)];
+            s.emu_bound_gfx_rs = 0xAAAA;
+            s.emu_bound_compute_rs = 0xBBBB;
+            s.emu_bound_args_ver = 7;
+            s.emu_bound_off_valid = true;
+            s.emu_bound_off = [1, 2, 3, 4, 5, 6];
+            s.emu_bound_topo_tri = true;
+            s.emu_bound_ib_size = 12;
+            s.emu_bound_ib_fmt = DXGI_FORMAT_R16_UINT;
+            s.emu_bound_gfx_pso = 0xCCCC;
+            s.emu_bound_scratch_va = 0xDDDD;
+            s.emu_bound_gfx_args = vec![BoundRootArg {
+                arg: RootArg::Cbv(0x8888),
+                va: 0x8888,
+            }];
+            s.emu_bound_cmp_args = vec![BoundRootArg::default()];
+            s.emu_shrink_cb_cache = vec![ShrinkCbCacheEntry {
+                gfx_idx: 0,
+                num_dwords: 4,
+                vals: vec![1, 2, 3, 4],
+                slot: 0,
+                reserva_id: 1,
+                va: 0x1000,
+            }];
+            set_emu_active(s, true);
+            s.compute_state_dirty = true;
+            s.graphics_state_dirty = true;
+        };
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            prime(&mut arc.lock().unwrap());
+        }
+        let ops = recording_restore_ops();
+        let _ = rec_take();
+        // SAFETY: fake cl address is only a map key; ops are test stubs.
+        unsafe { restore_host_graphics_state_if_dirty(cl, &ops) };
+        assert_eq!(
+            rec_take(),
+            vec![
+                "pso:0xabcd",
+                "gfx_rs:0x4321",
+                "gfx_cbv:0:0x8888",
+                "ib:null",
+                "topo:0"
+            ]
+        );
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let s = arc.lock().unwrap();
+            // Compute remains dirty so emu_active stays true after partial restore.
+            assert!(s.emu_active);
+            assert!(s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert_eq!(s.emu_bound_gfx_rs, 0);
+            assert_eq!(s.emu_bound_compute_rs, 0);
+            assert_eq!(s.emu_bound_args_ver, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert_eq!(s.emu_bound_off, [0; 6]);
+            assert!(!s.emu_bound_topo_tri);
+            assert_eq!(s.emu_bound_ib_size, 0);
+            assert_eq!(s.emu_bound_ib_fmt, 0);
+            assert_eq!(s.emu_bound_gfx_pso, 0);
+            assert_eq!(s.emu_bound_scratch_va, 0);
+            assert!(s.emu_bound_gfx_args.is_empty());
+            assert!(s.emu_bound_cmp_args.is_empty());
+            // Shrink upload cache remains reusable while slots are reserved.
+            assert_eq!(s.emu_shrink_cb_cache.len(), 1);
+        }
+
+        // Same for a compute-only restore while graphics stay dirty.
+        crate::track::on_cmd_reset(cl_addr, 0);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            prime(&mut s);
+            s.graphics_state_dirty = true;
+            s.cmp.rs = 0x1234;
+            s.cmp.args = vec![RootArg::Cbv(0x7777)];
+        }
+        let _ = rec_take();
+        // SAFETY: fake cl + test stubs.
+        unsafe { restore_host_compute_state_if_dirty(cl, &ops) };
+        assert_eq!(rec_take(), vec!["pso:0xabcd", "cmp_rs:0x1234", "cmp_cbv:0:0x7777"]);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let s = arc.lock().unwrap();
+            assert!(s.emu_active);
+            assert_eq!(s.emu_bound_scratch_va, 0);
+            assert!(!s.emu_bound_topo_tri);
+            assert_eq!(s.emu_bound_ib_size, 0);
+            assert_eq!(s.emu_bound_gfx_pso, 0);
+            assert!(s.emu_bound_gfx_args.is_empty());
+        }
+        crate::track::on_cmd_destroyed(cl_addr);
+    }
+
+    #[test]
+    fn shrink_cbv_va_change_rebinds_even_with_same_root_arg() {
+        let _g = RESTORE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cl_addr = 0xFEED_2002usize;
+        let cl = cl_ptr(cl_addr);
+        let ops = recording_restore_ops();
+        crate::track::on_cmd_destroyed(cl_addr);
+        let _ = rec_take();
+        let bs = BindState {
+            rs: 1,
+            args: vec![RootArg::Consts(vec![1, 2, 3, 4])],
+        };
+        let map = [0i32];
+        let shrink = [(0u32, 4u32)];
+        let mut cache: Vec<BoundRootArg> = Vec::new();
+        // SAFETY: fake cl address is only a stub key; ops are test stubs.
+        unsafe {
+            bind_gfx_root_args_shrink_tracked(
+                cl,
+                &ops,
+                &bs,
+                &map,
+                &shrink,
+                &[(0, 0x1000)],
+                &mut cache,
+            );
+        }
+        assert_eq!(rec_take(), vec!["gfx_cbv:0:0x1000"]);
+        // Same tracked RootArg but a different upload-slot VA must rebind.
+        // SAFETY: same stub contract.
+        unsafe {
+            bind_gfx_root_args_shrink_tracked(
+                cl,
+                &ops,
+                &bs,
+                &map,
+                &shrink,
+                &[(0, 0x2000)],
+                &mut cache,
+            );
+        }
+        assert_eq!(rec_take(), vec!["gfx_cbv:0:0x2000"]);
+        // Unchanged arg + unchanged VA is delta-skipped.
+        // SAFETY: same stub contract.
+        unsafe {
+            bind_gfx_root_args_shrink_tracked(
+                cl,
+                &ops,
+                &bs,
+                &map,
+                &shrink,
+                &[(0, 0x2000)],
+                &mut cache,
+            );
+        }
+        assert!(rec_take().is_empty());
+        crate::track::on_cmd_destroyed(cl_addr);
+    }
+
+    #[test]
+    fn shrink_cache_matches_zero_padded_payloads() {
+        let entry = ShrinkCbCacheEntry {
+            gfx_idx: 3,
+            num_dwords: 6,
+            vals: vec![7, 0, 0, 0, 0, 9],
+            slot: 11,
+            reserva_id: 5,
+            va: 0x3000,
+        };
+        assert!(shrink_cache_matches(&entry, 3, 6, &[7, 0, 0, 0, 0, 9]));
+        assert!(
+            !shrink_cache_matches(&entry, 3, 6, &[7]),
+            "implicit trailing zero must not match a non-zero cached dword"
+        );
+        let trailing_zero = ShrinkCbCacheEntry {
+            vals: vec![7, 0, 0, 0, 0, 0],
+            ..entry.clone()
+        };
+        assert!(shrink_cache_matches(&trailing_zero, 3, 6, &[7]));
+        assert!(!shrink_cache_matches(&entry, 3, 6, &[7, 0, 0, 0, 0, 8]));
+        assert!(!shrink_cache_matches(&entry, 4, 6, &[7]));
+        assert!(!shrink_cache_matches(&entry, 3, 8, &[7]));
+    }
+
+    #[test]
+    fn upload_fence_helpers_never_reclaim_inflight_slots() {
+        let mut pending = vec![0u64; 4];
+        let mut rid = vec![0u64; 4];
+        let mut cursor = 0u32;
+        let mut counter = 0u64;
+        let mut refs = Vec::new();
+        let first = crate::logic::reserve_upload_ring_existing(
+            &mut pending,
+            &mut rid,
+            &mut cursor,
+            &mut counter,
+            2,
+            0,
+            &mut refs,
+        );
+        assert_eq!(first, 2);
+        let r0 = refs[0];
+        let r1 = refs[1];
+        assert!(crate::logic::assign_upload_slot_execution(
+            r0.slot, r0.reserva_id, 5, &mut pending, &rid
+        ));
+        assert!(crate::logic::assign_upload_slot_execution(
+            r1.slot, r1.reserva_id, 6, &mut pending, &rid
+        ));
+        assert_eq!(
+            crate::logic::min_inflight_upload_fence(&pending, 0),
+            Some(5)
+        );
+        assert_eq!(
+            crate::logic::min_inflight_upload_fence(&pending, 5),
+            Some(6)
+        );
+        assert_eq!(crate::logic::min_inflight_upload_fence(&pending, 6), None);
+        // Released reservations cannot clear a sealed slot.
+        assert!(!crate::logic::release_reserved_upload_slot(
+            r0.slot, r0.reserva_id, &mut pending, &mut rid
+        ));
+        // Completed=4 cannot reclaim submitted slots 0/1; it must pick slots 2/3.
+        let mut refs2 = Vec::new();
+        let second = crate::logic::reserve_upload_ring_existing(
+            &mut pending,
+            &mut rid,
+            &mut cursor,
+            &mut counter,
+            2,
+            4,
+            &mut refs2,
+        );
+        assert_eq!(second, 2);
+        assert!(refs2.iter().all(|r| r.slot != r0.slot && r.slot != r1.slot));
+        // Completed=5 allows reclaiming only the fence-5 slot.
+        let mut refs3 = Vec::new();
+        let third = crate::logic::reserve_upload_ring_existing(
+            &mut pending,
+            &mut rid,
+            &mut cursor,
+            &mut counter,
+            1,
+            5,
+            &mut refs3,
+        );
+        assert_eq!(third, 1);
+        assert_eq!(refs3[0].slot, r0.slot);
+        // Unsubmitted RESERVED slots are never considered in-flight fences.
+        let reserved = vec![crate::logic::UPLOAD_SLOT_RESERVED; 2];
+        assert!(crate::logic::min_inflight_upload_fence(&reserved, 100).is_none());
+        assert!(crate::logic::upload_ring_has_reserved(&reserved));
+    }
+
+    #[test]
+    fn large_index_only_partition_fits_fallback_base_without_fast_slot() {
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * (2u64 << 20);
+        let start = crate::logic::SCRATCH_FAST_ZONE_BYTES;
+        let max_base = total - crate::logic::SCRATCH_ITEM_MAX_REL;
+        let used = 3u64 << 20; // > 2 MiB FAST window
+        assert!(used > crate::logic::SCRATCH_FAST_SLOT_STRIDE);
+        let alloc = crate::logic::try_alloc_scratch_at_base(
+            &[],
+            &[],
+            32,
+            start,
+            total,
+            used,
+            used,
+            0,
+            true,
+            false,
+            0,
+        )
+        .expect("large index-only item must fit a fallback base");
+        assert_eq!(alloc.idx_lo, start);
+        assert_eq!(alloc.idx_hi, start + used);
+        assert_eq!(alloc.vtx_lo, 0);
+        assert_eq!(
+            crate::logic::find_free_scratch_base(
+                &[],
+                &[],
+                &[],
+                start,
+                max_base,
+                total,
+                used,
+                used,
+                0,
+                true,
+                false,
+                0
+            ),
+            Some(start)
+        );
+        // Occupied [start, start+used) forces the next non-overlapping base.
+        let obstacle = [(start, start + used)];
+        let next = crate::logic::find_free_scratch_base(
+            &obstacle,
+            &[],
+            &[],
+            start,
+            max_base,
+            total,
+            used,
+            used,
+            0,
+            true,
+            false,
+            0,
+        )
+        .expect("second large partition must find another base");
+        assert!(next >= start + used);
+        // A used index window larger than K_SCRATCH_CAP is infeasible.
+        assert!(crate::logic::try_alloc_scratch_at_base(
+            &[],
+            &[],
+            33,
+            start,
+            total,
+            u64::from(K_SCRATCH_CAP) + 4,
+            u64::from(K_SCRATCH_CAP) + 4,
+            0,
+            true,
+            false,
+            0,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn scratch_owner_fence_seal_drain_contract() {
+        assert!(crate::logic::scratch_owner_should_seal(7, 2, 0, 7, 2));
+        assert!(!crate::logic::scratch_owner_should_seal(7, 2, 5, 7, 2));
+        assert!(!crate::logic::scratch_owner_should_seal(7, 3, 0, 7, 2));
+        assert!(!crate::logic::scratch_owner_should_drain(0, 100));
+        assert!(!crate::logic::scratch_owner_should_drain(9, 8));
+        assert!(crate::logic::scratch_owner_should_drain(8, 8));
+        assert!(crate::logic::scratch_owner_should_release_unsubmitted(7, 0, 7));
+        assert!(!crate::logic::scratch_owner_should_release_unsubmitted(
+            7, 5, 7
+        ));
+    }
+
+    #[test]
+    fn indirect_state_machine_uses_combined_read_states() {
+        // count_buf null: args is both ExecuteIndirect stream (INDIRECT_ARGUMENT)
+        // and emulated CS/AS root SRV (NON_PIXEL_SHADER_RESOURCE).
+        let no_prefix = indirect_args_read_state(true, false, D3D12_HEAP_TYPE_DEFAULT).unwrap();
+        assert_eq!(
+            no_prefix,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        );
+        let with_prefix = indirect_args_read_state(true, true, D3D12_HEAP_TYPE_DEFAULT).unwrap();
+        assert_eq!(
+            with_prefix,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_COPY_SOURCE
+        );
+        // count_buf non-null reads args only in the prepass; norm_buf carries
+        // the combined read state for the emulated loop.
+        assert!(indirect_args_read_state(false, false, D3D12_HEAP_TYPE_DEFAULT).is_none());
+        // Upload rings stay implicitly GENERIC_READ (no explicit transition).
+        assert!(indirect_args_read_state(true, true, D3D12_HEAP_TYPE_UPLOAD).is_none());
+        assert_eq!(
+            K_NORM_READ_STATE,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                | D3D12_RESOURCE_STATE_COPY_SOURCE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        );
+        // Shared scratch state used at every emulated sequence start/end must
+        // cover IB reads, VS/PS SRV reads and ExecuteIndirect argument reads.
+        assert_eq!(K_SCRATCH_READ, EMU_SCRATCH_READ);
+        assert_eq!(
+            K_SCRATCH_READ,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                | D3D12_RESOURCE_STATE_COPY_SOURCE
+        );
+        // Every emulated scratch path ends at the same state so the next
+        // reuse's K_SCRATCH_READ -> UNORDERED_ACCESS transition orders prior
+        // VS/IB reads before CS writes (UAV barrier alone would not).
+        assert_ne!(
+            K_SCRATCH_READ,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        );
+        // Reset/restore bookkeeping returns the logical scratch state to
+        // K_SCRATCH_READ (physical last submitted work also ends there).
+        let mut s = ClState {
+            emu_scratch_state: D3D12_RESOURCE_STATE_COPY_DEST,
+            ..Default::default()
+        };
+        s.full_reset(0);
+        assert_eq!(s.emu_scratch_state, K_SCRATCH_READ);
+        s.emu_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        s.emu_upload_reset();
+        assert_eq!(s.emu_scratch_state, K_SCRATCH_READ);
+        // A live UI/restore cycle must not dirty the shared scratch state.
+        s.emu_scratch_state = K_SCRATCH_READ;
+        s.compute_state_dirty = true;
+        s.graphics_state_dirty = true;
+        s.emu_dirty_reset();
+        assert_eq!(s.emu_scratch_state, K_SCRATCH_READ);
     }
 }

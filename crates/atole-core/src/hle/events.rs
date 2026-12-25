@@ -623,7 +623,9 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
             matches!(code, 0xC000_0005 | 0xE06D_7363 | 0x8000_0003),
         );
     }
-    if matches!(code, 0xC000_0005 | 0xE06D_7363) && !pointers.context_record.is_null() {
+    if matches!(code, 0xC000_0005 | 0xE06D_7363 | 0x8000_0003)
+        && !pointers.context_record.is_null()
+    {
         log_exception_unwind(pointers.context_record, base);
     }
     if code == 0xC000_0005 {

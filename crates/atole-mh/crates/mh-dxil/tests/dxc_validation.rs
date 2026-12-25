@@ -370,11 +370,20 @@ fn synthetic_hlsl_all_variants_validated_by_dxc() {
     // VS mode fast path (sanitized and nan_free).
     let lowered_game = lower_native16(&ms_game_ll).unwrap();
     let vs_san = convert_ms_to_vs(&lowered_game, true).unwrap();
-    dxc.assemble_and_validate(&vs_san.ll)
+    let vs_san_dxbc = dxc
+        .assemble_and_validate(&vs_san.ll)
         .expect("DXC validate VS sanitized");
+    assert!(DxbcContainer::parse(&vs_san_dxbc).unwrap().verify_hash(&vs_san_dxbc));
     let vs_nf = convert_ms_to_vs(&lowered_game, false).unwrap();
-    dxc.assemble_and_validate(&vs_nf.ll)
+    let vs_nf_dxbc = dxc
+        .assemble_and_validate(&vs_nf.ll)
         .expect("DXC validate VS nan-free");
+    assert!(DxbcContainer::parse(&vs_nf_dxbc).unwrap().verify_hash(&vs_nf_dxbc));
+    for vs in [&vs_san.ll, &vs_nf.ll] {
+        assert!(vs.contains("%emu.od3 = extractvalue %dx.types.CBufRet.i32 %emu.o, 3"));
+        assert!(vs.contains("%emu.hasm = icmp ne i32 %emu.od3, 0"));
+        assert!(!vs.contains("%emu.hasm = icmp ne i32 %emu.px, 0"));
+    }
 
     // AS + MS (with typed payload copy in space 999).
     let as_ll = dxc.disassemble(&as_cull).unwrap();

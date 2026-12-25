@@ -21,8 +21,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, TryLockError};
+use std::sync::{Mutex, OnceLock};
 
 use atole_amd_fallback::{evaluate_memory_pressure, WatchdogStatus};
 use windows_sys::Win32::Foundation::{GetLastError, EXCEPTION_ACCESS_VIOLATION};
@@ -31,13 +32,18 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_RECORD,
 };
 use windows_sys::Win32::System::Memory::{
-    GetWriteWatch, ResetWriteWatch, VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT,
-    MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
+    GetWriteWatch, ResetWriteWatch, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+    PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::logging;
 
 // `windows-sys` gates `AddVectoredExceptionHandler` and `EXCEPTION_POINTERS`
 // behind its `Win32_System_Kernel` feature, which this crate does not enable.
@@ -265,6 +271,125 @@ impl MemoryWatchdog {
 static GLOBAL_WATCHDOG: OnceLock<Mutex<MemoryWatchdog>> = OnceLock::new();
 static FALLBACK_USED_MB: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static TEST_WATCHDOG_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_WATCHDOG_OVERRIDE_USED_MB: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_WATCHDOG_OVERRIDE_HEADROOM_MB: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_WATCHDOG_OVERRIDE_RESERVE_CAP_MB: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Test-only scope that replaces the OS commit accounting and reservation cap
+/// used by the global watchdog. Callers must serialize with
+/// `crate::hle::test_support::lock_globals()`.
+#[cfg(test)]
+pub(crate) struct TestWatchdogOverride {
+    _private: (),
+}
+
+#[cfg(test)]
+impl Drop for TestWatchdogOverride {
+    fn drop(&mut self) {
+        TEST_WATCHDOG_OVERRIDE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Overrides the global watchdog limits for tests. `headroom_mb` is the
+/// commit headroom for allocations, `used_mb` the simulated commit usage and
+/// `reserve_cap_mb` the maximum single reservation request.
+#[cfg(test)]
+pub(crate) fn override_global_watchdog_for_test(
+    used_mb: u64,
+    headroom_mb: u64,
+    reserve_cap_mb: u64,
+) -> TestWatchdogOverride {
+    TEST_WATCHDOG_OVERRIDE_USED_MB.store(used_mb, Ordering::Relaxed);
+    TEST_WATCHDOG_OVERRIDE_HEADROOM_MB.store(headroom_mb, Ordering::Relaxed);
+    TEST_WATCHDOG_OVERRIDE_RESERVE_CAP_MB.store(reserve_cap_mb, Ordering::Relaxed);
+    TEST_WATCHDOG_OVERRIDE_ACTIVE.store(true, Ordering::Release);
+    TestWatchdogOverride { _private: () }
+}
+
+/// Test-only shorthand that denies every positive allocation and reservation.
+#[cfg(test)]
+pub(crate) fn deny_global_watchdog_for_test() -> TestWatchdogOverride {
+    override_global_watchdog_for_test(0, 0, 0)
+}
+
+fn process_commit_mb() -> Option<u64> {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GetCurrentProcess takes no pointers and returns our process
+    // pseudo-handle; the query writes into the correctly sized structure owned
+    // by this frame.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.PagefileUsage as u64 / (1024 * 1024))
+}
+
+/// Applies a watchdog decision to a resource request, logging the trim/abort
+/// boundaries with the fields expected by the runtime diagnostics. Returns
+/// `true` when the request may proceed.
+pub(crate) fn apply_watchdog_decision(
+    decision: MemoryDecision,
+    bytes: usize,
+    site: &'static str,
+    kind: u32,
+) -> bool {
+    match decision {
+        MemoryDecision::Ok => true,
+        MemoryDecision::TrimCaches => {
+            let pf = pagefile_info().ok();
+            logging::warn(format_args!(
+                "stage=boundary name=memory_watchdog_trim boundary=memory_watchdog_trim bytes={bytes} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
+                pf.map(|p| p.commit_used_mb),
+                pf.map(|p| p.commit_headroom_mb),
+                pf.map(|p| p.commit_limit_mb),
+                process_commit_mb()
+            ));
+            true
+        }
+        MemoryDecision::AbortClean => {
+            let pf = pagefile_info().ok();
+            logging::warn(format_args!(
+                "stage=boundary name=memory_watchdog_abort boundary=memory_watchdog_abort bytes={bytes} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
+                pf.map(|p| p.commit_used_mb),
+                pf.map(|p| p.commit_headroom_mb),
+                pf.map(|p| p.commit_limit_mb),
+                process_commit_mb()
+            ));
+            false
+        }
+    }
+}
+
+/// Shared explicit commit admission against the global UMA watchdog.
+pub(crate) fn admit_global_allocation(bytes: usize, site: &'static str) -> bool {
+    admit_global_allocation_with_kind(bytes, site, 0)
+}
+
+pub(crate) fn admit_global_allocation_with_kind(
+    bytes: usize,
+    site: &'static str,
+    kind: u32,
+) -> bool {
+    let decision = check_global_allocation(bytes, None);
+    apply_watchdog_decision(decision, bytes, site, kind)
+}
+
+/// Shared explicit reservation admission against the global virtual reserve cap.
+pub(crate) fn admit_global_reservation_with_kind(
+    bytes: usize,
+    site: &'static str,
+    kind: u32,
+) -> bool {
+    let decision = check_global_reservation(bytes);
+    apply_watchdog_decision(decision, bytes, site, kind)
+}
+
 /// Process-wide UMA watchdog used by the host runtime.
 pub fn global_watchdog() -> &'static Mutex<MemoryWatchdog> {
     GLOBAL_WATCHDOG.get_or_init(|| Mutex::new(MemoryWatchdog::new(DEFAULT_UMA_LIMIT_MIB)))
@@ -287,12 +412,27 @@ pub fn check_global_allocation(
 ) -> MemoryDecision {
     let requested_mb = bytes_to_mib_ceil(bytes);
     let info = pagefile_info().ok();
+    #[cfg(test)]
+    let override_values = TEST_WATCHDOG_OVERRIDE_ACTIVE
+        .load(Ordering::Acquire)
+        .then(|| {
+            (
+                TEST_WATCHDOG_OVERRIDE_USED_MB.load(Ordering::Relaxed),
+                TEST_WATCHDOG_OVERRIDE_HEADROOM_MB.load(Ordering::Relaxed),
+            )
+        });
+    #[cfg(not(test))]
+    let override_values: Option<(u64, u64)> = None;
     let headroom_mb = commit_headroom_mb
+        .or_else(|| override_values.map(|(_, headroom)| headroom))
         .or_else(|| info.as_ref().map(|info| info.commit_headroom_mb))
         .unwrap_or(u64::MAX);
-    let used_mb = match info.as_ref() {
-        Some(info) => info.commit_used_mb,
-        None => FALLBACK_USED_MB.fetch_add(requested_mb, Ordering::Relaxed),
+    let used_mb = match override_values {
+        Some((used_mb, _)) => used_mb,
+        None => match info.as_ref() {
+            Some(info) => info.commit_used_mb,
+            None => FALLBACK_USED_MB.fetch_add(requested_mb, Ordering::Relaxed),
+        },
     };
     let mut watchdog = global_watchdog()
         .lock()
@@ -307,6 +447,15 @@ pub fn check_global_reservation(bytes: usize) -> MemoryDecision {
     let mut watchdog = global_watchdog()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    #[cfg(test)]
+    if TEST_WATCHDOG_OVERRIDE_ACTIVE.load(Ordering::Acquire) {
+        let cap = TEST_WATCHDOG_OVERRIDE_RESERVE_CAP_MB.load(Ordering::Relaxed);
+        if requested_mb > cap {
+            watchdog.abort_count = watchdog.abort_count.saturating_add(1);
+            return MemoryDecision::AbortClean;
+        }
+        return watchdog.check_reservation(requested_mb);
+    }
     watchdog.check_reservation(requested_mb)
 }
 
@@ -684,8 +833,37 @@ struct WatchEntry {
     tracker: PageFaultTracker,
 }
 
+/// A reserved range whose pages are committed on first CPU access by the VEH.
+struct LazyRange {
+    base: usize,
+    len: usize,
+    page_size: usize,
+    /// Reservation bytes charged when the range was mapped; released when the
+    /// range is unregistered (free or creation failure).
+    charged_bytes: usize,
+    /// Pages whose commit admission was denied; repeated faults fail closed
+    /// without re-running the admission decision or logging.
+    denied_pages: BTreeSet<u64>,
+}
+
+impl LazyRange {
+    fn contains(&self, addr: usize) -> bool {
+        addr >= self.base && addr - self.base < self.len
+    }
+
+    fn overlaps(&self, base: usize, len: usize) -> bool {
+        self.base < base.saturating_add(len) && base < self.base.saturating_add(self.len)
+    }
+
+    fn page_index(&self, addr: usize) -> Option<u64> {
+        let offset = addr.checked_sub(self.base)?;
+        (offset < self.len).then_some((offset / self.page_size) as u64)
+    }
+}
+
 struct Registry {
     entries: BTreeMap<u64, WatchEntry>,
+    lazy: BTreeMap<usize, LazyRange>,
     veh_handle: usize,
 }
 
@@ -693,6 +871,7 @@ impl Registry {
     fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            lazy: BTreeMap::new(),
             veh_handle: 0,
         }
     }
@@ -700,6 +879,348 @@ impl Registry {
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+fn ensure_veh_locked(registry: &mut Registry) -> Result<(), MemoryError> {
+    if registry.veh_handle == 0 {
+        // SAFETY: installs our `extern "system"` handler as the first
+        // vectored handler; the returned opaque handle is kept until the
+        // registry becomes empty.
+        let handle =
+            unsafe { add_vectored_exception_handler(1, Some(vectored_exception_handler)) };
+        if handle.is_null() {
+            return Err(MemoryError::Win32 {
+                call: "AddVectoredExceptionHandler",
+                code: last_error(),
+            });
+        }
+        registry.veh_handle = handle as usize;
+    }
+    Ok(())
+}
+
+fn remove_veh(handle: usize) {
+    if handle != 0 {
+        // SAFETY: `handle` is the non-null handle returned by
+        // AddVectoredExceptionHandler and has not been removed yet.
+        unsafe {
+            RemoveVectoredExceptionHandler(handle as *const core::ffi::c_void);
+        }
+    }
+}
+
+/// Registers a reserved range in `base..base+len` whose pages the vectored
+/// exception handler commits read-write on first access. `charged_bytes` is
+/// the reservation budget charged for this range and is returned by
+/// [`unregister_lazy_commit_ranges`] so the caller can release it.
+pub(crate) fn register_lazy_commit_range(
+    base: usize,
+    len: usize,
+    page_size: usize,
+    charged_bytes: usize,
+) -> Result<(), MemoryError> {
+    if base == 0 {
+        return Err(MemoryError::Unsupported(
+            "lazy commit base is null".to_owned(),
+        ));
+    }
+    if len == 0 {
+        return Err(MemoryError::Unsupported(
+            "lazy commit range is empty".to_owned(),
+        ));
+    }
+    let page_size = if page_size == 0 { PAGE_64K } else { page_size };
+    if page_size < PAGE_4K
+        || !page_size.is_power_of_two()
+        || !page_size.is_multiple_of(PAGE_4K)
+    {
+        return Err(MemoryError::Unsupported(format!(
+            "invalid lazy commit page size {page_size}"
+        )));
+    }
+    if !base.is_multiple_of(page_size) {
+        return Err(MemoryError::Unsupported(
+            "lazy commit base is not aligned to page_size".to_owned(),
+        ));
+    }
+    let registry = REGISTRY.get_or_init(|| Mutex::new(Registry::new()));
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_veh_locked(&mut guard)?;
+    if guard
+        .lazy
+        .values()
+        .any(|range| range.overlaps(base, len))
+    {
+        return Err(MemoryError::Unsupported(
+            "lazy commit range overlaps an existing lazy range".to_owned(),
+        ));
+    }
+    guard.lazy.insert(
+        base,
+        LazyRange {
+            base,
+            len,
+            page_size,
+            charged_bytes,
+            denied_pages: BTreeSet::new(),
+        },
+    );
+    Ok(())
+}
+
+/// Removes every lazy range overlapping `base..base+len` and returns the
+/// reservation charges that the caller must release. Also removes the VEH when
+/// no watches or lazy ranges remain.
+pub(crate) fn unregister_lazy_commit_ranges(base: usize, len: usize) -> Vec<usize> {
+    let Some(registry) = REGISTRY.get() else {
+        return Vec::new();
+    };
+    let mut veh_to_remove = 0usize;
+    let removed = {
+        let mut guard = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys: Vec<usize> = guard
+            .lazy
+            .values()
+            .filter(|range| range.overlaps(base, len))
+            .map(|range| range.base)
+            .collect();
+        let mut charged = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(range) = guard.lazy.remove(&key) {
+                if range.charged_bytes > 0 {
+                    charged.push(range.charged_bytes);
+                }
+            }
+        }
+        if guard.entries.is_empty() && guard.lazy.is_empty() && guard.veh_handle != 0 {
+            veh_to_remove = guard.veh_handle;
+            guard.veh_handle = 0;
+        }
+        charged
+    };
+    remove_veh(veh_to_remove);
+    removed
+}
+
+/// Returns whether `addr` lies inside a registered lazy range.
+pub(crate) fn is_lazy_commit_range(addr: usize) -> bool {
+    let Some(registry) = REGISTRY.get() else {
+        return false;
+    };
+    let guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.lazy.values().any(|range| range.contains(addr))
+}
+
+/// Commits every still-reserved page covering `addr..addr+len` inside
+/// registered lazy ranges. Returns `false` when watchdog admission denies the
+/// commit or `VirtualAlloc` fails. Used before a GPU resource is created over
+/// lazily mapped title memory, because GPU page faults cannot be caught by the
+/// CPU vectored exception handler.
+pub(crate) fn ensure_lazy_commit_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let overlaps: Vec<(usize, usize, usize)> = {
+        let Some(registry) = REGISTRY.get() else {
+            return true;
+        };
+        let guard = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .lazy
+            .values()
+            .filter(|range| range.overlaps(addr, len))
+            .map(|range| (range.base, range.len, range.page_size))
+            .collect()
+    };
+    for (base, range_len, page_size) in overlaps {
+        let Some(range_end) = base.checked_add(range_len) else {
+            return false;
+        };
+        let start = addr.max(base);
+        let end_in_range = end.min(range_end);
+        if start >= end_in_range {
+            continue;
+        }
+        let page_start = base + ((start - base) / page_size) * page_size;
+        let end_offset = end_in_range - base;
+        let page_end = (base + end_offset.div_ceil(page_size) * page_size).min(range_end);
+        let mut cur = page_start;
+        while cur < page_end {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries the current process address space at `cur` into an
+            // owned, correctly sized structure; `cur` is only a lookup key.
+            let queried = unsafe {
+                VirtualQuery(
+                    cur as *const core::ffi::c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if queried != 0 && (info.State & MEM_COMMIT) != 0 {
+                let advance = info.RegionSize.max(page_size);
+                let Some(next) = cur.checked_add(advance) else {
+                    return false;
+                };
+                cur = next.min(page_end);
+                continue;
+            }
+            let span_end = if queried != 0 && info.RegionSize > 0 {
+                cur.saturating_add(info.RegionSize).min(page_end)
+            } else {
+                cur.saturating_add(page_size).min(page_end)
+            };
+            let commit_len = span_end.saturating_sub(cur);
+            if commit_len == 0 {
+                return false;
+            }
+            if !admit_global_allocation_with_kind(commit_len, "lazy_commit_gpu", 0) {
+                return false;
+            }
+            // SAFETY: `cur..cur+commit_len` lies inside a registered committed-on-
+            // demand reservation owned by this process; committing it read-write
+            // makes it accessible to the CPU and GPU.
+            let committed = unsafe {
+                VirtualAlloc(
+                    cur as *const core::ffi::c_void,
+                    commit_len,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if committed.is_null() {
+                let mut after = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: same query contract as above.
+                let again = unsafe {
+                    VirtualQuery(
+                        cur as *const core::ffi::c_void,
+                        &mut after,
+                        size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if again == 0 || (after.State & MEM_COMMIT) == 0 {
+                    return false;
+                }
+            }
+            cur = span_end;
+        }
+    }
+    true
+}
+
+/// Ensures `addr..addr+len` is committed and writable by the CPU before a host
+/// stub writes into title-provided memory (for example a DStorage destination).
+/// Commits registered lazy pages and still-reserved pages with watchdog
+/// admission, and upgrades read-only protections when necessary. Returns
+/// `false` for free or non-committable ranges instead of faulting.
+pub(crate) fn ensure_committed_writable(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    if !ensure_lazy_commit_range(addr, len) {
+        return false;
+    }
+    let page_mask = PAGE_4K - 1;
+    let mut cur = addr & !page_mask;
+    while cur < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries the current process address space at `cur` into an
+        // owned, correctly sized structure; `cur` is only a lookup key.
+        let queried = unsafe {
+            VirtualQuery(
+                cur as *const core::ffi::c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            return false;
+        }
+        let region_size = info.RegionSize.max(PAGE_4K);
+        let region_end = cur.saturating_add(region_size);
+        if (info.State & MEM_COMMIT) == 0 {
+            if (info.State & MEM_RESERVE) == 0 {
+                return false;
+            }
+            let commit_end = end.min(region_end);
+            let commit_len = commit_end.saturating_sub(cur);
+            if commit_len == 0 {
+                return false;
+            }
+            if !admit_global_allocation_with_kind(commit_len, "stub_destination_commit", 0) {
+                return false;
+            }
+            // SAFETY: `cur..cur+commit_len` lies inside a live reservation owned
+            // by the process; committing it read-write makes it CPU-writable.
+            let committed = unsafe {
+                VirtualAlloc(
+                    cur as *const core::ffi::c_void,
+                    commit_len,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if committed.is_null() {
+                return false;
+            }
+        } else {
+            let writable = matches!(
+                info.Protect & 0xff,
+                PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            );
+            if !writable {
+                let protect_end = end.min(region_end);
+                let protect_len = protect_end.saturating_sub(cur);
+                if protect_len == 0 {
+                    return false;
+                }
+                let mut old: PAGE_PROTECTION_FLAGS = 0;
+                // SAFETY: the range is committed; restoring read-write allows
+                // the host stub to write into title-provided storage.
+                let changed = unsafe {
+                    VirtualProtect(
+                        cur as *const core::ffi::c_void,
+                        protect_len,
+                        PAGE_READWRITE,
+                        &mut old,
+                    )
+                };
+                if changed == 0 {
+                    return false;
+                }
+            }
+        }
+        let Some(next) = cur.checked_add(region_size) else {
+            return false;
+        };
+        cur = next;
+    }
+    true
+}
+
+/// Number of registered lazy ranges (tests and diagnostics).
+#[cfg(test)]
+pub(crate) fn lazy_commit_range_count() -> usize {
+    let Some(registry) = REGISTRY.get() else {
+        return 0;
+    };
+    let guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.lazy.len()
+}
 
 /// A range of physical-page view memory guarded by `PAGE_READONLY` plus a
 /// process-wide vectored exception handler that records the first write to
@@ -750,21 +1271,7 @@ impl ReadOnlyWatch {
         let mut guard = registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.veh_handle == 0 {
-            // SAFETY: installs our `extern "system"` handler as the first
-            // vectored handler; the returned opaque handle is kept until the
-            // registry becomes empty.
-            let handle = unsafe {
-                add_vectored_exception_handler(1, Some(vectored_exception_handler))
-            };
-            if handle.is_null() {
-                return Err(MemoryError::Win32 {
-                    call: "AddVectoredExceptionHandler",
-                    code: last_error(),
-                });
-            }
-            guard.veh_handle = handle as usize;
-        }
+        ensure_veh_locked(&mut guard)?;
         let id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
         guard.entries.insert(
             id,
@@ -862,7 +1369,7 @@ impl Drop for ReadOnlyWatch {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.entries.remove(&self.id);
-            if guard.entries.is_empty() && guard.veh_handle != 0 {
+            if guard.entries.is_empty() && guard.lazy.is_empty() && guard.veh_handle != 0 {
                 veh_to_remove = guard.veh_handle;
                 guard.veh_handle = 0;
             }
@@ -882,13 +1389,7 @@ impl Drop for ReadOnlyWatch {
             )
         };
 
-        if veh_to_remove != 0 {
-            // SAFETY: `veh_to_remove` is the non-null handle returned by
-            // AddVectoredExceptionHandler and has not been removed yet.
-            unsafe {
-                RemoveVectoredExceptionHandler(veh_to_remove as *const core::ffi::c_void);
-            }
-        }
+        remove_veh(veh_to_remove);
     }
 }
 
@@ -923,16 +1424,20 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    let access_type = record.ExceptionInformation[0];
     let fault_addr = record.ExceptionInformation[1];
 
     let Some(registry) = REGISTRY.get() else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
-    let mut guard = match registry.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(TryLockError::WouldBlock) => return EXCEPTION_CONTINUE_SEARCH,
-    };
+    // Block until the registry is free instead of dropping the fault: another
+    // thread holding the lock (registering/unregistering lazy ranges or another
+    // watch) is only doing bookkeeping and releases it without touching the
+    // faulting page. Returning CONTINUE_SEARCH here would turn a guarded page
+    // fault into an unhandled access violation.
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let mut found = None;
     for entry in guard.entries.values_mut() {
@@ -946,7 +1451,83 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
             break;
         }
     }
+    let mut lazy_hit: Option<(usize, usize, usize, u64)> = None;
+    let mut lazy_denied = false;
+    if found.is_none() {
+        for range in guard.lazy.values() {
+            if !range.contains(fault_addr) {
+                continue;
+            }
+            if let Some(page_index) = range.page_index(fault_addr) {
+                if range.denied_pages.contains(&page_index) {
+                    lazy_denied = true;
+                } else if access_type == 0 || access_type == 1 {
+                    lazy_hit = Some((range.base, range.len, range.page_size, page_index));
+                }
+            }
+            break;
+        }
+    }
     drop(guard);
+
+    if lazy_denied {
+        // A previous commit admission aborted for this page; fail closed
+        // without retrying admission or logging in a loop.
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if let Some((base, len, page_size, page_index)) = lazy_hit {
+        let Some(page_offset) = (page_index as usize).checked_mul(page_size) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        if page_offset >= len {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let commit_len = page_size.min(len - page_offset);
+        // Explicit commit admission outside the registry lock. On AbortClean the
+        // helper logs the `memory_watchdog_abort` boundary with this site and we
+        // fail closed with EXCEPTION_CONTINUE_SEARCH instead of committing.
+        if !admit_global_allocation_with_kind(commit_len, "veh_lazy_commit", 0) {
+            let mark_denied = |guard: &mut Registry| {
+                if let Some(range) = guard.lazy.get_mut(&base) {
+                    if let Some(index) = range.page_index(fault_addr) {
+                        range.denied_pages.insert(index);
+                    }
+                }
+            };
+            let mut guard = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mark_denied(&mut guard);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let page_address = base.wrapping_add(page_offset);
+        let commit_ptr = page_address as *const core::ffi::c_void;
+        // SAFETY: the page lies inside a reserved lazy range registered for
+        // this process; committing it read-write lets the faulting instruction
+        // retry. The call runs without holding the registry mutex.
+        let committed = unsafe {
+            VirtualAlloc(commit_ptr, commit_len, MEM_COMMIT, PAGE_READWRITE)
+        };
+        if !committed.is_null() {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Concurrent handler on another thread may have committed the page
+        // first; treat an already-committed page as success.
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries the current process address space at the page
+        // address into an owned, correctly sized structure.
+        let queried = unsafe {
+            VirtualQuery(
+                commit_ptr,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried != 0 && (info.State & MEM_COMMIT) != 0 {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
 
     let Some((base, len, page_size, page)) = found else {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -1068,12 +1649,16 @@ mod tests {
 
     #[test]
     fn global_reservation_accepts_two_24gib_and_releases() {
+        let _guard = crate::hle::test_support::lock_globals();
         let twenty_four_gib = 24usize * 1024 * 1024 * 1024;
         {
             let mut watchdog = global_watchdog()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             watchdog.release_reservation(u64::MAX);
+            watchdog.trim_requests = 0;
+            watchdog.abort_count = 0;
+            watchdog.allocations_seen = 0;
             assert_eq!(watchdog.reserved_mb(), 0);
         }
 
@@ -1302,5 +1887,97 @@ mod tests {
         assert_eq!(tracker.page_size(), PAGE_64K);
         let mut tracker = tracker;
         assert_eq!(tracker.record_fault(0x2000_0000 + PAGE_64K), Some(1));
+    }
+
+    #[test]
+    fn watchdog_test_override_denies_then_allows_again() {
+        let _guard = crate::hle::test_support::lock_globals();
+        {
+            let _deny = deny_global_watchdog_for_test();
+            assert_eq!(
+                check_global_allocation(PAGE_4K, None),
+                MemoryDecision::AbortClean
+            );
+            assert_eq!(
+                check_global_reservation(PAGE_4K),
+                MemoryDecision::AbortClean
+            );
+        }
+        {
+            let _allow = override_global_watchdog_for_test(0, 1024 * 1024, 1024 * 1024);
+            assert_eq!(check_global_allocation(PAGE_4K, None), MemoryDecision::Ok);
+            assert_eq!(check_global_reservation(PAGE_4K), MemoryDecision::Ok);
+            release_global_reservation(PAGE_4K);
+        }
+    }
+
+    #[test]
+    fn ensure_committed_writable_commits_reserved_pages() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _allow = override_global_watchdog_for_test(0, 64 * 1024, 64 * 1024);
+        let len = PAGE_64K;
+        // SAFETY: reserves a fresh page range owned by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        assert!(!ensure_committed_writable(0, 8));
+        assert!(!ensure_committed_writable(base as usize, 0));
+        // SAFETY: the reserved range is live and owned by this test.
+        assert!(ensure_committed_writable(base as usize + 16, len - 32));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries the live committed page.
+        let queried = unsafe {
+            VirtualQuery(
+                base as *const core::ffi::c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_eq!(queried, size_of::<MEMORY_BASIC_INFORMATION>());
+        assert_eq!(info.State & MEM_COMMIT, MEM_COMMIT);
+        assert_eq!(info.Protect, PAGE_READWRITE);
+        // SAFETY: the helper committed the page read-write.
+        unsafe { base.cast::<u8>().add(16).write_volatile(0x5b) };
+        // SAFETY: same live committed byte.
+        assert_eq!(unsafe { base.cast::<u8>().add(16).read_volatile() }, 0x5b);
+        // SAFETY: frees the test-owned reservation.
+        assert_eq!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 1);
+    }
+
+    #[test]
+    fn ensure_lazy_commit_range_commits_only_the_requested_pages() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _allow = override_global_watchdog_for_test(0, 64 * 1024, 64 * 1024);
+        let len = 2 * PAGE_64K;
+        // SAFETY: reserves a fresh two-page range owned by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        register_lazy_commit_range(base as usize, len, PAGE_64K, len).expect("lazy range");
+        // SAFETY: `base` is a live reserved lazy range registered above.
+        assert!(ensure_lazy_commit_range(base as usize + PAGE_64K, PAGE_64K));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries the live first page of the reserved range.
+        let first = unsafe {
+            VirtualQuery(
+                base as *const core::ffi::c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_eq!(first, size_of::<MEMORY_BASIC_INFORMATION>());
+        assert_eq!(info.State & MEM_COMMIT, 0);
+        // SAFETY: queries the live second page of the reserved range.
+        let second = unsafe {
+            VirtualQuery(
+                (base as usize + PAGE_64K) as *const core::ffi::c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_eq!(second, size_of::<MEMORY_BASIC_INFORMATION>());
+        assert_eq!(info.State & MEM_COMMIT, MEM_COMMIT);
+        assert_eq!(unregister_lazy_commit_ranges(base as usize, len), vec![len]);
+        // SAFETY: releases the test-owned reservation after unregistering it.
+        assert_eq!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 1);
+        assert!(!is_lazy_commit_range(base as usize));
     }
 }
