@@ -1,7 +1,7 @@
 # HANDOFF
 
 - **Última sesión:** 2026-12-25 | Harness: OpenCode | Modelo: `deepseek-v4.1-flash` (Auditoría independiente del árbol Hito 4B follow-up; correcciones VEH/tests/SAFETY y commit atómico firmado, sin push)
-- **Rama y base:** `feat/hito4b-dispatchmesh-uma-3d` sobre `main`; **HEAD:** `HASH_PENDING` (base `9efc739`); árbol limpio; `refs/` sin tocar; **sin push**.
+- **Rama y base:** `feat/hito4b-dispatchmesh-uma-3d` sobre `main`; **HEAD:** `867b3a0` (base `9efc739`); árbol limpio; `refs/` sin tocar; **sin push**.
 - **Objetivo activo:** Hito 4B — primer frame 3D / `DispatchMesh` real en Vega 8 Tier-0/no-DXR. El título ya supera la precompilación inicial y crea PSOs graphics/mesh, pero aún no hay `DispatchMesh` ni frame no-negro.
 - **Chequeo `mesh-hybrid`:** `scripts/check-mesh-sync.ps1` = **SYNCED** en ambos: `mesh-hybrid-rs` `v0.10.11` @ `2ddbe9f` (`refs/` y local; incluye `v0.10.10`); `mesh-hybrid` `v0.10.7` @ `ab75d3e`.
 - **ABI / versiones:** ABI 11 / MHMI v1 / MHPL v1 / `pso_cache` v2; `TRANSLATOR_VERSION=atole-shader-v0.9.2+miss1+wave32cap1`; Agility `1.620.2`; pagefile ~7,1 GiB (recomendado 24 GiB).
@@ -48,4 +48,4 @@
 | 2026-12-25 | Hito 4C OpenCode `deepseek-v4.1-flash` | `59e9a2f` | Shadows de memoria de título, replay de vistas colocadas, fallback RT-miss; frames 1–4 negros; tests/clippy/build/smoke PASS; commit atómico, sin push. |
 | 2026-12-25 | Hito 4C follow-up OpenCode `deepseek-v4.1-flash` | sin commit (base `9efc739`) | Ventana root SRV con presupuesto LRU, shadows de texturas colocadas, fallback `MASK_ELSEWHERE`; tests 870/0/9, Pasada A/B; frames negros; sin commit ni push. |
 | 2026-12-25 | Hito 4B follow-up OpenCode `deepseek-v4.1-flash` | sin commit (base `9efc739`) | Caché de shaders append-only, lazy/eager XMem, `is_valid_pc_cpu_handle`, root signature por visibilidad, remapeo de formatos PSO/recursos, fallback SVG_Barycentrics, pulso watchdog título; 0 PSO fallidos de barycentrics; bloqueo actual RTV 67 + retirada `0x887a0001`; tests 944/0/9, clippy/build/smoke PASS; sin commit ni push. |
-| 2026-12-25 | Auditoría independiente Hito 4B follow-up OpenCode `deepseek-v4.1-flash` | `HASH_PENDING` | Verificación PASS (tests 944/0/9, clippy, smoke, sync `v0.10.11`/`v0.10.7`); corregidas carrera VEH `try_lock`, tests paralelos de tracked-release y comentarios SAFETY; commit atómico firmado, sin push. |
+| 2026-12-25 | Auditoría independiente Hito 4B follow-up OpenCode `deepseek-v4.1-flash` | `867b3a0` | Verificación PASS (tests 944/0/9, clippy, smoke, sync `v0.10.11`/`v0.10.7`); corregidas carrera VEH `try_lock`, tests paralelos de tracked-release y comentarios SAFETY; commit atómico firmado, sin push. |
