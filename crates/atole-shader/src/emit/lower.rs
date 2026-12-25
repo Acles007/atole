@@ -21593,7 +21593,14 @@ mod s_buffer_load_tests {
 
         #[test]
         fn mask_elsewhere_policy() {
-            super::super::TEST_HOST_WAVE32.set(Some(false));
+            struct RestoreHostWave(Option<bool>);
+            impl Drop for RestoreHostWave {
+                fn drop(&mut self) {
+                    super::super::TEST_HOST_WAVE32.set(self.0);
+                }
+            }
+            let _restore =
+                RestoreHostWave(super::super::TEST_HOST_WAVE32.replace(Some(false)));
             if let Ok(mode) = std::env::var(CHILD) {
                 match mode.as_str() {
                     "miss" => {

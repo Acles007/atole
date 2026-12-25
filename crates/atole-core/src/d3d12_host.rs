@@ -5185,7 +5185,7 @@ unsafe fn pc_set_root_32bit_constants(
     }
 }
 
-fn pc_format(format: u32) -> u32 {
+pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
         119 => 46,
@@ -7003,6 +7003,8 @@ unsafe fn create_placed_view_descriptor(
     desc_words: &[u32; 10],
     dest_cpu: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
+    record_dsv_dimensions(dest_cpu, None);
     let aligned = AlignedViewDescWords(*desc_words);
     if unordered {
         // SAFETY: original_vtable[19] is the real CreateUnorderedAccessView.
@@ -7688,9 +7690,22 @@ fn pulse_title_progress() {
     let Some(base) = crate::hle::runtime::main_image() else {
         return;
     };
-    let flag = base.wrapping_add(TITLE_WATCHDOG_PULSE_RVA);
-    // SAFETY: `main_image()` is only set while the title image is mapped for
-    // the process lifetime, and the pulse byte lives in its writable .data.
+    let Some(flag) = base.checked_add(TITLE_WATCHDOG_PULSE_RVA) else {
+        return;
+    };
+    let image_end = crate::hle::events::image_end_from_headers(base);
+    if image_end == 0 || flag >= image_end || !writable_range(flag as u64, 1) {
+        static SKIPPED: AtomicBool = AtomicBool::new(false);
+        if !SKIPPED.swap(true, Ordering::Relaxed) {
+            logging::warn(format_args!(
+                "stage=title_progress_pulse_skipped reason=image_bounds rva=0x{TITLE_WATCHDOG_PULSE_RVA:x} base=0x{base:x} end=0x{image_end:x}"
+            ));
+        }
+        return;
+    }
+    // SAFETY: `flag` was checked inside the mapped title image's PE
+    // `SizeOfImage` range and `writable_range` verified the page is committed
+    // and writable for this process.
     unsafe { std::ptr::write_volatile(flag as *mut u8, 1) };
 }
 
@@ -8722,7 +8737,17 @@ unsafe fn pipeline_stream_impl(
                 items.len()
             ));
             for (idx, it) in items.iter().enumerate() {
-                // SAFETY: `it.ptr..it.ptr+it.size` is inside the caller's stream.
+                if it.ptr.is_null()
+                    || it.size == 0
+                    || !readable_range(it.ptr as u64, it.size)
+                {
+                    logging::warn(format_args!(
+                        "stage=pso_stream_item idx={idx} typ={} size={} skipped=unreadable",
+                        it.typ, it.size
+                    ));
+                    continue;
+                }
+                // SAFETY: readable_range validated `it.ptr..it.ptr+it.size`.
                 let raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) };
                 let max_words = if it.size <= 64 { 32 } else { 8 };
                 let words: Vec<String> = raw
@@ -8740,27 +8765,68 @@ unsafe fn pipeline_stream_impl(
                 ));
                 if it.typ == 12 && it.size >= 24 {
                     // Console input layout payload is at +8: pointer + count.
+                    // SAFETY: `it.size >= 24` and the item range was validated
+                    // readable above.
                     let layout = unsafe { it.ptr.add(8) };
-                    let elements = unsafe { (layout as *const usize).read_unaligned() } as *const u8;
+                    // SAFETY: layout payload covers pointer at +0 and count at
+                    // +8 within the validated stream item.
+                    let elements =
+                        unsafe { (layout as *const usize).read_unaligned() } as *const u8;
+                    // SAFETY: same validated layout payload.
                     let count = unsafe { (layout.add(8) as *const u32).read_unaligned() };
                     for el in 0..count.min(8) {
-                        let raw_el = unsafe { elements.add(el as usize * 32) };
-                        let sem_ptr = unsafe { (raw_el as *const usize).read_unaligned() } as *const u8;
+                        let Some(el_addr) = (elements as usize).checked_add(el as usize * 32)
+                        else {
+                            continue;
+                        };
+                        if elements.is_null()
+                            || !readable_range(el_addr as u64, 32usize)
+                        {
+                            logging::warn(format_args!(
+                                "stage=pso_stream_input idx={el} skipped=unreadable"
+                            ));
+                            continue;
+                        }
+                        // SAFETY: readable_range validated 32 bytes at raw_el.
+                        let raw_el = el_addr as *const u8;
+                        // SAFETY: raw_el has 32 validated bytes; first word is
+                        // the semantic-name pointer.
+                        let sem_ptr =
+                            unsafe { (raw_el as *const usize).read_unaligned() } as *const u8;
                         let semantic = if sem_ptr.is_null() {
                             String::new()
                         } else {
                             let mut len = 0usize;
-                            while len < 64 && unsafe { *sem_ptr.add(len) } != 0 {
+                            while len < 64 {
+                                let Some(byte_addr) = (sem_ptr as usize).checked_add(len) else {
+                                    break;
+                                };
+                                if !readable_range(byte_addr as u64, 1) {
+                                    break;
+                                }
+                                // SAFETY: readable_range validated this byte.
+                                if unsafe { *(byte_addr as *const u8) } == 0 {
+                                    break;
+                                }
                                 len += 1;
                             }
-                            let bytes = unsafe { std::slice::from_raw_parts(sem_ptr, len) };
-                            String::from_utf8_lossy(bytes).into_owned()
+                            if len == 0 {
+                                String::new()
+                            } else {
+                                // SAFETY: every byte in `sem_ptr..sem_ptr+len`
+                                // was validated readable above.
+                                let bytes =
+                                    unsafe { std::slice::from_raw_parts(sem_ptr, len) };
+                                String::from_utf8_lossy(bytes).into_owned()
+                            }
                         };
-                        let fields = unsafe { raw_el.add(8) as *const u32 };
-                        let field = |i: usize| unsafe { fields.add(i).read_unaligned() };
+                        // SAFETY: raw_el has 32 validated bytes; the six u32
+                        // semantic fields lie at +8..+32.
+                        let fields =
+                            unsafe { (raw_el.add(8) as *const [u32; 6]).read_unaligned() };
                         logging::warn(format_args!(
                             "stage=pso_stream_input idx={el} sem=\"{semantic}\" sem_index={} format={} slot={} offset={} class={} step={}",
-                            field(0), field(1), field(2), field(3), field(4), field(5)
+                            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]
                         ));
                     }
                 }
@@ -9552,8 +9618,22 @@ unsafe extern "system" fn hook_console_create_at_address(
     sanitize_resource_desc(&mut d);
     // SAFETY: `this` is the live hooked host device for this call and `d` is
     // a valid local resource description.
-    let lazy_commit_bytes = unsafe { resource_allocation_info(this, &d) }
-        .map_or(d.width as usize, |info| info.size_in_bytes as usize);
+    let lazy_commit_bytes =
+        match unsafe { resource_allocation_info(this, &d) } {
+            Some(info) => info.size_in_bytes as usize,
+            None if d.dimension
+                == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER =>
+            {
+                d.width as usize
+            }
+            None => {
+                logging::warn(format_args!(
+                    "stage=console_at_address_allocation_info_failed address=0x{address:x} dim={} width={}",
+                    d.dimension, d.width
+                ));
+                return windows_sys::Win32::Foundation::E_OUTOFMEMORY;
+            }
+        };
     if !crate::memory::ensure_lazy_commit_range(address as usize, lazy_commit_bytes) {
         logging::warn(format_args!(
             "stage=console_at_address_lazy_commit_failed address=0x{address:x} bytes={lazy_commit_bytes}"
@@ -9652,12 +9732,26 @@ unsafe extern "system" fn hook_console_create_at_address(
             // SAFETY: created is the live CPU-visible UMA texture.
             unsafe { wrap_mapped_texture(created, &final_desc) };
         }
-        // SAFETY: `out` is the caller's writable out pointer.
-        unsafe { *out = created };
         // SAFETY: `created` is the live resource just created by this device
         // and `final_desc` is a readable local description.
-        let backing_size = unsafe { resource_allocation_info(this, &final_desc) }
-            .map_or(final_desc.width, |info| info.size_in_bytes);
+        let backing_size = match unsafe { resource_allocation_info(this, &final_desc) } {
+            Some(info) => info.size_in_bytes,
+            None if final_desc.dimension
+                == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER =>
+            {
+                final_desc.width
+            }
+            None => {
+                logging::warn(format_args!(
+                    "stage=console_at_address_backing_info_failed address=0x{address:x} dim={} width={}",
+                    final_desc.dimension, final_desc.width
+                ));
+                release_com_resource(created);
+                return windows_sys::Win32::Foundation::E_OUTOFMEMORY;
+            }
+        };
+        // SAFETY: `out` is the caller's writable out pointer.
+        unsafe { *out = created };
         // SAFETY: `created` is a live resource; the registry takes its own
         // owning COM reference.
         crate::mh_bridge::register_title_va_backing(
@@ -10541,7 +10635,7 @@ unsafe extern "system" fn hook_create_descriptor_heap(
     hr
 }
 
-fn readable_range(addr: u64, len: usize) -> bool {
+pub(crate) fn readable_range(addr: u64, len: usize) -> bool {
     if addr == 0 || len == 0 {
         return false;
     }
@@ -10552,6 +10646,9 @@ fn readable_range(addr: u64, len: usize) -> bool {
     let Some(end) = (addr as usize).checked_add(len) else {
         return false;
     };
+    if !crate::memory::ensure_lazy_commit_range(addr as usize, len) {
+        return false;
+    }
     let mut cursor = addr as usize;
     while cursor < end {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -10593,6 +10690,9 @@ fn writable_range(addr: u64, len: usize) -> bool {
     let Some(end) = (addr as usize).checked_add(len) else {
         return false;
     };
+    if !crate::memory::ensure_lazy_commit_range(addr as usize, len) {
+        return false;
+    }
     let mut cursor = addr as usize;
     while cursor < end {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -10804,13 +10904,32 @@ fn record_for_table_entry(heap: GpuHandleTranslation, entry: u32) -> Option<Host
         .copied()
 }
 
+/// Queries the live device's descriptor increment for `heap_type` (the value
+/// is runtime/heap-dependent: 32/16/232 normally, 152 under the debug layer),
+/// falling back to the legacy 16/32 only when the runtime cannot report it.
+fn descriptor_increment(host: &HostState, device: *mut c_void, heap_type: u32) -> u64 {
+    let get_inc: unsafe extern "system" fn(*mut c_void, u32) -> u32 =
+        unsafe { std::mem::transmute(host.original_vtable[SLOT_GET_DESCRIPTOR_INCREMENT_SIZE]) };
+    // SAFETY: `device` is the live hooked PC device and slot 15 is
+    // ID3D12Device::GetDescriptorHandleIncrementSize.
+    let increment = unsafe { get_inc(device, heap_type) };
+    if increment == 0 {
+        if heap_type == 1 {
+            16
+        } else {
+            32
+        }
+    } else {
+        u64::from(increment)
+    }
+}
+
 /// Mirrors record headers/registry entries after a title `CopyDescriptors*`
 /// call between slots of `src_start`/`dest_start` (title-space or PC handles).
-fn propagate_records(src_start: u64, dest_start: u64, count: u32, heap_type: u32) {
-    if count == 0 || src_start == 0 || dest_start == 0 {
+fn propagate_records(src_start: u64, dest_start: u64, count: u32, step: u64) {
+    if count == 0 || src_start == 0 || dest_start == 0 || step == 0 {
         return;
     }
-    let step = if heap_type == 1 { 16u64 } else { 32u64 };
     let src_pc = crate::console_heap::translate_cpu_handle(src_start);
     let dest_pc = crate::console_heap::translate_cpu_handle(dest_start);
     let limit = count.min(4096);
@@ -11036,6 +11155,7 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     };
     let original: unsafe extern "system" fn(*mut c_void, *const c_void, u64) =
         unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_CONSTANT_BUFFER_VIEW]) };
+    record_dsv_dimensions(translate_descriptor(dest), None);
     let mut local = [0u32; 4];
     if !desc.is_null() {
         // SAFETY: non-null descriptor pointer passed by the caller.
@@ -11129,6 +11249,34 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
 #[repr(C, align(8))]
 struct AlignedViewDescWords([u32; 10]);
 
+/// 6-dword (24-byte) PC RTV/DSV description words.
+#[repr(C, align(8))]
+struct AlignedSmallViewDescWords([u32; 6]);
+
+/// Copies a readable 40-byte PC SRV/UAV view description (10 dwords) and
+/// remaps console-only format codes in its first word.
+fn remap_pc_view_desc(desc: *const c_void) -> Option<AlignedViewDescWords> {
+    if desc.is_null() {
+        return None;
+    }
+    // SAFETY: non-null SRV/UAV view description is readable for 40 bytes.
+    let mut words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
+    words[0] = pc_format(words[0]);
+    Some(AlignedViewDescWords(words))
+}
+
+/// Copies a readable 24-byte PC RTV/DSV view description (6 dwords) and remaps
+/// console-only format codes in its first word.
+fn remap_pc_small_view_desc(desc: *const c_void) -> Option<AlignedSmallViewDescWords> {
+    if desc.is_null() {
+        return None;
+    }
+    // SAFETY: non-null RTV/DSV view description is readable for 24 bytes.
+    let mut words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 6]) };
+    words[0] = pc_format(words[0]);
+    Some(AlignedSmallViewDescWords(words))
+}
+
 /// Raw buffer SRV (R32_TYPELESS, BUFFER, component mapping 0x1688, 1 raw
 /// element) for a null view slot.
 static NULL_SRV_DESC: AlignedViewDescWords =
@@ -11218,6 +11366,27 @@ fn record_dsv_dimensions(handle: u64, dims: Option<(u32, u32)>) {
     }
 }
 
+/// Forgets cached DSV dimensions for descriptor handles in a copy/create
+/// destination range (`base + k * step`, `0 <= k < count`).
+fn forget_dsv_dimensions_range(base: u64, count: u32, step: u64) {
+    if base == 0 || count == 0 || step == 0 {
+        return;
+    }
+    let mut map = dsv_dimensions_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(end) = count
+        .checked_sub(1)
+        .and_then(|last| u64::from(last).checked_mul(step))
+        .and_then(|offset| base.checked_add(offset))
+    else {
+        map.clear();
+        return;
+    };
+    let end = end.saturating_add(step);
+    map.retain(|&handle, _| handle < base || handle >= end);
+}
+
 /// True when the console caller passed a null/zero view description with a
 /// null resource (PC treats that as an illegal descriptor call).
 // SAFETY: `desc` is null or the caller's readable console view description;
@@ -11292,16 +11461,21 @@ unsafe fn buffer_view_record_aux(
 unsafe extern "system" fn hook_create_shader_resource_view(
     this: *mut c_void,
     mut resource: *mut c_void,
-    mut desc: *const c_void,
+    desc: *const c_void,
     dest: u64,
 ) {
     atole_mh::notify_descriptor_mutated();
+    let mapped_desc = remap_pc_view_desc(desc);
+    let mut desc = mapped_desc
+        .as_ref()
+        .map_or(desc, |mapped| mapped.0.as_ptr().cast::<c_void>());
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
     };
     let original: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) =
         unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_SHADER_RESOURCE_VIEW]) };
+    record_dsv_dimensions(translate_descriptor(dest), None);
     if !resource.is_null() && !desc.is_null() {
         // SAFETY: the caller passes a readable 40-byte PC SRV description.
         let words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
@@ -11359,10 +11533,14 @@ unsafe extern "system" fn hook_create_unordered_access_view(
     this: *mut c_void,
     mut resource: *mut c_void,
     mut counter: *mut c_void,
-    mut desc: *const c_void,
+    desc: *const c_void,
     dest: u64,
 ) {
     atole_mh::notify_descriptor_mutated();
+    let mapped_desc = remap_pc_view_desc(desc);
+    let mut desc = mapped_desc
+        .as_ref()
+        .map_or(desc, |mapped| mapped.0.as_ptr().cast::<c_void>());
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -11374,6 +11552,7 @@ unsafe extern "system" fn hook_create_unordered_access_view(
         *const c_void,
         u64,
     ) = unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_UNORDERED_ACCESS_VIEW]) };
+    record_dsv_dimensions(translate_descriptor(dest), None);
     if !resource.is_null() && !desc.is_null() {
         // SAFETY: the caller passes a readable 40-byte PC UAV description.
         let words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
@@ -11434,12 +11613,18 @@ unsafe extern "system" fn hook_create_render_target_view(
     desc: *const c_void,
     dest: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
+    let mapped_desc = remap_pc_small_view_desc(desc);
+    let desc = mapped_desc
+        .as_ref()
+        .map_or(desc, |mapped| mapped.0.as_ptr().cast::<c_void>());
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
     };
     let original: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) =
         unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_RENDER_TARGET_VIEW]) };
+    record_dsv_dimensions(translate_descriptor(dest), None);
     if trace_mesh_hooks() {
         logging::info(format_args!(
             "stage=trace_desc op=rtv this=0x{:x} resource=0x{:x} desc=0x{:x} dest=0x{dest:x}->0x{:x}",
@@ -11467,6 +11652,11 @@ unsafe extern "system" fn hook_create_depth_stencil_view(
     desc: *const c_void,
     dest: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
+    let mapped_desc = remap_pc_small_view_desc(desc);
+    let desc = mapped_desc
+        .as_ref()
+        .map_or(desc, |mapped| mapped.0.as_ptr().cast::<c_void>());
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
@@ -11509,12 +11699,14 @@ unsafe extern "system" fn hook_create_sampler(
     desc: *const c_void,
     dest: u64,
 ) {
+    atole_mh::notify_descriptor_mutated();
     let host = match host() {
         Ok(host) => host,
         Err(_) => return,
     };
     let original: unsafe extern "system" fn(*mut c_void, *const c_void, u64) =
         unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_SAMPLER]) };
+    record_dsv_dimensions(translate_descriptor(dest), None);
     if trace_mesh_hooks() {
         logging::info(format_args!(
             "stage=trace_desc op=sampler this=0x{:x} dest=0x{dest:x}->0x{:x}",
@@ -11574,6 +11766,21 @@ unsafe extern "system" fn hook_copy_descriptors(
         .as_ref()
         .map_or(dest_starts, |v| v.as_ptr());
     let src_ptr = src.as_ref().map_or(src_starts, |v| v.as_ptr());
+    let step = descriptor_increment(host, this, heap_type);
+    if let Some(translated_dest) = dest.as_ref() {
+        for (index, &dest_handle) in translated_dest.iter().enumerate() {
+            let count = if dest_sizes.is_null() {
+                // D3D12 CopyDescriptors: a NULL sizes array means one
+                // descriptor per destination range.
+                1
+            } else {
+                // SAFETY: `index < num_dest_ranges` and dest_sizes is the
+                // caller's readable API array.
+                unsafe { *dest_sizes.add(index) }
+            };
+            forget_dsv_dimensions_range(dest_handle, count, step);
+        }
+    }
     if trace_mesh_hooks() {
         logging::info(format_args!(
             "stage=trace_desc op=copy num_dest={num_dest_ranges} num_src={num_src_ranges} dest0=0x{:x} src0=0x{:x}",
@@ -11595,23 +11802,36 @@ unsafe extern "system" fn hook_copy_descriptors(
         );
     }
     // Mirror the record headers/registry entries range by range (source ranges
-    // are consumed sequentially to fill destination ranges).
+    // are consumed sequentially to fill destination ranges). A NULL sizes
+    // array means one descriptor per range in both arrays.
     if !dest_starts.is_null()
         && !src_starts.is_null()
-        && !dest_sizes.is_null()
-        && !src_sizes.is_null()
         && num_dest_ranges > 0
         && num_src_ranges > 0
     {
-        let step = if heap_type == 1 { 16u64 } else { 32u64 };
+        let dest_size_at = |index: usize| -> u32 {
+            if dest_sizes.is_null() {
+                1
+            } else {
+                // SAFETY: `index < num_dest_ranges` and dest_sizes is readable.
+                unsafe { *dest_sizes.add(index) }
+            }
+        };
+        let src_size_at = |index: usize| -> u32 {
+            if src_sizes.is_null() {
+                1
+            } else {
+                // SAFETY: `index < num_src_ranges` and src_sizes is readable.
+                unsafe { *src_sizes.add(index) }
+            }
+        };
         let mut src_index = 0usize;
-        // SAFETY: checked non-null above and counts are the API arguments.
-        let mut src_left = unsafe { *src_sizes };
+        let mut src_left = src_size_at(0);
         let mut src_offset = 0u64;
         for dest_index in 0..num_dest_ranges as usize {
             // SAFETY: `dest_index` is within `num_dest_ranges` and checked non-null.
             let dest_start = unsafe { *dest_starts.add(dest_index) };
-            let mut dest_left = unsafe { *dest_sizes.add(dest_index) };
+            let mut dest_left = dest_size_at(dest_index);
             let mut dest_offset = 0u64;
             while dest_left > 0 && src_index < num_src_ranges as usize {
                 let take = dest_left.min(src_left);
@@ -11622,7 +11842,7 @@ unsafe extern "system" fn hook_copy_descriptors(
                     src_start.wrapping_add(src_offset.wrapping_mul(step)),
                     dest_start.wrapping_add(dest_offset.wrapping_mul(step)),
                     take,
-                    heap_type,
+                    step,
                 );
                 dest_left -= take;
                 dest_offset += u64::from(take);
@@ -11631,9 +11851,7 @@ unsafe extern "system" fn hook_copy_descriptors(
                 if src_left == 0 {
                     src_index += 1;
                     if src_index < num_src_ranges as usize {
-                        // SAFETY: `src_index < num_src_ranges` and
-                        // `src_sizes` was checked non-null above.
-                        src_left = unsafe { *src_sizes.add(src_index) };
+                        src_left = src_size_at(src_index);
                         src_offset = 0;
                     }
                 }
@@ -11673,7 +11891,9 @@ unsafe extern "system" fn hook_copy_descriptors_simple(
             heap_type,
         );
     }
-    propagate_records(src_start, dest_start, num_descriptors, heap_type);
+    let step = descriptor_increment(host, this, heap_type);
+    forget_dsv_dimensions_range(translate_descriptor(dest_start), num_descriptors, step);
+    propagate_records(src_start, dest_start, num_descriptors, step);
 }
 
 /// Console slot 76 `CreateCommittedResourceX` shares PC slot 27's ABI (the
@@ -14291,6 +14511,9 @@ mod tests {
         vtbl[8] = 0x8888;
         vtbl[9] = 0x9999;
         vtbl[12] = 0xC0C0;
+        // Leak the fake table: the tracked-release vtable cache is keyed by
+        // original vtable pointer for the process lifetime.
+        let vtbl = Box::leak(Box::new(vtbl));
         let mut fake = FakeTrackedResource {
             vtbl: vtbl.as_ptr(),
             marker: 0x1234,
@@ -14387,6 +14610,9 @@ mod tests {
         vtbl[1] = fake_title_va_add_ref as *const () as usize;
         vtbl[2] = fake_title_va_release as *const () as usize;
         vtbl[11] = fake_title_va_get_va as *const () as usize;
+        // Leak the fake table: the tracked-release vtable cache is keyed by
+        // original vtable pointer for the process lifetime.
+        let vtbl = Box::leak(Box::new(vtbl));
         let mut fake = FakeTrackedResource {
             vtbl: vtbl.as_ptr(),
             marker: 0x55,
@@ -14479,5 +14705,39 @@ mod tests {
         assert_eq!(dsv_dimensions(handle), None);
         assert_eq!(dsv_dimensions(0), None);
         assert_eq!(dsv_dimensions(0xDEAD_BEEF), None);
+
+        let first = 0xABCD_0000_2000u64;
+        let second = first + 32;
+        let third = first + 64;
+        record_dsv_dimensions(first, Some((640, 480)));
+        record_dsv_dimensions(second, Some((320, 240)));
+        record_dsv_dimensions(third, Some((160, 120)));
+        forget_dsv_dimensions_range(first, 2, 32);
+        assert_eq!(dsv_dimensions(first), None);
+        assert_eq!(dsv_dimensions(second), None);
+        assert_eq!(dsv_dimensions(third), Some((160, 120)));
+        record_dsv_dimensions(third, None);
+    }
+
+    #[test]
+    fn view_desc_format_remaps_console_codes() {
+        let mut words = [0u32; 10];
+        words[0] = 118;
+        words[1] = 1;
+        let raw = [words];
+        let mapped = remap_pc_view_desc(raw.as_ptr().cast::<c_void>()).expect("mapped");
+        assert_eq!(mapped.0[0], 45);
+        assert_eq!(mapped.0[1], 1);
+        assert!(remap_pc_view_desc(ptr::null()).is_none());
+
+        let mut small = [0u32; 6];
+        small[0] = 120;
+        small[1] = 4;
+        let raw_small = [small];
+        let mapped_small =
+            remap_pc_small_view_desc(raw_small.as_ptr().cast::<c_void>()).expect("mapped");
+        assert_eq!(mapped_small.0[0], 47);
+        assert_eq!(mapped_small.0[1], 4);
+        assert!(remap_pc_small_view_desc(ptr::null()).is_none());
     }
 }

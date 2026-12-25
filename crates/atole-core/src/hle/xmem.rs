@@ -824,10 +824,17 @@ pub extern "system" fn XMemMapPhysicalPages(
                 size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
+        let address_addr = address as usize;
+        let requested_end = address_addr.checked_add(bytes);
         if existing_written != 0
             && (existing.State & MEM_RESERVE) != 0
             && (existing.State & MEM_COMMIT) == 0
-            && existing.RegionSize >= bytes
+            && (existing.BaseAddress as usize) <= address_addr
+            && requested_end.is_some_and(|requested_end| {
+                (existing.BaseAddress as usize)
+                    .checked_add(existing.RegionSize)
+                    .is_some_and(|region_end| region_end >= requested_end)
+            })
         {
             (address as usize, false)
         } else {
@@ -917,9 +924,19 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             },
         );
         if mapped.is_null() {
+            // A run at/above the lazy threshold must stay lazy: decomposing it
+            // into per-page eager calls would bypass the reservation admission
+            // that just refused it.
+            if run
+                .checked_mul(PAGE)
+                .is_none_or(|bytes| bytes >= lazy_commit_min_bytes())
+            {
+                return 0;
+            }
             // Retry page by page in case a mixed placeholder region failed as
-            // one range.
+            // one small range.
             for k in 0..run {
+                // SAFETY: `i + k < n`; pages has n entries when non-null.
                 let one = XMemMapPhysicalPages(addrs[i + k], 1, unsafe { pages.add(i + k) });
                 if one.is_null() {
                     return 0;
@@ -1330,6 +1347,58 @@ mod tests {
         unsafe { ptr.cast::<u8>().add(PAGE).write_volatile(0x7c) };
         // SAFETY: same live committed range.
         assert_eq!(unsafe { ptr.cast::<u8>().add(PAGE).read_volatile() }, 0x7c);
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+    }
+
+    #[test]
+    fn map_physical_pages_scatter_large_run_does_not_fall_back_to_eager() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _threshold = set_lazy_commit_threshold_for_test(2 * PAGE);
+        let len = 2 * PAGE;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        assert!(is_tracked(ptr));
+        // SAFETY: `ptr` is a live two-page reservation owned by this test.
+        let second = unsafe { ptr.cast::<u8>().add(PAGE).cast::<c_void>() };
+        let addrs = [ptr, second];
+        let pages = [FRAMES_PER_PAGE, 2 * FRAMES_PER_PAGE];
+        // Reservation admission is denied while per-page allocations would
+        // have headroom; a large lazy run must not decompose into eager pages.
+        let _allow = crate::memory::override_global_watchdog_for_test(0, 1024 * 1024, 0);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addrs.as_ptr(), addrs.len(), pages.as_ptr()),
+            0
+        );
+        assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+        for addr in addrs {
+            let state = host_query(addr);
+            assert_eq!(state.State & MEM_RESERVE, MEM_RESERVE);
+            assert_eq!(state.State & MEM_COMMIT, 0);
+        }
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
+    }
+
+    #[test]
+    fn map_physical_pages_rejects_tail_beyond_existing_reservation() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _threshold = set_lazy_commit_threshold_for_test(0);
+        let len = 2 * PAGE;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        assert!(is_tracked(ptr));
+        // SAFETY: `ptr` is a live two-page reservation owned by this test.
+        let interior = unsafe { ptr.cast::<u8>().add(PAGE).cast::<c_void>() };
+        let pages = [FRAMES_PER_PAGE, 2 * FRAMES_PER_PAGE];
+        // Only one page remains after `interior`, so a two-page request must
+        // not reuse the containing reservation as if it had `RegionSize` bytes
+        // available at `interior`.
+        assert!(XMemMapPhysicalPages(interior, 2, pages.as_ptr()).is_null());
+        assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+        let state = host_query(ptr);
+        assert_eq!(state.State & MEM_RESERVE, MEM_RESERVE);
+        assert_eq!(state.State & MEM_COMMIT, 0);
         XMemFree(ptr, 0);
         assert!(!is_tracked(ptr));
     }

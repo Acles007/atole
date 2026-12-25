@@ -1066,19 +1066,28 @@ pub(crate) fn ensure_lazy_commit_range(addr: usize, len: usize) -> bool {
                     size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
+            // `RegionSize` is measured from `info.BaseAddress`, which can be
+            // below `cur` inside a multi-page region; adding it to `cur` would
+            // overshoot the real region end and could skip pages.
+            let region_end = if queried != 0 && info.RegionSize > 0 {
+                let base = info.BaseAddress as usize;
+                match base.checked_add(info.RegionSize) {
+                    Some(region_end) if region_end > cur => Some(region_end),
+                    _ => return false,
+                }
+            } else {
+                None
+            };
             if queried != 0 && (info.State & MEM_COMMIT) != 0 {
-                let advance = info.RegionSize.max(page_size);
-                let Some(next) = cur.checked_add(advance) else {
+                let Some(region_end) = region_end else {
                     return false;
                 };
-                cur = next.min(page_end);
+                cur = region_end.min(page_end);
                 continue;
             }
-            let span_end = if queried != 0 && info.RegionSize > 0 {
-                cur.saturating_add(info.RegionSize).min(page_end)
-            } else {
-                cur.saturating_add(page_size).min(page_end)
-            };
+            let span_end = region_end
+                .map(|region_end| region_end.min(page_end))
+                .unwrap_or_else(|| cur.saturating_add(page_size).min(page_end));
             let commit_len = span_end.saturating_sub(cur);
             if commit_len == 0 {
                 return false;
@@ -1110,6 +1119,18 @@ pub(crate) fn ensure_lazy_commit_range(addr: usize, len: usize) -> bool {
                 if again == 0 || (after.State & MEM_COMMIT) == 0 {
                     return false;
                 }
+                // A concurrent handler may have committed only the subrange
+                // containing `cur`; advance to that subregion's end and keep
+                // verifying/committing the rest instead of trusting `span_end`.
+                let after_base = after.BaseAddress as usize;
+                let Some(after_end) = after_base.checked_add(after.RegionSize) else {
+                    return false;
+                };
+                if after_end <= cur {
+                    return false;
+                }
+                cur = after_end.min(page_end);
+                continue;
             }
             cur = span_end;
         }
@@ -1148,8 +1169,14 @@ pub(crate) fn ensure_committed_writable(addr: usize, len: usize) -> bool {
         if queried == 0 {
             return false;
         }
-        let region_size = info.RegionSize.max(PAGE_4K);
-        let region_end = cur.saturating_add(region_size);
+        // `RegionSize` starts at `BaseAddress`, not at `cur`.
+        let base = info.BaseAddress as usize;
+        let Some(region_end) = base.checked_add(info.RegionSize) else {
+            return false;
+        };
+        if info.RegionSize == 0 || region_end <= cur {
+            return false;
+        }
         if (info.State & MEM_COMMIT) == 0 {
             if (info.State & MEM_RESERVE) == 0 {
                 return false;
@@ -1202,10 +1229,7 @@ pub(crate) fn ensure_committed_writable(addr: usize, len: usize) -> bool {
                 }
             }
         }
-        let Some(next) = cur.checked_add(region_size) else {
-            return false;
-        };
-        cur = next;
+        cur = region_end.min(end);
     }
     true
 }
@@ -1979,5 +2003,88 @@ mod tests {
         // SAFETY: releases the test-owned reservation after unregistering it.
         assert_eq!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 1);
         assert!(!is_lazy_commit_range(base as usize));
+    }
+
+    #[test]
+    fn ensure_lazy_commit_range_commits_tail_after_mid_region_start() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _allow = override_global_watchdog_for_test(0, 64 * 1024, 64 * 1024);
+        let len = 4 * PAGE_64K;
+        // SAFETY: reserves a fresh four-page range owned by this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!base.is_null());
+        register_lazy_commit_range(base as usize, len, PAGE_64K, len).expect("lazy range");
+        // Commit the first two pages as one contiguous region, then request
+        // pages 1..=3. Page 1 starts mid-region; pages 2 and 3 must still be
+        // committed instead of being skipped by a `cur + RegionSize` overshoot.
+        // SAFETY: `base` is the live registered lazy range above.
+        assert!(ensure_lazy_commit_range(base as usize, 2 * PAGE_64K));
+        // SAFETY: same live lazy range.
+        assert!(ensure_lazy_commit_range(
+            base as usize + PAGE_64K,
+            3 * PAGE_64K
+        ));
+        for index in 0..4 {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries the live test-owned range.
+            let queried = unsafe {
+                VirtualQuery(
+                    (base as usize + index * PAGE_64K) as *const core::ffi::c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert_eq!(queried, size_of::<MEMORY_BASIC_INFORMATION>());
+            assert_eq!(
+                info.State & MEM_COMMIT,
+                MEM_COMMIT,
+                "page {index} must be committed"
+            );
+        }
+        assert_eq!(unregister_lazy_commit_ranges(base as usize, len), vec![len]);
+        // SAFETY: releases the test-owned reservation.
+        assert_eq!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 1);
+    }
+
+    #[test]
+    fn ensure_committed_writable_commits_all_pages_from_mid_region() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let _allow = override_global_watchdog_for_test(0, 64 * 1024, 64 * 1024);
+        let len = 4 * PAGE_64K;
+        // SAFETY: reserves a fresh four-page range owned by this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!base.is_null());
+        // SAFETY: `base` is a live test-owned reservation.
+        assert!(ensure_committed_writable(base as usize, 2 * PAGE_64K));
+        // Starting mid-region must not skip page 2 when committing pages 1..=3.
+        // SAFETY: same live reservation.
+        assert!(ensure_committed_writable(
+            base as usize + PAGE_64K,
+            3 * PAGE_64K
+        ));
+        for index in 0..4 {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries the live test-owned range.
+            let queried = unsafe {
+                VirtualQuery(
+                    (base as usize + index * PAGE_64K) as *const core::ffi::c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert_eq!(queried, size_of::<MEMORY_BASIC_INFORMATION>());
+            assert_eq!(
+                info.State & MEM_COMMIT,
+                MEM_COMMIT,
+                "page {index} must be committed"
+            );
+            assert_eq!(info.Protect, PAGE_READWRITE);
+        }
+        // SAFETY: releases the test-owned reservation.
+        assert_eq!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 1);
     }
 }

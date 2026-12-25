@@ -95,7 +95,10 @@ records, reaching 16 MiB or 256 records (`COMPACT_JOURNAL_BYTES` /
 `COMPACT_JOURNAL_RECORDS`) compacts it during open by folding all entries into
 a single atomic rewrite of the main file and removing the journal; below those
 thresholds open leaves the journal in place to avoid startup cost.
-`invalidate_all` writes an empty valid main file and removes the journal.
+`invalidate_all` removes any journal before writing an empty valid main
+file, as do non-journal main-file rewrites, so a crash between the two steps
+can only drop journal-only cache entries and can never replay a stale journal
+over the new main file.
 
 Translator behavior change (Hito 4C): `descriptor_data` in
 `crates/atole-shader/src/emit/lower.rs` now zeroes the destination SGPRs for

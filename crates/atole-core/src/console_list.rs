@@ -1425,6 +1425,19 @@ unsafe extern "system" fn list_copy_buffer_region(
     });
 }
 
+/// Extracts `D3D12_TEXTURE_COPY_LOCATION::pResource` from a copy-location
+/// pointer, returning 0 (global invalidation) when it cannot be read.
+fn copy_location_resource(location: *const c_void) -> usize {
+    if location.is_null()
+        || !crate::d3d12_host::readable_range(location as u64, size_of::<usize>())
+    {
+        return 0;
+    }
+    // SAFETY: readable_range validated the leading pointer word; console and
+    // PC `D3D12_TEXTURE_COPY_LOCATION` both begin with `pResource`.
+    unsafe { (location as *const *mut c_void).read_unaligned() as usize }
+}
+
 unsafe extern "system" fn list_copy_texture_region(
     this: *mut ConsoleList,
     dst: *const c_void,
@@ -1448,7 +1461,7 @@ unsafe extern "system" fn list_copy_texture_region(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
-        atole_mh::notify_resource_mutated(dst as usize);
+        atole_mh::notify_resource_mutated(copy_location_resource(dst));
         let _ = pc_call!(
             pc,
             16,
@@ -1488,7 +1501,7 @@ unsafe extern "system" fn list_copy_texture_region_x(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
-        atole_mh::notify_resource_mutated(dst as usize);
+        atole_mh::notify_resource_mutated(copy_location_resource(dst));
         let _ = pc_call!(
             pc,
             16,
@@ -1604,6 +1617,7 @@ unsafe extern "system" fn list_resolve_subresource(
             return;
         }
         crate::mh_bridge::flush_pending_if_any(pc);
+        let format = crate::d3d12_host::pc_format(format);
         atole_mh::notify_resource_mutated(dst as usize);
         let _ = pc_call!(
             pc,

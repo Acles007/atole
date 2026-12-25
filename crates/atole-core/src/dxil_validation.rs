@@ -702,7 +702,7 @@ pub(crate) fn quiet_debug_layer(device: *mut c_void) {
         let vtbl = &*(*queue.as_ptr()).vtbl;
         let set_break: unsafe extern "system" fn(*mut c_void, u32, i32) =
             std::mem::transmute(vtbl.set_break_on_severity);
-        for severity in 1..=5u32 {
+        for severity in 0..=5u32 {
             set_break(queue.as_ptr().cast::<c_void>(), severity, 0);
         }
         let set_mute: unsafe extern "system" fn(*mut c_void, i32) =

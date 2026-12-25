@@ -7505,6 +7505,10 @@ pub unsafe fn handle_dispatch_mesh(
     if d.multi_queue_disabled.load(Ordering::Acquire) {
         return false;
     }
+    // Associate the CL with its device before any path can reserve upload
+    // slots or create TopologyCache state, so ExecuteCommandLists/cleanup can
+    // always seal or release them (including the Tier-0 direct path).
+    s.emu_device = d.key;
 
     let Ok(mut e) = pso_cell.lock() else {
         return false;
@@ -10497,6 +10501,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
     if d.multi_queue_disabled.load(Ordering::Acquire) {
         return false;
     }
+    s.emu_device = d.key;
     if !s.pending_dispatches.is_empty() {
         // SAFETY: `self_` is live and device locks are held; preserve strict order before ExecuteIndirect.
         unsafe { flush_pending_dispatches_locked(self_.cast::<ID3D12GraphicsCommandList>(), &mut s, &mut d, ops) };

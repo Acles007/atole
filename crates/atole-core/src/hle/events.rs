@@ -137,7 +137,7 @@ fn image_rva(value: usize, base: usize) -> usize {
 
 /// Leading PE32+ `SizeOfImage` end address, only when the mapped headers are
 /// readable (so an unmapped test base never faults during installation).
-fn image_end_from_headers(base: usize) -> usize {
+pub(crate) fn image_end_from_headers(base: usize) -> usize {
     if base == 0 {
         return 0;
     }

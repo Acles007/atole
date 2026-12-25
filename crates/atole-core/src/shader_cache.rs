@@ -524,9 +524,8 @@ impl ShaderCache {
 
         let previous = self.entries.insert(digest, entry);
         let persist_result = match serialize_file(&self.entries) {
-            Ok(bytes) => write_atomic(&self.path, &bytes).and_then(|()| {
-                remove_journal_if_exists(&journal_path_for(&self.path))
-            }),
+            Ok(bytes) => remove_journal_if_exists(&journal_path_for(&self.path))
+                .and_then(|()| write_atomic(&self.path, &bytes)),
             Err(err) => Err(err),
         };
         if let Err(err) = persist_result {
@@ -550,8 +549,11 @@ impl ShaderCache {
     pub fn invalidate_all(&mut self) -> Result<(), ShaderCacheError> {
         let empty = BTreeMap::new();
         let bytes = serialize_file(&empty)?;
-        write_atomic(&self.path, &bytes)?;
+        // Clear the journal before replacing the main file: a crash between
+        // the two must not leave an old journal that replays entries on top of
+        // (or after) the invalidated main file.
         remove_journal_if_exists(&journal_path_for(&self.path))?;
+        write_atomic(&self.path, &bytes)?;
         self.entries.clear();
         self.needs_main_rewrite = false;
         self.journal_mode = false;

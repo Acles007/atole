@@ -1,6 +1,6 @@
 [package]
 name = "atole-mh"
-description = "Native ATOLE mesh/amplification shader emulation engine ported from mesh-hybrid-rs v0.10.9"
+description = "Native ATOLE mesh/amplification shader emulation engine ported from mesh-hybrid-rs v0.10.11"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
