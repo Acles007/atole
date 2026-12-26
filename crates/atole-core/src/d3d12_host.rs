@@ -8535,7 +8535,12 @@ fn log_pso_created_and_summary(host: &HostState, kind: &str) {
     logging::info(format_args!(
         "stage=pso_created kind={kind} count={count}"
     ));
-    log_summary(host);
+    // The summary is informational; writing it (and locking the runtime
+    // counters) for every one of the title's tens of thousands of PSOs
+    // serialised the PSO workers on the hot path. Keep it periodic.
+    if count <= 4 || count.is_multiple_of(256) {
+        log_summary(host);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8725,9 +8730,14 @@ fn translate_shader_hashed(
             }
         }
         counters.cached += 1;
-        logging::info(format_args!(
-            "stage=shader_cached hash={hash_hex} stage={stage}"
-        ));
+        // Hot path: called for every shader of every PSO while the runtime
+        // lock is held. Avoid a synchronous log write per cache hit; the
+        // counters are still reported in the periodic shaders_summary.
+        if counters.cached <= 8 || counters.cached.is_multiple_of(1024) {
+            logging::info(format_args!(
+                "stage=shader_cached hash={hash_hex} stage={stage}"
+            ));
+        }
         return Ok(shader);
     }
 
@@ -13127,32 +13137,16 @@ unsafe extern "system" fn hook_frame_wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
-    static FRAME_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    // Frame event clock (simplified VODKA invariant): only the origin event
+    // (kind 0) starts a frame and issues a new token. Other events keep the
+    // token the title passed in. Polling uses the origin interval; blocking
+    // kinds are paced by Present (frame_clock), so no queue drain here.
+    const ORIGIN: u32 = 0;
+    const TOKEN_ON_TIMEOUT: u32 = 2;
+    static FRAME_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_TICK: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
-    if timeout_ms != 0 && crate::console_queue::wait_all_queues_idle() {
-        // GPU queues are confirmed idle: table-list and dynamic descriptor
-        // allocations from the completed frame can be recycled.
-        reset_native_allocation_arenas();
-        // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is idle,
-        // so retired title shadow upload buffers are no longer referenced.
-        unsafe { harvest_retired_title_shadows() };
-        static IDLE_SUMMARY_COUNT: AtomicU64 = AtomicU64::new(0);
-        let n = IDLE_SUMMARY_COUNT.fetch_add(1, Ordering::Relaxed);
-        if n == 0 || n.is_multiple_of(30) {
-            if let Ok(h) = host() {
-                log_heap_vram_summary(h.probe.adapter.adapter_luid);
-            }
-        }
-    }
-    let value = FRAME_TOKEN.fetch_add(1, Ordering::Relaxed);
-    if !token.is_null() {
-        // SAFETY: `token` is the caller's writable out pointer.
-        unsafe { *token = value };
-    }
     let mut hr: HRESULT = windows_sys::Win32::Foundation::S_OK;
-    if timeout_ms == 0 {
-        // Match VODKA frame pacing: a poll before the 16.6 ms origin tick
-        // returns S_FALSE (still issuing a token when TOKEN_ON_TIMEOUT is set).
+    if kind == ORIGIN {
         let now = std::time::Instant::now();
         let mut last = LAST_TICK
             .get_or_init(|| Mutex::new(None))
@@ -13162,13 +13156,17 @@ unsafe extern "system" fn hook_frame_wait(
             Some(at) if now.duration_since(at) < crate::frame_clock::origin_interval() => {
                 hr = windows_sys::Win32::Foundation::S_FALSE;
             }
-            Some(_) => {
+            _ => {
                 *last = Some(now);
                 hr = windows_sys::Win32::Foundation::S_OK;
             }
-            None => {
-                *last = Some(now);
-                hr = windows_sys::Win32::Foundation::S_FALSE;
+        }
+        drop(last);
+        if hr == windows_sys::Win32::Foundation::S_OK || flags & TOKEN_ON_TIMEOUT != 0 {
+            let frame = FRAME_TOKEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if !token.is_null() {
+                // SAFETY: the title passes its writable token pointer.
+                unsafe { *token = frame };
             }
         }
     }

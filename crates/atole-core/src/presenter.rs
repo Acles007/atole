@@ -24,7 +24,7 @@ use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -940,7 +940,7 @@ unsafe fn command_list_transition(
 
 // SAFETY: `queue` is a live ID3D12CommandQueue and `list` a live closed
 // command list; the pointer array is local.
-unsafe fn queue_execute(queue: *mut c_void, list: *mut c_void) {
+unsafe fn queue_execute(queue: *mut c_void, list: *mut c_void) -> bool {
     // SAFETY: `queue` is a live ID3D12CommandQueue; slot 10 is
     // ExecuteCommandLists.
     let Some(execute): Option<FnExecuteCommandLists> =
@@ -951,11 +951,12 @@ unsafe fn queue_execute(queue: *mut c_void, list: *mut c_void) {
             &MISSING,
             format_args!("stage=present_queue_execute_slot_missing"),
         );
-        return;
+        return false;
     };
     let lists = [list];
     // SAFETY: live queue and one live command list pointer.
     unsafe { execute(queue, 1, lists.as_ptr()) };
+    true
 }
 
 // SAFETY: `queue` is a live ID3D12CommandQueue and `fence` a live ID3D12Fence.
@@ -1550,6 +1551,12 @@ struct Presenter {
     buffers: u32,
     tearing: bool,
     back_index: u32,
+    /// Source plane resource kept alive while the async GPU copy into the
+    /// back buffer may still reference it (released after the fence wait).
+    held_source: *mut c_void,
+    /// Set when a submitted copy could not be fenced; recycling the allocator
+    /// or releasing `held_source` waits for all GPU queues to drain first.
+    needs_idle_drain: bool,
 }
 
 // SAFETY: every COM pointer in `Presenter` is only accessed while the global
@@ -1559,9 +1566,12 @@ unsafe impl Send for Presenter {}
 impl Drop for Presenter {
     fn drop(&mut self) {
         // SAFETY: each pointer is an owned live COM reference; slots 2 and 2
-        // are IUnknown::Release. Release order: command list, allocator,
-        // fence, swap chain, queue, device.
+        // are IUnknown::Release. Release order: held source (if any), command
+        // list, allocator, fence, swap chain, queue, device.
         unsafe {
+            if !self.held_source.is_null() {
+                com_release(self.held_source);
+            }
             com_release(self.cmd_list);
             com_release(self.allocator);
             com_release(self.fence);
@@ -1749,6 +1759,8 @@ unsafe fn create_presenter(
         buffers: SWAPCHAIN_BUFFERS,
         tearing,
         back_index: 0,
+        held_source: ptr::null_mut(),
+        needs_idle_drain: false,
     };
     crate::logging::info(format_args!(
         "stage=swapchain_created hwnd=0x{:x} width={width} height={height} format={format} buffers={} tearing={} swapchain3={}",
@@ -1950,6 +1962,17 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     }
     let width = desc.width as u32;
     let height = desc.height;
+    if desc.sample_desc.count != 1 || desc.depth_or_array_size == 0 || desc.mip_levels == 0 {
+        static BAD_SAMPLE: AtomicBool = AtomicBool::new(false);
+        log_once_warn(
+            &BAD_SAMPLE,
+            format_args!(
+                "stage=present_skipped reason=bad_sample count={} array={} mips={}",
+                desc.sample_desc.count, desc.depth_or_array_size, desc.mip_levels
+            ),
+        );
+        return S_OK;
+    }
     let Some(format) = swap_format(desc.format) else {
         static BAD_FORMAT: AtomicBool = AtomicBool::new(false);
         log_once_warn(
@@ -1996,6 +2019,33 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
         return S_OK;
     }
     let presenter = guard.presenter.as_mut().expect("presenter set above");
+
+    if presenter.needs_idle_drain {
+        // A previous Present submitted the copy list but could not signal its
+        // fence. Do not recycle the allocator/list or release the source until
+        // every GPU queue is confirmed idle; retry on the next Present.
+        if !crate::console_queue::wait_all_queues_idle() {
+            static DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
+            log_once_warn(
+                &DRAIN_PENDING,
+                format_args!("stage=present_skipped reason=drain_pending"),
+            );
+            return S_OK;
+        }
+        presenter.needs_idle_drain = false;
+        presenter.fence_pending = 0;
+        if !presenter.held_source.is_null() {
+            // SAFETY: held_source is a COM reference owned by this presenter.
+            unsafe { com_release(presenter.held_source) };
+            presenter.held_source = ptr::null_mut();
+        }
+        crate::d3d12_host::reset_native_allocation_arenas();
+        if crate::d3d12_host::has_retired_title_shadows() {
+            // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is
+            // idle, so retired shadow upload buffers are unreferenced.
+            unsafe { crate::d3d12_host::harvest_retired_title_shadows() };
+        }
+    }
 
     if presenter.width != width || presenter.height != height || presenter.format != format {
         if presenter.fence_pending != 0 {
@@ -2074,14 +2124,46 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
         // SAFETY: fence is a live PC fence from the presenter.
         let idle = unsafe { fence_wait(presenter.fence, presenter.fence_pending, WAIT_TIMEOUT) };
         if !idle {
-            crate::logging::warn(format_args!("stage=present_fence_timeout frame={frame}"));
-        } else if crate::d3d12_host::has_retired_title_shadows()
-            && crate::console_queue::wait_all_queues_idle()
-        {
-            // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is idle,
-            // so retired title shadow upload buffers are no longer referenced.
-            unsafe { crate::d3d12_host::harvest_retired_title_shadows() };
+            // Never recycle the allocator/command list or overwrite the swap
+            // chain while the GPU may still reference them: skip this Present
+            // and retry the wait on the next call.
+            static FENCE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+            let n = FENCE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            if n == 0 || n.is_multiple_of(60) {
+                crate::logging::warn(format_args!(
+                    "stage=present_fence_timeout frame={frame} count={}",
+                    n + 1
+                ));
+            }
+            return S_OK;
         }
+        if !presenter.held_source.is_null() {
+            // SAFETY: held_source is a COM reference owned by this presenter.
+            unsafe { com_release(presenter.held_source) };
+            presenter.held_source = ptr::null_mut();
+        }
+        if crate::console_queue::wait_all_queues_idle() {
+            // All GPU queues are idle: descriptor/table allocations from the
+            // completed frame and retired title shadows can be recycled.
+            crate::d3d12_host::reset_native_allocation_arenas();
+            if crate::d3d12_host::has_retired_title_shadows() {
+                // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is
+                // idle, so retired shadow upload buffers are unreferenced.
+                unsafe { crate::d3d12_host::harvest_retired_title_shadows() };
+            }
+        }
+    }
+    if presenter.queue != pc_queue {
+        // Follow the console queue the title now presents on; the previous
+        // queue's copy fence was just confirmed idle above.
+        // SAFETY: pc_queue is the live console queue passed to Present.
+        let added = unsafe { com_add_ref(pc_queue) };
+        if added == 0 {
+            return S_OK;
+        }
+        // SAFETY: presenter.queue is an owned COM reference.
+        unsafe { com_release(presenter.queue) };
+        presenter.queue = pc_queue;
     }
     // SAFETY: the previous frame's fence wait completed above, so the
     // presenter's live allocator is idle.
@@ -2218,8 +2300,26 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
         return S_OK;
     }
 
+    // Keep the source resource alive until the copy fence is confirmed
+    // complete on a later Present; the title may release it right after
+    // Present returns while the GPU copy is still in flight. Take the
+    // reference before submitting so a failure cannot leave the GPU copy
+    // running without a fence or a held source.
+    // SAFETY: `resource` is a live D3D12 resource object.
+    if unsafe { com_add_ref(resource) } == 0 {
+        return S_OK;
+    }
     // SAFETY: live queue and a closed live command list.
-    unsafe { queue_execute(presenter.queue, list) };
+    if !(unsafe { queue_execute(presenter.queue, list) }) {
+        // SAFETY: nothing was submitted, so release the extra reference.
+        unsafe { com_release(resource) };
+        return S_OK;
+    }
+    if !presenter.held_source.is_null() {
+        // SAFETY: held_source is a COM reference owned by this presenter.
+        unsafe { com_release(presenter.held_source) };
+    }
+    presenter.held_source = resource;
     presenter.fence_next = presenter.fence_next.wrapping_add(1);
     let signal_value = presenter.fence_next;
     // SAFETY: live queue/fence; monotonically increasing signal value.
@@ -2229,7 +2329,12 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
             _ => {
                 static SIGNAL_FAILED: AtomicBool = AtomicBool::new(false);
                 log_once_warn(&SIGNAL_FAILED, format_args!("stage=present_signal_failed"));
-                0
+                // Do not present an unsynchronized copy; the next Present
+                // drains the GPU queues before recycling the allocator or
+                // releasing the source resource.
+                presenter.fence_pending = 0;
+                presenter.needs_idle_drain = true;
+                return S_OK;
             }
         };
 
