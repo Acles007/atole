@@ -1,43 +1,39 @@
 # HANDOFF
 
-- **Última sesión:** 2026-12-26 | Harness: OpenCode | Modelo: `deepseek-v4.1-flash` (Sesión Auditora independiente; 0 hallazgos Crítico, 3 Medio corregidos; refactor commiteado en `1316250`).
-- **Rama y base:** `refactor/use-mesh-hybrid-rs-crate` creada desde `feat/hito5-playable-and-release` @ `a839b20`; commit auditado `1316250` (`1316250574ff32fb472fcf3f22e0b861d3b859e5`). Árbol de trabajo limpio; `refs/` sincronizado y limpio (8 repos); `.cargo/config.toml` local ignorado.
-- **Objetivo activo:** dejar de copiar/portear fuentes de `mesh-hybrid-rs` en `crates/atole-mh`; consumir `mh-abi`, `mh-dxil`, `mh-d3d12-raw` y `mh-emu` como dependencias Git fijadas a `v0.10.12` (`5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0`). **Completado, auditado y listo para `git push` (no ejecutado).**
+- **Última sesión:** 2026-12-26 | Harness: OpenCode | Modelo: `deepseek-v4.1-flash` (auditoría independiente + commit Prompt B).
+- **Rama y base:** `fix/startup-432mb-race-and-black-flicker` (creada desde `5bf7335`). Trabajo de código+docs en `43b029f` y actualización de este `HANDOFF.md` en el commit siguiente; **sin push** (listo para `git push`, pendiente decisión humana). `refs/` sin tocar; `Cargo.lock` restaurado al pin `mesh-hybrid-rs v0.10.12`.
 
-## Cambios aplicados (commit `1316250`)
+## Cambios aplicados (commiteados)
 
-- **Bloque 1 — Cargo Git pin + override local:**
-  - `Cargo.toml`: miembros `crates/atole-mh/crates/*` eliminados; `[workspace.dependencies]` fija `mh-abi`, `mh-dxil`, `mh-d3d12-raw`, `mh-emu` a `https://github.com/Acles007/mesh-hybrid-rs` tag `v0.10.12` (`5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0`). Sin `mh-proxy`/`d3d12.dll`.
-  - `crates/atole-mh/Cargo.toml`: dependencias workspace (sin `windows-sys` directo); `crates/atole-core/Cargo.toml`: `mh-d3d12-raw.workspace = true`.
-  - `.gitignore`: ignora `.cargo/config.toml`; `.cargo/config.toml.example` público con placeholder `<PATH_TO_LOCAL_MESH_HYBRID_RS>`.
-  - `Cargo.lock` con solo el pin Git `v0.10.12` en los 4 crates (sin `[[patch.unused]]` ni rutas locales).
-- **Bloque 2 — `atole-mh` adaptador delgado:**
-  - Eliminadas copias de `mh-abi`, `mh-dxil`, `mh-d3d12-raw` (`crates/atole-mh/crates/`) y de `mh-emu` (`crates/atole-mh/src/{cache,engine,logic,root_sig,standin,stream,topo_cache,track}.rs`; ~57k líneas).
-  - `crates/atole-mh/src/lib.rs`: re-exports mínimos de `mh-emu`/`mh-abi`, módulos puente `cache` (`ps_requires_barycentrics`, `fallback_ps_barycentrics_bytes`), `track` (`tracked_pso`, `root_signature_unchanged_while_active`), `scratch` (`TOTAL_BYTES`, `SLOT_STRIDE_BYTES`, `RING_MAX_SLOTS`, `UPLOAD_RING_MAX_BYTES`) y 3 tests del puente.
-  - `policy.rs` conservado (`DispatchHint`, `MeshDispatchMode`, `select_dispatch_mode`, presupuesto `TopologyCache`).
-- **Correcciones de la auditoría (`1316250`):**
-  - `Cargo.lock` limpiado: se eliminó el bloque `[[patch.unused]]` (v0.10.13) que Cargo había añadido al estar activo el override local.
-  - `UPSTREAM.md`: fila `mesh-hybrid-rs` con `refs/` sincronizado a `v0.10.13` @ `b4b3e8f67a7b28d8d0035ccefbaac95aab914222` y pin Cargo en `v0.10.12`; fila `mesh-hybrid` actualizada (paridad contra el `mh-emu` fijado, ya no "ya en `crates/atole-mh`"); nueva entrada de auditoría en el log.
-  - `.cargo/config.toml.example`, `AGENTS.md` §7 y `.agents/skills/sync-mesh-hybrid/SKILL.md`: documentan que si la versión local difiere de `Cargo.lock`, un build normal ignora el patch y solo añade `[[patch.unused]]`; para activar el override hay que ejecutar `cargo update -p mh-abi -p mh-dxil -p mh-d3d12-raw -p mh-emu`.
-  - `docs/development/architecture.md`: techos de scratch actualizados a `v0.10.12` (pool compacto 96/128 MiB, stride FAST 4 MiB, `K_SCRATCH_TOTAL = 72,417,536 B`, estimación del adaptador `137,429,248 B`).
+- `crates/atole-core/src/d3d12_host.rs`:
+  - `hook_frame_wait`: reloj de eventos de frame simplificado según invariante de VODKA; solo el poll de origen (`kind=0`) emite/avanza el token de frame (respetando `TOKEN_ON_TIMEOUT`), los demás tipos conservan el token recibido. Eliminado el drenaje síncrono `wait_all_queues_idle()` por frame desde el hook.
+  - Hot path de PSO: `stage=shaders_summary` pasa a periódico (primeros 4 y luego cada 256 PSOs); `stage=shader_cached` muestreado (primeros 8 y luego cada 1024) para dejar de serializar los workers en el mutex global de runtime + log síncrono.
+- `crates/atole-core/src/presenter.rs`:
+  - Timeout de espera del fence ya no reutiliza allocator/command list ni reintenta Present en esa llamada: se omite el Present y se reintenta la espera en la siguiente.
+  - El recurso fuente del plano se mantiene con `AddRef` hasta confirmar el fence de la copia GPU; el presenter sigue la cola de consola pasada a Present; validación de `sample_desc.count`/array/mips y del slot de `ExecuteCommandLists`; reset de arenas y cosecha de shadows retiradas movidos a Present tras fence + colas idle.
+  - Auditoría: `AddRef` del recurso fuente **antes** de `ExecuteCommandLists` (si falta el slot se libera sin enviar nada) y barrera `needs_idle_drain` si falla `Signal` para no reciclar allocator/command list ni liberar la fuente hasta drenar todas las colas; sin cambios en shaders, Tier-0, wave64 ni `TopologyCache`.
+- `docs/development/hito4_report.md`, `UPSTREAM.md`: nueva sección/fila con evidencia, cambios y resultados (sin rutas locales ni nombres privados; tabla y guiones normalizados).
 
-## Verificación ejecutada (auditoría independiente, sobre el pin Git `v0.10.12`)
+## Evidencia y verificación (capture-off salvo indicación)
 
-- **`cargo test --workspace --locked`:** PASS — **743 passed, 0 failed, 9 ignored** (repetido en 3 ejecuciones completas con el mismo resultado).
-- **`cargo clippy --workspace --all-targets --locked -- -D warnings`:** PASS (0 warnings).
-- **`scripts/verify-run.ps1 -Mode smoke`:** PASS (`ATOLE v0.1.0-alpha.1`, `Tier0Indexed`, `Normal`, `wave_lanes=64..64`, `wave64_required=true`, `no_dxr=true`, `skip_shadow_mesh=far`, `topology_cache_budget_mib=64`, `agility_sdk=1.620.2`).
-- **`scripts/check-mesh-sync.ps1`:** ambos repos **SYNCED** y `registrado en UPSTREAM.md: True` (`mesh-hybrid-rs` local/`refs/` `v0.10.13` @ `b4b3e8f`; `mesh-hybrid` `v0.10.7` @ `ab75d3e`); los 8 repos de `refs/` limpios.
-- **Privacidad / anti-DMCA:** 0 rutas locales (`C:\Users\`, `E:\`, `AGENTS.local.md`), 0 nombres comerciales del título, 0 binarios/dumps/shaders compilados en tracked/diff; `.cargo/config.toml` ignorado (`.gitignore:59`); `cargo metadata --locked` resuelve los 4 `mh-*` desde `git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.12#5ed1d7e2...`.
-- **Auditoría técnica:** APIs públicas consumidas por `atole-core`/`atole-cli` presentes en `v0.10.12` y `v0.10.13`; `mh-abi`/`mh-dxil`/`mh-d3d12-raw` y `mh-emu` (`root_sig`, `standin`, `stream`, `topo_cache`) coinciden con `refs/` `v0.10.12`; invariantes Vega 8 (wave64, Tier-0, No-DXR, `TopologyCache` fences/retiro diferido/admisión estricta) conservadas; helpers nuevos sin `unwrap` sobre locks (poison-safe) y sin `unsafe` añadido.
+- Causa raíz observada: en ejecuciones malas el título se detenía en el mismo límite de lote de PSOs (~53,700 graphics / ~180 mesh), con los 5 workers aparcados en semáforos del título y sin hilo dentro del hook host; el hilo de frame/present dejaba de despertar los semáforos de PSOs y en el dump quedaba dentro de `hook_frame_wait -> wait_all_queues_idle`. Además los workers se serializaban en el mutex global del hook (4/5 bloqueados en `Mutex::lock_contended` en dumps buenos).
+- `cargo test --workspace`: **743 passed, 0 failed, 9 ignored**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo build --release --workspace`: **PASS**.
+- `scripts/verify-run.ps1 -Mode smoke`: **PASS** (`Tier0Indexed`, Agility `1.620.2`, wave64 `64..64`, `no_dxr=true`, `skip_shadow_mesh=far`, watchdog `Normal`).
+- 10/10 probes consecutivos de 29 s cruzaron la barrera de PSOs (`pso_created` 57,035-57,099).
+- **5/5 arranques consecutivos de 80 s:** `pso_created=57,823` en todos, `draw_indexed=748-3,962`, `draw_instanced=3,348-4,368`, `default_local_mb=1,961`, 0 `present_fence_timeout`, 0 `present_skipped`, 0 `queue_idle_wait_timed_out`, 0 `present_failed`/`pso_failed`.
+- **Pasada visual separada (`ATOLE_CAPTURE=1`, frames `1300..1304`, 80 s):** 5 frames consecutivos 3840x2160 con `nonblack_pct=99.90%` y `mean_rgb=(32.33,32.33,44.30)` idéntico, 0 frames negros, 0 esperas/saltos de dump; `draw_indexed=3,864`, `pso_created=57,823`.
+- **Auditoría independiente (2026-12-26):** `scripts/check-mesh-sync.ps1` con `mesh-hybrid-rs` (`refs/` `v0.10.13`, pin Cargo `v0.10.12`) y `mesh-hybrid` (`v0.10.7`) en estado `SYNCED` y registrados en `UPSTREAM.md`; escaneo de privacidad/anti-DMCA limpio y `refs/` intacto; 0 hallazgos Crítico/Alto, 1 Medio (reciclado del allocator/fuente si falla el `Signal` del fence) y 1 Bajo (formato de tabla/guiones en docs) corregidos y re-verificados: `cargo test --workspace` **743 passed / 0 failed / 9 ignored**, `cargo clippy --workspace --all-targets -- -D warnings` **PASS**, `scripts/verify-run.ps1 -Mode smoke` **PASS** (`Tier0Indexed`, Agility `1.620.2`, wave64 `64..64`, `no_dxr=true`, watchdog `Normal`).
 
-## Hallazgos abiertos / notas
+## Limitaciones / notas
 
-- **Parche local retirado (`s.emu_device = d.key` temprano):** los deltas locales que vivían en `mh-emu` copiado (asociación temprana de `emu_device` en `handle_dispatch_mesh`/`try_handle_execute_indirect_mesh`, colocación fina de dirty flags, `Tier0HitBindingPlan`, tests de scratch adaptados) no existen en `mh-emu` upstream `v0.10.12` ni `v0.10.13`. La ausencia de la asociación temprana solo afecta a la ruta Tier-0 direct (`MESH_HYBRID_TIER0=force/on/1` + root signature compacta `off_is_cbv`), que ATOLE no activa por defecto (`Auto => false`); con esa variable activada podría agotarse el upload ring. **No fijar `MESH_HYBRID_TIER0=force` con este pin**; corregir upstream en `mesh-hybrid-rs` (prohibido copiar fuentes en este repo).
-- **Cobertura de tests:** `cargo test --workspace` pasa de 988 a 743 tests porque las suites de `mh-abi`/`mh-dxil`/`mh-d3d12-raw`/`mh-emu` ya no viven en el repo. Ejecutar las de `refs/mesh-hybrid-rs`/checkout local al cambiar el pin.
-- **Pin `v0.10.13` pendiente:** es compatible a nivel de API (solo `Cargo.toml` tag + `cargo update` + docs), pero cambia el slot-run scratch allocator (stride 64 KiB) y los fast paths de `TopologyCache` (`TOPO_DYNAMIC_SAME_MISS_THRESHOLD`, cooldown, `ACTIVE_TOPO_ENTRIES`); requiere benchmark capture-off y verificación visual separada en Vega 8 antes de subirlo.
-- Constantes legacy del adaptador (`scratch::SLOT_STRIDE_BYTES = 2 MiB`, `RING_MAX_SLOTS = 32`) y comentarios de `mesh.rs` son estimaciones heredadas de v0.10.8; el tope `< 512 MiB` de `uma_memory_plan` sigue cumpliéndose. El test `barycentrics_bridge_*` depende de DXC local (acepta `None` o `Some`).
-- Si `.cargo/config.toml` está activo con una versión local distinta del pin, cualquier comando de Cargo puede reescribir `Cargo.lock`; limpiar `[[patch.unused]]`/restaurar el lockfile antes de commitear.
+- Menú/UI alcanzados en 80 s; streaming de mundo abierto, resolución interna real, BCPack y `DispatchMesh > 0` siguen pendientes.
+- `wait_all_queues_idle` sigue ejecutándose dentro de Present antes del reset de arenas; los tipos bloqueantes de espera de frame se pacen en Present, no con el reloj completo de VODKA.
+- La instrumentación temporal de diagnóstico (wrappers `hle/waits.rs`, trazas en `xasync/xuser/console_fence/console_queue/events`) fue revertida; solo quedan los dos archivos de código y los tres docs modificados.
 
 ## Siguiente tarea atómica
 
-**Prompt B (erradicar la carrera de arranque `432 MiB` y las pantallas negras parpadeantes).** Rama lista para `git push` (no ejecutado); sin tag ni release.
+**Pendiente humano inmediato:** `git push` de `fix/startup-432mb-race-and-black-flicker` (árbol limpio, commit firmado; no ejecutado).
+
+**Prompt C: DirectStorage streaming pager + BCPack + resolución real + DispatchMesh > 0.**
