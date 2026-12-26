@@ -2075,6 +2075,12 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
         let idle = unsafe { fence_wait(presenter.fence, presenter.fence_pending, WAIT_TIMEOUT) };
         if !idle {
             crate::logging::warn(format_args!("stage=present_fence_timeout frame={frame}"));
+        } else if crate::d3d12_host::has_retired_title_shadows()
+            && crate::console_queue::wait_all_queues_idle()
+        {
+            // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is idle,
+            // so retired title shadow upload buffers are no longer referenced.
+            unsafe { crate::d3d12_host::harvest_retired_title_shadows() };
         }
     }
     // SAFETY: the previous frame's fence wait completed above, so the

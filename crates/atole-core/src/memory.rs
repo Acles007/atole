@@ -24,6 +24,7 @@ use std::fmt;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use atole_amd_fallback::{evaluate_memory_pressure, WatchdogStatus};
 use windows_sys::Win32::Foundation::{GetLastError, EXCEPTION_ACCESS_VIOLATION};
@@ -280,6 +281,103 @@ impl MemoryWatchdog {
 
 static GLOBAL_WATCHDOG: OnceLock<Mutex<MemoryWatchdog>> = OnceLock::new();
 static FALLBACK_USED_MB: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_LOG_EPOCH: OnceLock<Instant> = OnceLock::new();
+static TRIM_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static TRIM_LOG_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+const TRIM_LOG_INTERVAL_MS: u64 = 5_000;
+const OS_SNAPSHOT_TTL: Duration = Duration::from_millis(100);
+const OS_SNAPSHOT_REFRESH_BYTES: u64 = 32 * 1024 * 1024;
+static GLOBAL_WATCHDOG_LIMIT_MB: AtomicU64 = AtomicU64::new(DEFAULT_UMA_LIMIT_MIB);
+
+#[derive(Clone, Copy, Debug)]
+struct WatchdogOsSnapshot {
+    sampled_at: Instant,
+    used_mb: u64,
+    headroom_mb: u64,
+    delta_bytes: u64,
+}
+
+static WATCHDOG_OS_CACHE: Mutex<Option<WatchdogOsSnapshot>> = Mutex::new(None);
+
+fn try_cached_os_snapshot(
+    cache: &mut Option<WatchdogOsSnapshot>,
+    now: Instant,
+    bytes: usize,
+    requested_mb: u64,
+    limit_mb: u64,
+) -> Option<(u64, u64)> {
+    let entry = cache.as_mut()?;
+    if now.saturating_duration_since(entry.sampled_at) >= OS_SNAPSHOT_TTL {
+        return None;
+    }
+    let next_delta = entry.delta_bytes.checked_add(bytes as u64)?;
+    if next_delta >= OS_SNAPSHOT_REFRESH_BYTES {
+        return None;
+    }
+    let delta_mb = next_delta.div_ceil(MIB);
+    let est_used = entry.used_mb.saturating_add(delta_mb);
+    let est_headroom = entry.headroom_mb.saturating_sub(delta_mb);
+    if requested_mb > est_headroom
+        || evaluate_memory_pressure(est_used.saturating_add(requested_mb), limit_mb)
+            != WatchdogStatus::Normal
+    {
+        return None;
+    }
+    entry.delta_bytes = next_delta;
+    Some((est_used, est_headroom))
+}
+
+#[cfg(test)]
+fn sample_or_refresh_os_snapshot(
+    cache: &mut Option<WatchdogOsSnapshot>,
+    now: Instant,
+    bytes: usize,
+    requested_mb: u64,
+    limit_mb: u64,
+    refresh: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    if let Some(hit) = try_cached_os_snapshot(cache, now, bytes, requested_mb, limit_mb) {
+        return Some(hit);
+    }
+    let (used_mb, headroom_mb) = refresh()?;
+    *cache = Some(WatchdogOsSnapshot {
+        sampled_at: now,
+        used_mb,
+        headroom_mb,
+        delta_bytes: bytes as u64,
+    });
+    Some((used_mb, headroom_mb))
+}
+
+fn select_watchdog_used_mb(
+    process_mb: Option<u64>,
+    system_mb: Option<u64>,
+    fallback: impl FnOnce() -> u64,
+) -> u64 {
+    process_mb.or(system_mb).unwrap_or_else(fallback)
+}
+
+fn should_emit_throttled_trim(
+    now_ms: u64,
+    last_ms: &AtomicU64,
+    suppressed: &AtomicU64,
+    interval_ms: u64,
+) -> Option<u64> {
+    let now_token = now_ms.saturating_add(1);
+    loop {
+        let prev = last_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_token.saturating_sub(prev) < interval_ms {
+            suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if last_ms
+            .compare_exchange(prev, now_token, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(suppressed.swap(0, Ordering::AcqRel));
+        }
+    }
+}
 
 #[cfg(test)]
 static TEST_WATCHDOG_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
@@ -352,14 +450,25 @@ pub(crate) fn apply_watchdog_decision(
     match decision {
         MemoryDecision::Ok => true,
         MemoryDecision::TrimCaches => {
-            let pf = pagefile_info().ok();
-            logging::warn(format_args!(
-                "stage=boundary name=memory_watchdog_trim boundary=memory_watchdog_trim bytes={bytes} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?}",
-                pf.map(|p| p.commit_used_mb),
-                pf.map(|p| p.commit_headroom_mb),
-                pf.map(|p| p.commit_limit_mb),
-                process_commit_mb()
-            ));
+            let now_ms = WATCHDOG_LOG_EPOCH
+                .get_or_init(Instant::now)
+                .elapsed()
+                .as_millis() as u64;
+            if let Some(suppressed) = should_emit_throttled_trim(
+                now_ms,
+                &TRIM_LOG_LAST_MS,
+                &TRIM_LOG_SUPPRESSED,
+                TRIM_LOG_INTERVAL_MS,
+            ) {
+                let pf = pagefile_info().ok();
+                logging::warn(format_args!(
+                    "stage=boundary name=memory_watchdog_trim boundary=memory_watchdog_trim bytes={bytes} site={site} kind={kind:#x} commit_used_mb={:?} headroom_mb={:?} limit_mb={:?} process_commit_mb={:?} suppressed={suppressed}",
+                    pf.map(|p| p.commit_used_mb),
+                    pf.map(|p| p.commit_headroom_mb),
+                    pf.map(|p| p.commit_limit_mb),
+                    process_commit_mb()
+                ));
+            }
             true
         }
         MemoryDecision::AbortClean => {
@@ -431,6 +540,7 @@ pub fn configure_global_watchdog_for_uma(dxgi_local_budget_mb: u64) -> u64 {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     watchdog.set_limit_mb(limit_mb);
+    GLOBAL_WATCHDOG_LIMIT_MB.store(limit_mb, Ordering::Relaxed);
     drop(watchdog);
     logging::info(format_args!(
         "stage=memory_watchdog_configured usable_ram_mb={usable_ram_mb} dxgi_local_budget_mb={dxgi_local_budget_mb} limit_mb={limit_mb}"
@@ -451,15 +561,16 @@ fn bytes_to_mib_ceil(bytes: usize) -> u64 {
 /// Checks an allocation of `bytes` against the global watchdog.
 ///
 /// When `commit_headroom_mb` is `None`, the current system commit headroom is
-/// queried best-effort from [`pagefile_info`]. The used-commit value is also
-/// refreshed from the OS when available; otherwise a monotonic accumulation
-/// of requested MiB is used.
+/// queried best-effort from [`pagefile_info`] so Windows/pagefile exhaustion
+/// is still guarded by `requested_mb > commit_headroom_mb`. Against the
+/// process UMA ceiling, process commit (`K32GetProcessMemoryInfo`) is
+/// preferred over system-wide commit, falling back to system commit or a
+/// monotonic accumulation of requested MiB if unavailable.
 pub fn check_global_allocation(
     bytes: usize,
     commit_headroom_mb: Option<u64>,
 ) -> MemoryDecision {
     let requested_mb = bytes_to_mib_ceil(bytes);
-    let info = pagefile_info().ok();
     #[cfg(test)]
     let override_values = TEST_WATCHDOG_OVERRIDE_ACTIVE
         .load(Ordering::Acquire)
@@ -471,16 +582,51 @@ pub fn check_global_allocation(
         });
     #[cfg(not(test))]
     let override_values: Option<(u64, u64)> = None;
-    let headroom_mb = commit_headroom_mb
-        .or_else(|| override_values.map(|(_, headroom)| headroom))
-        .or_else(|| info.as_ref().map(|info| info.commit_headroom_mb))
-        .unwrap_or(u64::MAX);
-    let used_mb = match override_values {
-        Some((used_mb, _)) => used_mb,
-        None => match info.as_ref() {
-            Some(info) => info.commit_used_mb,
-            None => FALLBACK_USED_MB.fetch_add(requested_mb, Ordering::Relaxed),
-        },
+    let (used_mb, headroom_mb) = match override_values {
+        Some((used_mb, headroom)) => (used_mb, commit_headroom_mb.unwrap_or(headroom)),
+        None => {
+            let now = Instant::now();
+            let limit_mb = GLOBAL_WATCHDOG_LIMIT_MB.load(Ordering::Relaxed);
+            let cached = {
+                let mut cache = WATCHDOG_OS_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                try_cached_os_snapshot(&mut cache, now, bytes, requested_mb, limit_mb)
+            };
+            let sampled = match cached {
+                Some(hit) => Some(hit),
+                None => {
+                    let fresh = pagefile_info().ok().map(|info| {
+                        let used = select_watchdog_used_mb(
+                            process_commit_mb(),
+                            Some(info.commit_used_mb),
+                            || 0,
+                        );
+                        (used, info.commit_headroom_mb)
+                    });
+                    if let Some((used_mb, headroom_mb)) = fresh {
+                        let mut cache = WATCHDOG_OS_CACHE
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *cache = Some(WatchdogOsSnapshot {
+                            sampled_at: now,
+                            used_mb,
+                            headroom_mb,
+                            delta_bytes: bytes as u64,
+                        });
+                    }
+                    fresh
+                }
+            };
+            let headroom = commit_headroom_mb
+                .or_else(|| sampled.map(|(_, headroom)| headroom))
+                .unwrap_or(u64::MAX);
+            let used = match sampled {
+                Some((used_mb, _)) => used_mb,
+                None => FALLBACK_USED_MB.fetch_add(requested_mb, Ordering::Relaxed),
+            };
+            (used, headroom)
+        }
     };
     let mut watchdog = global_watchdog()
         .lock()
@@ -1999,6 +2145,176 @@ mod tests {
             assert_eq!(check_global_reservation(PAGE_4K), MemoryDecision::Ok);
             release_global_reservation(PAGE_4K);
         }
+    }
+
+    #[test]
+    fn watchdog_used_mb_prefers_process_commit_over_system_commit() {
+        let mut fallback_called = false;
+        assert_eq!(
+            select_watchdog_used_mb(Some(15_585), Some(39_059), || {
+                fallback_called = true;
+                99
+            }),
+            15_585
+        );
+        assert!(!fallback_called);
+
+        assert_eq!(
+            select_watchdog_used_mb(None, Some(39_059), || {
+                fallback_called = true;
+                99
+            }),
+            39_059
+        );
+        assert!(!fallback_called);
+
+        assert_eq!(
+            select_watchdog_used_mb(None, None, || {
+                fallback_called = true;
+                99
+            }),
+            99
+        );
+        assert!(fallback_called);
+    }
+
+    #[test]
+    fn trim_log_throttle_suppresses_bursts_and_reports_count() {
+        let last_ms = AtomicU64::new(0);
+        let suppressed = AtomicU64::new(0);
+
+        assert_eq!(
+            should_emit_throttled_trim(0, &last_ms, &suppressed, TRIM_LOG_INTERVAL_MS),
+            Some(0)
+        );
+        assert_eq!(
+            should_emit_throttled_trim(100, &last_ms, &suppressed, TRIM_LOG_INTERVAL_MS),
+            None
+        );
+        assert_eq!(
+            should_emit_throttled_trim(4_999, &last_ms, &suppressed, TRIM_LOG_INTERVAL_MS),
+            None
+        );
+        assert_eq!(
+            should_emit_throttled_trim(5_000, &last_ms, &suppressed, TRIM_LOG_INTERVAL_MS),
+            Some(2)
+        );
+        assert_eq!(
+            should_emit_throttled_trim(5_001, &last_ms, &suppressed, TRIM_LOG_INTERVAL_MS),
+            None
+        );
+        assert_eq!(
+            should_emit_throttled_trim(10_000, &last_ms, &suppressed, TRIM_LOG_INTERVAL_MS),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn os_snapshot_cache_reuses_within_ttl_and_refreshes_on_byte_budget_or_ttl() {
+        let mut cache = None;
+        let t0 = Instant::now();
+        let mut refreshes = 0u32;
+
+        // First call populates the cache.
+        let r1 = sample_or_refresh_os_snapshot(&mut cache, t0, PAGE_64K, 1, 28_672, || {
+            refreshes += 1;
+            Some((10_000, 15_000))
+        });
+        assert_eq!(r1, Some((10_000, 15_000)));
+        assert_eq!(refreshes, 1);
+
+        // Repeated 64 KiB request within TTL reuses cache without calling refresh.
+        let r2 = sample_or_refresh_os_snapshot(
+            &mut cache,
+            t0 + Duration::from_millis(10),
+            PAGE_64K,
+            1,
+            28_672,
+            || {
+                refreshes += 1;
+                Some((10_001, 14_999))
+            },
+        );
+        assert_eq!(r2, Some((10_001, 14_999)));
+        assert_eq!(refreshes, 1);
+
+        // Reaching the 32 MiB byte budget forces a refresh even within TTL.
+        let r3 = sample_or_refresh_os_snapshot(
+            &mut cache,
+            t0 + Duration::from_millis(20),
+            32 * 1024 * 1024,
+            32,
+            28_672,
+            || {
+                refreshes += 1;
+                Some((10_050, 14_950))
+            },
+        );
+        assert_eq!(r3, Some((10_050, 14_950)));
+        assert_eq!(refreshes, 2);
+
+        // Reaching the TTL forces a refresh even for a small allocation.
+        let r4 = sample_or_refresh_os_snapshot(
+            &mut cache,
+            t0 + Duration::from_millis(120),
+            PAGE_64K,
+            1,
+            28_672,
+            || {
+                refreshes += 1;
+                Some((10_060, 14_940))
+            },
+        );
+        assert_eq!(r4, Some((10_060, 14_940)));
+        assert_eq!(refreshes, 3);
+    }
+
+    #[test]
+    fn os_snapshot_cache_refreshes_immediately_near_warning_or_headroom_limit() {
+        let t0 = Instant::now();
+
+        // Near warning threshold (85% of 28,672 = 24,371 MiB): forces refresh.
+        let mut cache_warn = Some(WatchdogOsSnapshot {
+            sampled_at: t0,
+            used_mb: 24_360,
+            headroom_mb: 10_000,
+            delta_bytes: 0,
+        });
+        let mut refreshes = 0u32;
+        let res = sample_or_refresh_os_snapshot(
+            &mut cache_warn,
+            t0 + Duration::from_millis(1),
+            16 * 1024 * 1024,
+            16,
+            28_672,
+            || {
+                refreshes += 1;
+                Some((24_365, 9_995))
+            },
+        );
+        assert_eq!(res, Some((24_365, 9_995)));
+        assert_eq!(refreshes, 1);
+
+        // Request exceeding cached headroom forces refresh immediately.
+        let mut cache_headroom = Some(WatchdogOsSnapshot {
+            sampled_at: t0,
+            used_mb: 10_000,
+            headroom_mb: 10,
+            delta_bytes: 0,
+        });
+        let res2 = sample_or_refresh_os_snapshot(
+            &mut cache_headroom,
+            t0 + Duration::from_millis(1),
+            16 * 1024 * 1024,
+            16,
+            28_672,
+            || {
+                refreshes += 1;
+                Some((10_000, 500))
+            },
+        );
+        assert_eq!(res2, Some((10_000, 500)));
+        assert_eq!(refreshes, 2);
     }
 
     #[test]

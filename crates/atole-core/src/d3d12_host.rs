@@ -633,7 +633,9 @@ struct MappedTextureState {
     orig_release: usize,
     orig_map: usize,
     orig_unmap: usize,
+    orig_get_gpu_va: usize,
     orig_write_to_subresource: usize,
+    title_va: u64,
     desc: mh_d3d12_raw::types::D3D12ResourceDesc,
     shadow: Vec<u8>,
     active: bool,
@@ -677,6 +679,26 @@ fn mapped_texture_layout(
     Some((row_pitch, depth_pitch, total as usize))
 }
 
+fn ensure_mapped_texture_shadow(entry: &mut MappedTextureState) -> Result<*mut u8, HRESULT> {
+    if entry.shadow.is_empty() {
+        let Some((_, _, total)) = mapped_texture_layout(&entry.desc) else {
+            return Err(E_INVALIDARG);
+        };
+        let reserved = MAPPED_SHADOW_BYTES.load(Ordering::Relaxed);
+        if reserved.saturating_add(total) > MAPPED_TEXTURE_SHADOWS_TOTAL_LIMIT {
+            if !MAPPED_SHADOW_BUDGET_LOGGED.swap(true, Ordering::Relaxed) {
+                crate::logging::warn(format_args!(
+                    "stage=mapped_texture_budget_exhausted requested={total} reserved={reserved} limit={MAPPED_TEXTURE_SHADOWS_TOTAL_LIMIT}"
+                ));
+            }
+            return Err(E_OUTOFMEMORY);
+        }
+        entry.shadow = vec![0u8; total];
+        MAPPED_SHADOW_BYTES.fetch_add(total, Ordering::Relaxed);
+    }
+    Ok(entry.shadow.as_mut_ptr())
+}
+
 // SAFETY: invoked through the patched COM vtable of a live wrapped texture;
 // null `this` is rejected and the forwarded original Map call uses the saved
 // slot with the caller's arguments.
@@ -699,22 +721,10 @@ unsafe extern "system" fn mapped_texture_map(
         if pp_data.is_null() {
             None
         } else {
-            if entry.shadow.is_empty() {
-                let Some((_, _, total)) = mapped_texture_layout(&entry.desc) else {
-                    return E_INVALIDARG;
-                };
-                let reserved = MAPPED_SHADOW_BYTES.load(Ordering::Relaxed);
-                if reserved.saturating_add(total) > MAPPED_TEXTURE_SHADOWS_TOTAL_LIMIT {
-                    if !MAPPED_SHADOW_BUDGET_LOGGED.swap(true, Ordering::Relaxed) {
-                        crate::logging::warn(format_args!(
-                            "stage=mapped_texture_budget_exhausted requested={total} reserved={reserved} limit={MAPPED_TEXTURE_SHADOWS_TOTAL_LIMIT}"
-                        ));
-                    }
-                    return E_OUTOFMEMORY;
-                }
-                entry.shadow = vec![0u8; total];
-                MAPPED_SHADOW_BYTES.fetch_add(total, Ordering::Relaxed);
-            }
+            let shadow_ptr = match ensure_mapped_texture_shadow(entry) {
+                Ok(ptr) => ptr,
+                Err(hr) => return hr,
+            };
             entry.active = true;
             entry.mapped_subresource = subresource;
             if trace_mesh_hooks() {
@@ -732,7 +742,7 @@ unsafe extern "system" fn mapped_texture_map(
             }
             // SAFETY: `pp_data` was checked non-null and is the caller's
             // writable out pointer; the shadow stays owned by the map entry.
-            unsafe { *pp_data = entry.shadow.as_mut_ptr().cast::<c_void>() };
+            unsafe { *pp_data = shadow_ptr.cast::<c_void>() };
             Some(orig_map)
         }
     };
@@ -885,15 +895,53 @@ unsafe extern "system" fn mapped_texture_release(this: *mut c_void) -> u32 {
     result
 }
 
+// SAFETY: invoked through the patched COM vtable of a live wrapped texture;
+// null `this` is rejected. Non-buffers return their title VA or a bounded
+// CPU-side shadow pointer (matching Xbox UMA `GetGPUVirtualAddress` semantics).
+unsafe extern "system" fn mapped_texture_get_gpu_virtual_address(this: *mut c_void) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let key = this as usize;
+    let orig_get_gpu_va = {
+        let mut map = mapped_textures().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&key) else {
+            return 0;
+        };
+        if entry.title_va != 0 {
+            return entry.title_va;
+        }
+        if entry.desc.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER {
+            return match ensure_mapped_texture_shadow(entry) {
+                Ok(ptr) => ptr as u64,
+                Err(_) => 0,
+            };
+        }
+        entry.orig_get_gpu_va
+    };
+    if orig_get_gpu_va == 0 {
+        return 0;
+    }
+    // SAFETY: `orig_get_gpu_va` is the real `ID3D12Resource::GetGPUVirtualAddress`
+    // saved from this live resource's original vtable.
+    let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+        unsafe { std::mem::transmute(orig_get_gpu_va) };
+    // SAFETY: lock is released before calling into the host runtime.
+    unsafe { get_va_fn(this) }
+}
+
 /// Wraps a CPU-visible UMA texture whose `Map(ppData != NULL)` violates PC's
 /// opaque-layout rule: Map returns a shadow buffer and Unmap writes it back
 /// through `WriteToSubresource` (legal on a CPU-accessible custom heap).
+/// `GetGPUVirtualAddress` returns `title_va` when non-zero, or the bounded
+/// shadow pointer for non-buffers (Xbox UMA semantics).
 // SAFETY: `resource` is a live COM resource (or null, rejected) whose first
 // word is its vtable; the replacement table copies the original 17 slots and
 // is cached once per original vtable for the process lifetime.
 unsafe fn wrap_mapped_texture(
     resource: *mut c_void,
     desc: &mh_d3d12_raw::types::D3D12ResourceDesc,
+    title_va: u64,
 ) {
     if resource.is_null() || mapped_texture_layout(desc).is_none() {
         return;
@@ -911,12 +959,14 @@ unsafe fn wrap_mapped_texture(
         }
     }
     // SAFETY: `vtbl` is the live original resource vtable copied above; slots
-    // 2/8/9/12 are IUnknown::Release, Map, Unmap and WriteToSubresource.
-    let (orig_release, orig_map, orig_unmap, orig_write) = unsafe {
+    // 2/8/9/11/12 are IUnknown::Release, Map, Unmap, GetGPUVirtualAddress and
+    // WriteToSubresource.
+    let (orig_release, orig_map, orig_unmap, orig_get_gpu_va, orig_write) = unsafe {
         (
             *vtbl.add(2),
             *vtbl.add(8),
             *vtbl.add(9),
+            *vtbl.add(11),
             *vtbl.add(12),
         )
     };
@@ -934,6 +984,7 @@ unsafe fn wrap_mapped_texture(
             table[2] = mapped_texture_release as *const () as usize;
             table[8] = mapped_texture_map as *const () as usize;
             table[9] = mapped_texture_unmap as *const () as usize;
+            table[11] = mapped_texture_get_gpu_virtual_address as *const () as usize;
             let leaked = Box::into_raw(Box::new(table)) as *const usize as usize;
             tables.insert(vtbl as usize, leaked);
             leaked
@@ -947,7 +998,9 @@ unsafe fn wrap_mapped_texture(
                 orig_release,
                 orig_map,
                 orig_unmap,
+                orig_get_gpu_va,
                 orig_write_to_subresource: orig_write,
+                title_va,
                 desc: *desc,
                 shadow: Vec::new(),
                 active: false,
@@ -956,7 +1009,7 @@ unsafe fn wrap_mapped_texture(
         );
     }
     // SAFETY: the object's first word is its vtable pointer; the cached table
-    // keeps every original slot except Release/Map/Unmap.
+    // keeps every original slot except Release/Map/Unmap/GetGPUVirtualAddress.
     unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
 }
 
@@ -966,9 +1019,11 @@ unsafe fn wrap_mapped_texture(
 
 struct TitleVaMapState {
     orig_release: usize,
+    orig_get_gpu_va: usize,
     address: usize,
     size: usize,
     dimension: u32,
+    linear_texture: bool,
 }
 
 fn title_va_mapped_resources() -> &'static Mutex<HashMap<usize, TitleVaMapState>> {
@@ -1069,9 +1124,45 @@ unsafe extern "system" fn title_va_resource_release(this: *mut c_void) -> u32 {
     result
 }
 
+// SAFETY: invoked through the patched COM vtable of a live `DEFAULT`
+// `CreateResourceAtAddress` resource. Only linear non-buffer textures return
+// their title virtual address (Xbox UMA semantics); tiled textures and buffers
+// forward to the original host `GetGPUVirtualAddress`.
+unsafe extern "system" fn title_va_resource_get_gpu_virtual_address(this: *mut c_void) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let key = this as usize;
+    let orig_get_gpu_va = {
+        let map = title_va_mapped_resources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(state) = map.get(&key) else {
+            return 0;
+        };
+        if state.linear_texture
+            && state.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+            && state.address != 0
+        {
+            return state.address as u64;
+        }
+        state.orig_get_gpu_va
+    };
+    if orig_get_gpu_va == 0 {
+        return 0;
+    }
+    // SAFETY: `orig_get_gpu_va` is the real `ID3D12Resource::GetGPUVirtualAddress`
+    // saved from this resource's incoming vtable.
+    let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+        unsafe { std::mem::transmute(orig_get_gpu_va) };
+    // SAFETY: lock is released before forwarding to the host runtime.
+    unsafe { get_va_fn(this) }
+}
+
 /// Wraps a `DEFAULT`-heap `CreateResourceAtAddress` resource so `Map`/`Unmap`
-/// expose its title virtual address (Xbox UMA semantics) while keeping the GPU
-/// resource in `LOCAL` VRAM.
+/// (and `GetGPUVirtualAddress` for linear non-buffer textures only) expose its
+/// title virtual address (Xbox UMA semantics) while keeping the GPU resource
+/// in `LOCAL` VRAM.
 ///
 /// # Safety
 /// `resource` must be null or a live `ID3D12Resource*` whose first word is its
@@ -1081,6 +1172,7 @@ unsafe fn wrap_title_va_mapped_resource(
     address: u64,
     size: u64,
     dimension: u32,
+    linear_texture: bool,
 ) {
     if resource.is_null() || address == 0 {
         return;
@@ -1099,8 +1191,9 @@ unsafe fn wrap_title_va_mapped_resource(
             return;
         }
     }
-    // SAFETY: slot 2 is `IUnknown::Release` on `ID3D12Resource2`.
-    let orig_release = unsafe { *vtbl.add(2) };
+    // SAFETY: slot 2 is `IUnknown::Release` and slot 11 is
+    // `ID3D12Resource::GetGPUVirtualAddress` on `ID3D12Resource2`.
+    let (orig_release, orig_get_gpu_va) = unsafe { (*vtbl.add(2), *vtbl.add(11)) };
     let table_ptr = {
         let mut tables = title_va_mapped_vtables()
             .lock()
@@ -1114,6 +1207,7 @@ unsafe fn wrap_title_va_mapped_resource(
             table[2] = title_va_resource_release as *const () as usize;
             table[8] = title_va_resource_map as *const () as usize;
             table[9] = title_va_resource_unmap as *const () as usize;
+            table[11] = title_va_resource_get_gpu_virtual_address as *const () as usize;
             let leaked = Box::into_raw(Box::new(table)) as *const usize as usize;
             tables.insert(vtbl as usize, leaked);
             leaked
@@ -1127,14 +1221,16 @@ unsafe fn wrap_title_va_mapped_resource(
             key,
             TitleVaMapState {
                 orig_release,
+                orig_get_gpu_va,
                 address: address as usize,
                 size: size as usize,
                 dimension,
+                linear_texture,
             },
         );
     }
     // SAFETY: replaces the object's vtable pointer with our cached table that
-    // preserves every slot except Release/Map/Unmap.
+    // preserves every slot except Release/Map/Unmap/GetGPUVirtualAddress.
     unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
 }
 
@@ -1489,7 +1585,7 @@ unsafe fn create_committed_resource_cpu_mappable(
             let resource = unsafe { *out };
             // SAFETY: wraps CPU-visible UMA texture Map/Unmap for the title's
             // mapped-texture access pattern.
-            unsafe { wrap_mapped_texture(resource, &upload_desc) };
+            unsafe { wrap_mapped_texture(resource, &upload_desc, 0) };
         }
         return (hr, choice);
     }
@@ -1563,6 +1659,35 @@ pub(crate) fn log_console_topology_mapping(value: u32, mapped: u32) {
             logging::warn(format_args!(
                 "stage=console_pso_topology_unknown value={value} mapped={mapped}"
             ));
+        }
+    }
+}
+
+/// Synthesizes a `gs_6_6` rectangle-expansion geometry shader via
+/// `larp_shader::emit::rect_list_gs` for console `RECTANGLES` (`19`)
+/// pipelines that do not supply their own GS (reference:
+/// `refs/vodka/crates/larp-gpu/src/pipeline/host.rs`).
+fn build_rect_list_gs_if_needed(
+    console_topology: u32,
+    has_gs: bool,
+    vs_dxil: Option<&[u8]>,
+    ps_dxil: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if console_topology != CONSOLE_TOPOLOGY_TYPE_RECTANGLES || has_gs {
+        return None;
+    }
+    let vs = vs_dxil?;
+    match larp_shader::emit::rect_list_gs(vs, ps_dxil) {
+        Ok(gs) => Some(gs),
+        Err(err) => {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                logging::warn(format_args!(
+                    "stage=rect_gs_emit_failed reason=\"{}\"",
+                    sanitize_reason(&err.to_string())
+                ));
+            }
+            None
         }
     }
 }
@@ -4371,8 +4496,8 @@ const MAX_PLACED_BUFFER_VIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// Bounded cache for CPU-title-memory shadows read by GPU buffers. Kept
 /// separate from `MAX_PLACED_SHADOW_*` so placed buffer views cannot exhaust
 /// the title-memory shadow budget.
-const MAX_TITLE_SHADOW_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_TITLE_SHADOW_ENTRIES: usize = 1024;
+const MAX_TITLE_SHADOW_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TITLE_SHADOW_ENTRIES: usize = 8192;
 const MAX_TITLE_SHADOW_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TITLE_CBV_SHADOW_BYTES: u64 = 64 * 1024;
 /// Root SRV shadow window size and per-bind refresh span. Root SRVs rotate
@@ -7131,6 +7256,13 @@ fn title_shadow_cache() -> &'static Mutex<TitleShadowCache> {
     CACHE.get_or_init(|| Mutex::new(TitleShadowCache::default()))
 }
 
+pub(crate) fn has_retired_title_shadows() -> bool {
+    let cache = title_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    !cache.retired.is_empty()
+}
+
 /// Releases every retired title shadow buffer after the caller confirms all
 /// GPU queues are idle.
 pub(crate) unsafe fn harvest_retired_title_shadows() {
@@ -8308,6 +8440,86 @@ fn pulse_title_progress() {
     unsafe { std::ptr::write_volatile(flag as *mut u8, 1) };
 }
 
+static TITLE_HANG_PAUSE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static TITLE_HANG_PAUSE_PREV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Pure ref-counted enter step for the title hang-detector pause byte.
+///
+/// # Safety
+/// If `flag` is `Some(ptr)`, `ptr` must be valid, writable, and aligned for a
+/// single `u8` access.
+unsafe fn hang_pause_enter(
+    depth: &AtomicUsize,
+    prev: &std::sync::atomic::AtomicU8,
+    flag: Option<*mut u8>,
+) {
+    if depth.fetch_add(1, Ordering::AcqRel) == 0 {
+        if let Some(ptr) = flag {
+            // SAFETY: caller verified `ptr` points to a writable `u8`.
+            let old = unsafe { std::ptr::read_volatile(ptr) };
+            prev.store(old, Ordering::Release);
+            if old == 0 {
+                // SAFETY: caller verified `ptr` points to a writable `u8`.
+                unsafe { std::ptr::write_volatile(ptr, 1) };
+            }
+        }
+    }
+}
+
+/// Pure ref-counted exit step for the title hang-detector pause byte.
+///
+/// # Safety
+/// If `flag` is `Some(ptr)`, `ptr` must be valid, writable, and aligned for a
+/// single `u8` access.
+unsafe fn hang_pause_exit(
+    depth: &AtomicUsize,
+    prev: &std::sync::atomic::AtomicU8,
+    flag: Option<*mut u8>,
+) {
+    if depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if let Some(ptr) = flag {
+            if prev.load(Ordering::Acquire) == 0 {
+                // SAFETY: caller verified `ptr` points to a writable `u8`.
+                unsafe { std::ptr::write_volatile(ptr, 0) };
+            }
+        }
+    }
+}
+
+fn title_hang_pause_flag_ptr() -> Option<*mut u8> {
+    const TITLE_WATCHDOG_PAUSE_RVA: usize = 0x71b6330;
+    let base = crate::hle::runtime::main_image()?;
+    let flag = base.checked_add(TITLE_WATCHDOG_PAUSE_RVA)?;
+    let image_end = crate::hle::events::image_end_from_headers(base);
+    if image_end == 0 || flag >= image_end || !writable_range(flag as u64, 1) {
+        return None;
+    }
+    Some(flag as *mut u8)
+}
+
+/// RAII guard that sets title hang-detector pause byte (`0x71b6330`) while
+/// host shader translation or PSO compilation runs, preventing false
+/// per-thread heartbeat trips (`0x2215c35`).
+struct TitleHangDetectorPauseGuard {
+    flag: Option<*mut u8>,
+}
+
+impl TitleHangDetectorPauseGuard {
+    fn enter() -> Self {
+        let flag = title_hang_pause_flag_ptr();
+        // SAFETY: `title_hang_pause_flag_ptr` checks PE bounds and `writable_range`.
+        unsafe { hang_pause_enter(&TITLE_HANG_PAUSE_DEPTH, &TITLE_HANG_PAUSE_PREV, flag) };
+        Self { flag }
+    }
+}
+
+impl Drop for TitleHangDetectorPauseGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.flag` came from `title_hang_pause_flag_ptr`.
+        unsafe { hang_pause_exit(&TITLE_HANG_PAUSE_DEPTH, &TITLE_HANG_PAUSE_PREV, self.flag) };
+    }
+}
+
 fn log_pso_created_and_summary(host: &HostState, kind: &str) {
     let count = {
         let mut runtime = host.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -8446,6 +8658,7 @@ fn translate_shader_hashed(
     hash: &blake3::Hash,
     host: &HostState,
 ) -> Result<HostShader, String> {
+    let _hang_guard = TitleHangDetectorPauseGuard::enter();
     let hash_bytes: [u8; 32] = *hash.as_bytes();
     let hash_hex = shader_hash_hex(hash);
     let key = ShaderCacheKey::new(
@@ -8838,6 +9051,34 @@ fn graphics_pso_impl(
         }
     }
 
+    let vs_dxil = translated
+        .iter()
+        .find(|s| s.label == "vertex")
+        .map(|s| s.host.dxil.as_slice());
+    let ps_dxil = translated
+        .iter()
+        .find(|s| s.label == "pixel")
+        .map(|s| s.host.dxil.as_slice());
+    let rect_gs = build_rect_list_gs_if_needed(
+        console_topology,
+        local.gs.bytecode_length != 0,
+        vs_dxil,
+        ps_dxil,
+    );
+    if let Some(gs_bytes) = rect_gs.as_ref() {
+        local.gs = ShaderBytecode {
+            p_shader_bytecode: gs_bytes.as_ptr().cast::<c_void>(),
+            bytecode_length: gs_bytes.len(),
+        };
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            logging::info(format_args!(
+                "stage=rect_gs_attached gs_len={} hash={first_hash}",
+                gs_bytes.len()
+            ));
+        }
+    }
+
     let original: unsafe extern "system" fn(
         *mut c_void,
         *const GraphicsPipelineStateDesc,
@@ -8845,9 +9086,24 @@ fn graphics_pso_impl(
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(host.orig_graphics_pso) };
     // SAFETY: `this` is the real device, `local` is a full valid descriptor
-    // pointing at translated DXIL buffers and our root signature that all
-    // stay alive until this call returns.
-    let hr = unsafe { original(this, &local as *const _, riid, out) };
+    // pointing at translated DXIL buffers, optional `rect_gs`, and our root
+    // signature that all stay alive until this call returns.
+    let mut hr = unsafe { original(this, &local as *const _, riid, out) };
+    if hr < 0 && rect_gs.is_some() {
+        static RETRY_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if RETRY_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+            logging::warn(format_args!(
+                "stage=rect_gs_pso_retry hash={first_hash} hr=0x{:08x}",
+                hr as u32
+            ));
+        }
+        local.gs = ShaderBytecode {
+            p_shader_bytecode: ptr::null(),
+            bytecode_length: 0,
+        };
+        // SAFETY: same live device and descriptor without the synthesized GS.
+        hr = unsafe { original(this, &local as *const _, riid, out) };
+    }
     if hr < 0 {
         log_device_removed_reason(hr);
         log_pso_failure_and_summary(
@@ -9256,9 +9512,39 @@ unsafe fn pipeline_stream_impl(
             return E_INVALIDARG;
         }
     };
+    let console_topology = items
+        .iter()
+        .find(|it| it.typ == 14 && it.size >= 8)
+        .map(|it| {
+            // SAFETY: `parse_console_stream` validated `it.ptr..it.ptr+it.size`.
+            let raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) };
+            u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"))
+        })
+        .unwrap_or(0);
+    let has_gs = items
+        .iter()
+        .enumerate()
+        .any(|(i, it)| it.typ == 5 && item_shader[i].is_some());
+    let vs_dxil = shaders
+        .iter()
+        .zip(visibilities.iter())
+        .find(|(_, &v)| v == D3D12_SHADER_VISIBILITY_VERTEX)
+        .map(|(s, _)| s.dxil.as_slice());
+    let ps_dxil = shaders
+        .iter()
+        .zip(visibilities.iter())
+        .find(|(_, &v)| v == D3D12_SHADER_VISIBILITY_PIXEL)
+        .map(|(s, _)| s.dxil.as_slice());
+    let rect_gs = if !is_compute {
+        build_rect_list_gs_if_needed(console_topology, has_gs, vs_dxil, ps_dxil)
+    } else {
+        None
+    };
     let root_ptr = root.as_ptr() as usize as u64;
     let mut words: Vec<u64> = Vec::new();
     let mut wrote_root = false;
+    let mut wrote_rect_gs = false;
+    let mut rect_gs_word_offset: Option<usize> = None;
     for (idx, it) in items.iter().enumerate() {
         // SAFETY: `it.ptr..it.ptr+it.size` is inside the caller's stream.
         let raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) };
@@ -9276,6 +9562,20 @@ unsafe fn pipeline_stream_impl(
             sub[8..16].copy_from_slice(&p.to_le_bytes());
             sub[16..24].copy_from_slice(&n.to_le_bytes());
             append_stream_words(&mut words, &sub);
+        } else if it.typ == 5 && item_shader[idx].is_none() {
+            if let Some(gs_bytes) = rect_gs.as_ref() {
+                rect_gs_word_offset = Some(words.len());
+                let mut sub = [0u8; 24];
+                sub[0..4].copy_from_slice(&5u32.to_le_bytes());
+                let p = gs_bytes.as_ptr() as usize as u64;
+                let n = gs_bytes.len() as u64;
+                sub[8..16].copy_from_slice(&p.to_le_bytes());
+                sub[16..24].copy_from_slice(&n.to_le_bytes());
+                append_stream_words(&mut words, &sub);
+                wrote_rect_gs = true;
+            } else {
+                append_stream_words(&mut words, raw);
+            }
         } else if it.typ == 14 {
             let mut sub = raw.to_vec();
             if rewrite_console_topology_subobject(&mut sub) {
@@ -9294,6 +9594,28 @@ unsafe fn pipeline_stream_impl(
             append_stream_words(&mut words, raw);
         }
     }
+    if !wrote_rect_gs {
+        if let Some(gs_bytes) = rect_gs.as_ref() {
+            rect_gs_word_offset = Some(words.len());
+            let mut sub = [0u8; 24];
+            sub[0..4].copy_from_slice(&5u32.to_le_bytes());
+            let p = gs_bytes.as_ptr() as usize as u64;
+            let n = gs_bytes.len() as u64;
+            sub[8..16].copy_from_slice(&p.to_le_bytes());
+            sub[16..24].copy_from_slice(&n.to_le_bytes());
+            append_stream_words(&mut words, &sub);
+        }
+    }
+    if rect_gs_word_offset.is_some() {
+        static RECT_GS_STREAM_ATTACHED: AtomicU64 = AtomicU64::new(0);
+        let count = RECT_GS_STREAM_ATTACHED.fetch_add(1, Ordering::Relaxed) + 1;
+        if matches!(count, 1 | 10 | 100) || count.is_multiple_of(500) {
+            logging::info(format_args!(
+                "stage=rect_gs_attached kind=stream count={count} gs_len={} hash={first_hash_hex}",
+                rect_gs.as_ref().map_or(0, Vec::len)
+            ));
+        }
+    }
     if !wrote_root {
         let mut sub = [0u8; 16];
         sub[0..4].copy_from_slice(&0u32.to_le_bytes());
@@ -9310,9 +9632,24 @@ unsafe fn pipeline_stream_impl(
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_PIPELINE_STATE]) };
-    // SAFETY: all pointed-to buffers (`words`, translated DXIL, root signature)
-    // stay alive across the synchronous call.
-    let hr = unsafe { original(this, &pc_desc, riid, out) };
+    // SAFETY: all pointed-to buffers (`words`, translated DXIL, optional
+    // `rect_gs`, root signature) stay alive across the synchronous call.
+    let mut hr = unsafe { original(this, &pc_desc, riid, out) };
+    if hr < 0 {
+        if let Some(gs_word_off) = rect_gs_word_offset {
+            static RETRY_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if RETRY_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                logging::warn(format_args!(
+                    "stage=rect_gs_pso_retry kind=stream hash={first_hash_hex} hr=0x{:08x}",
+                    hr as u32
+                ));
+            }
+            words[gs_word_off + 1] = 0;
+            words[gs_word_off + 2] = 0;
+            // SAFETY: same live device and stream with the GS bytecode cleared.
+            hr = unsafe { original(this, &pc_desc, riid, out) };
+        }
+    }
     if hr < 0 {
         log_device_removed_reason(hr);
         if std::env::var_os("ATOLE_D3D12_DEBUG").is_some() {
@@ -9454,6 +9791,7 @@ unsafe extern "system" fn hook_create_pipeline_state_console(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _hang_guard = TitleHangDetectorPauseGuard::enter();
     match std::panic::catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: args obey the console device `CreatePipelineState` contract.
         unsafe {
@@ -9479,6 +9817,7 @@ unsafe extern "system" fn hook_create_graphics_pipeline_state(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _hang_guard = TitleHangDetectorPauseGuard::enter();
     match std::panic::catch_unwind(AssertUnwindSafe(|| {
         graphics_pso_impl(this, desc, riid, out)
     })) {
@@ -9496,6 +9835,7 @@ unsafe extern "system" fn hook_create_compute_pipeline_state(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _hang_guard = TitleHangDetectorPauseGuard::enter();
     match std::panic::catch_unwind(AssertUnwindSafe(|| {
         compute_pso_impl(this, desc, riid, out)
     })) {
@@ -10338,7 +10678,7 @@ unsafe extern "system" fn hook_console_create_at_address(
     if hr >= 0 && !created.is_null() {
         if used_kind == "uma" {
             // SAFETY: created is the live CPU-visible UMA texture.
-            unsafe { wrap_mapped_texture(created, &final_desc) };
+            unsafe { wrap_mapped_texture(created, &final_desc, address) };
         }
         // SAFETY: `created` is the live resource just created by this device
         // and `final_desc` is a readable local description.
@@ -10372,6 +10712,7 @@ unsafe extern "system" fn hook_console_create_at_address(
                     address,
                     backing_size,
                     final_desc.dimension,
+                    linear_texture,
                 );
             }
         }
@@ -13121,6 +13462,7 @@ unsafe extern "system" fn hook_create_pipeline_state(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _hang_guard = TitleHangDetectorPauseGuard::enter();
     // SAFETY: `this`, `desc`, `riid` and `out` are the arguments of PC
     // ID3D12Device2::CreatePipelineState (slot 47) or the console
     // `create_stream` method (slot 86); the bridge parses the stream, routes
@@ -14032,6 +14374,13 @@ mod tests {
     }
 
     #[test]
+    fn rect_list_gs_skips_non_rect_or_existing_gs() {
+        assert!(build_rect_list_gs_if_needed(3, false, Some(&[1, 2, 3]), None).is_none());
+        assert!(build_rect_list_gs_if_needed(19, true, Some(&[1, 2, 3]), None).is_none());
+        assert!(build_rect_list_gs_if_needed(19, false, None, None).is_none());
+    }
+
+    #[test]
     fn console_format_codes_remap_in_pso_stream_and_legacy_desc() {
         let mut rt = [15u32, 118, 119, 120, 10, 0, 0, 0, 0, 4]
             .into_iter()
@@ -14339,7 +14688,7 @@ mod tests {
         };
         let res_ptr = (&mut res as *mut MockResource).cast::<c_void>();
         // SAFETY: `res` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
-        unsafe { wrap_title_va_mapped_resource(res_ptr, backing_addr, 256, RESOURCE_DIMENSION_TEXTURE2D) };
+        unsafe { wrap_title_va_mapped_resource(res_ptr, backing_addr, 256, RESOURCE_DIMENSION_TEXTURE2D, false) };
 
         let mut mapped: *mut c_void = ptr::null_mut();
         // SAFETY: patched slot 8 is `title_va_resource_map`.
@@ -14367,6 +14716,223 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&(res_ptr as usize));
         assert!(!still_tracked);
+    }
+
+    #[test]
+    fn title_va_mapped_resource_preserves_original_get_gpu_va() {
+        unsafe extern "system" fn mock_release(_this: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn mock_get_gpu_va(_this: *mut c_void) -> u64 {
+            0xDEAD_BEEF_0000
+        }
+        #[repr(C)]
+        struct MockResource {
+            vtbl: *const usize,
+        }
+        let mut vtbl = [0usize; RESOURCE_VTABLE_SLOTS];
+        vtbl[2] = mock_release as *const () as usize;
+        vtbl[11] = mock_get_gpu_va as *const () as usize;
+
+        let mut backing = vec![0u8; 256];
+        let backing_addr = backing.as_mut_ptr() as u64;
+
+        // 1. Tiled texture (`linear_texture = false`) forwards to orig_get_gpu_va.
+        let mut tiled_tex = MockResource {
+            vtbl: vtbl.as_ptr(),
+        };
+        let tiled_tex_ptr = (&mut tiled_tex as *mut MockResource).cast::<c_void>();
+        // SAFETY: `tiled_tex` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
+        unsafe {
+            wrap_title_va_mapped_resource(
+                tiled_tex_ptr,
+                backing_addr,
+                256,
+                RESOURCE_DIMENSION_TEXTURE2D,
+                false,
+            )
+        };
+        let tiled_va = unsafe {
+            let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*tiled_tex.vtbl.add(11));
+            get_va_fn(tiled_tex_ptr)
+        };
+        assert_eq!(tiled_va, 0xDEAD_BEEF_0000);
+        unsafe {
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*tiled_tex.vtbl.add(2));
+            assert_eq!(rel_fn(tiled_tex_ptr), 0);
+        }
+
+        // 2. Linear texture (`linear_texture = true`) returns title backing VA.
+        let mut linear_tex = MockResource {
+            vtbl: vtbl.as_ptr(),
+        };
+        let linear_tex_ptr = (&mut linear_tex as *mut MockResource).cast::<c_void>();
+        // SAFETY: `linear_tex` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
+        unsafe {
+            wrap_title_va_mapped_resource(
+                linear_tex_ptr,
+                backing_addr,
+                256,
+                RESOURCE_DIMENSION_TEXTURE2D,
+                true,
+            )
+        };
+        let linear_va = unsafe {
+            let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*linear_tex.vtbl.add(11));
+            get_va_fn(linear_tex_ptr)
+        };
+        assert_eq!(linear_va, backing_addr);
+        unsafe {
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*linear_tex.vtbl.add(2));
+            assert_eq!(rel_fn(linear_tex_ptr), 0);
+        }
+
+        // 3. Buffer (`linear_texture = true`, `BUFFER`) forwards to orig_get_gpu_va.
+        let mut buf = MockResource {
+            vtbl: vtbl.as_ptr(),
+        };
+        let buf_ptr = (&mut buf as *mut MockResource).cast::<c_void>();
+        // SAFETY: `buf` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
+        unsafe {
+            wrap_title_va_mapped_resource(
+                buf_ptr,
+                backing_addr,
+                256,
+                mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+                true,
+            )
+        };
+        let buf_va = unsafe {
+            let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*buf.vtbl.add(11));
+            get_va_fn(buf_ptr)
+        };
+        assert_eq!(buf_va, 0xDEAD_BEEF_0000);
+        unsafe {
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*buf.vtbl.add(2));
+            assert_eq!(rel_fn(buf_ptr), 0);
+        }
+    }
+
+    #[test]
+    fn mapped_texture_get_gpu_va_returns_title_va_or_bounded_shadow() {
+        unsafe extern "system" fn mock_release(_this: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn mock_get_gpu_va(_this: *mut c_void) -> u64 {
+            0
+        }
+        #[repr(C)]
+        struct MockResource {
+            vtbl: *const usize,
+        }
+        let mut vtbl = [0usize; RESOURCE_VTABLE_SLOTS];
+        vtbl[2] = mock_release as *const () as usize;
+        vtbl[11] = mock_get_gpu_va as *const () as usize;
+
+        let desc = mh_d3d12_raw::types::D3D12ResourceDesc {
+            dimension: RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 41,
+            sample_desc: mh_d3d12_raw::types::DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0,
+            flags: 0,
+        };
+        let expected_bytes = mapped_texture_layout(&desc).expect("valid layout").2;
+
+        // Case 1: explicit title_va != 0 returns title_va without allocating shadow.
+        let mut tex_with_va = MockResource {
+            vtbl: vtbl.as_ptr(),
+        };
+        let tex_with_va_ptr = (&mut tex_with_va as *mut MockResource).cast::<c_void>();
+        let title_va = 0x1_0000_2000u64;
+        // SAFETY: `tex_with_va` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
+        unsafe { wrap_mapped_texture(tex_with_va_ptr, &desc, title_va) };
+        let got_va = unsafe {
+            let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*tex_with_va.vtbl.add(11));
+            get_va_fn(tex_with_va_ptr)
+        };
+        assert_eq!(got_va, title_va);
+        unsafe {
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*tex_with_va.vtbl.add(2));
+            assert_eq!(rel_fn(tex_with_va_ptr), 0);
+        }
+
+        // Case 2: title_va == 0 allocates a writable bounded shadow buffer freed on Release.
+        let before_bytes = MAPPED_SHADOW_BYTES.load(Ordering::Relaxed);
+        let mut tex_shadow = MockResource {
+            vtbl: vtbl.as_ptr(),
+        };
+        let tex_shadow_ptr = (&mut tex_shadow as *mut MockResource).cast::<c_void>();
+        // SAFETY: `tex_shadow` has a valid `RESOURCE_VTABLE_SLOTS` mock vtable.
+        unsafe { wrap_mapped_texture(tex_shadow_ptr, &desc, 0) };
+        let shadow_addr = unsafe {
+            let get_va_fn: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*tex_shadow.vtbl.add(11));
+            get_va_fn(tex_shadow_ptr)
+        };
+        assert_ne!(shadow_addr, 0);
+        assert!(MAPPED_SHADOW_BYTES.load(Ordering::Relaxed) >= before_bytes + expected_bytes);
+        // SAFETY: `shadow_addr` points to the entry's writable `expected_bytes` shadow buffer.
+        unsafe { ptr::write_bytes(shadow_addr as *mut u8, 0xAB, expected_bytes) };
+        unsafe {
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*tex_shadow.vtbl.add(2));
+            assert_eq!(rel_fn(tex_shadow_ptr), 0);
+        }
+        assert_eq!(MAPPED_SHADOW_BYTES.load(Ordering::Relaxed), before_bytes);
+    }
+
+    #[test]
+    fn title_hang_pause_refcounts_and_preserves_initial_value() {
+        let depth = AtomicUsize::new(0);
+        let prev = std::sync::atomic::AtomicU8::new(0);
+        let mut flag: u8 = 0;
+        let ptr = &mut flag as *mut u8;
+
+        // SAFETY: `ptr` points to live local `u8`.
+        unsafe {
+            hang_pause_enter(&depth, &prev, Some(ptr));
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            assert_eq!(flag, 1);
+
+            hang_pause_enter(&depth, &prev, Some(ptr));
+            assert_eq!(depth.load(Ordering::Acquire), 2);
+            assert_eq!(flag, 1);
+
+            hang_pause_exit(&depth, &prev, Some(ptr));
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            assert_eq!(flag, 1);
+
+            hang_pause_exit(&depth, &prev, Some(ptr));
+            assert_eq!(depth.load(Ordering::Acquire), 0);
+            assert_eq!(flag, 0);
+        }
+
+        // Preserve pre-existing paused state (`flag == 1`).
+        flag = 1;
+        // SAFETY: `ptr` points to live local `u8`.
+        unsafe {
+            hang_pause_enter(&depth, &prev, Some(ptr));
+            assert_eq!(flag, 1);
+            hang_pause_exit(&depth, &prev, Some(ptr));
+            assert_eq!(depth.load(Ordering::Acquire), 0);
+            assert_eq!(flag, 1);
+        }
     }
 
     #[test]
@@ -15211,7 +15777,8 @@ mod tests {
     fn title_shadow_budget_evicts_lru_into_retired_until_harvest() {
         let mut cache = TitleShadowCache::default();
         let chunk = MAX_TITLE_SHADOW_ENTRY_BYTES;
-        for index in 0..4u64 {
+        let chunks = MAX_TITLE_SHADOW_BYTES / chunk;
+        for index in 0..chunks {
             let key = (0x1000 + index, chunk);
             assert_eq!(
                 test_reserve_commit(&mut cache, key, chunk, index as usize + 1),

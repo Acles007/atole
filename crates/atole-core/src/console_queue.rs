@@ -614,7 +614,13 @@ unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u
             unsafe { std::mem::transmute(entry) };
         let pc_fence = unsafe { crate::console_fence::resolve_pc_fence(fence) };
         // SAFETY: forwarding the console call to the real PC queue.
-        unsafe { pc_signal(pc_queue, pc_fence, value) }
+        let hr = unsafe { pc_signal(pc_queue, pc_fence, value) };
+        if hr >= 0 {
+            // SAFETY: updates the title-visible fence mirror when the GPU
+            // finishes `value` so `mwaitx` loops wake promptly.
+            unsafe { crate::console_fence::track_gpu_signal(fence, value) };
+        }
+        hr
     }));
     result.unwrap_or_else(|_| {
         log_panic("signal");

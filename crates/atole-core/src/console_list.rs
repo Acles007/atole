@@ -315,6 +315,25 @@ unsafe fn pc_of(this: *mut ConsoleList) -> *mut c_void {
 // ---------------------------------------------------------------------------
 
 static SHADOW_MESH_SKIPS: AtomicU64 = AtomicU64::new(0);
+static DRAW_INSTANCED_CALLS: AtomicU64 = AtomicU64::new(0);
+static DRAW_INDEXED_CALLS: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_MESH_CALLS: AtomicU64 = AtomicU64::new(0);
+static EXECUTE_INDIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn record_draw_summary(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+    let total = TOTAL_DRAW_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(total, 1 | 64 | 512) || total.is_multiple_of(4096) {
+        crate::logging::info(format_args!(
+            "stage=draw_summary draw_instanced={} draw_indexed={} execute_indirect={} dispatch_mesh={}",
+            DRAW_INSTANCED_CALLS.load(Ordering::Relaxed),
+            DRAW_INDEXED_CALLS.load(Ordering::Relaxed),
+            EXECUTE_INDIRECT_CALLS.load(Ordering::Relaxed),
+            DISPATCH_MESH_CALLS.load(Ordering::Relaxed),
+        ));
+    }
+}
 
 /// Diagnostic count of mesh draws omitted by the far-shadow guard.
 pub fn shadow_mesh_skipped_count() -> u64 {
@@ -1143,6 +1162,7 @@ unsafe extern "system" fn list_draw_instanced(
         if pc.is_null() {
             return;
         }
+        record_draw_summary(&DRAW_INSTANCED_CALLS);
         crate::mh_bridge::flush_pending_if_any(pc);
         crate::mh_bridge::flush_emu_state_if_active(pc);
         let _ = pc_call!(
@@ -1176,6 +1196,7 @@ unsafe extern "system" fn list_draw_indexed_instanced(
         if pc.is_null() {
             return;
         }
+        record_draw_summary(&DRAW_INDEXED_CALLS);
         crate::mh_bridge::flush_pending_if_any(pc);
         crate::mh_bridge::flush_emu_state_if_active(pc);
         let _ = pc_call!(
@@ -1266,6 +1287,14 @@ unsafe fn dispatch_mesh_core(this: *mut ConsoleList, x: u32, y: u32, z: u32) {
     if pc.is_null() {
         return;
     }
+    let calls = DISPATCH_MESH_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    TOTAL_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    if matches!(calls, 1 | 10 | 100) || calls.is_multiple_of(1024) {
+        crate::logging::info(format_args!(
+            "stage=dispatch_mesh_summary calls={calls} skipped_shadow={} x={x} y={y} z={z}",
+            SHADOW_MESH_SKIPS.load(Ordering::Relaxed)
+        ));
+    }
     if shadow_mesh_should_skip(this) {
         SHADOW_MESH_SKIPS.fetch_add(1, Ordering::Relaxed);
         if trace_on() {
@@ -1333,6 +1362,7 @@ unsafe extern "system" fn list_execute_indirect(
         if pc.is_null() {
             return;
         }
+        record_draw_summary(&EXECUTE_INDIRECT_CALLS);
         crate::mh_bridge::flush_pending_if_any(pc);
         if signature.is_null() {
             if log_slot_once(slot) {
@@ -1822,18 +1852,35 @@ static INDEX_SHADOW_TRACE_LOGGED: AtomicU32 = AtomicU32::new(0);
 static VERTEX_SHADOW_TRACE_LOGGED: AtomicU32 = AtomicU32::new(0);
 static ROOT_SHADOW_TRACE_LOGGED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+fn buffer_view_within_backing(remaining: Option<u64>, location: u64, len: u64) -> bool {
+    if location.checked_add(len).is_none() {
+        return false;
+    }
+    match remaining {
+        Some(rem) => len <= rem,
+        // Raw XMem/CPU-GPU shared buffers have no placed-resource backing
+        // entry; `shadow_title_buffer_va` validates process readability via
+        // VirtualQuery and enforces the bounded per-entry / cache caps.
+        None => true,
+    }
+}
+
 /// Shadows a title VA backing a vertex/index buffer view when the whole view
-/// range fits inside the registered title backing. Returns `None` so the
-/// caller keeps the existing translation path (and warning) on failure.
+/// range fits inside the registered title backing (or is a raw XMem-backed
+/// buffer whose readability and size caps `shadow_title_buffer_va` validates).
+/// Returns `None` so the caller keeps the existing translation path (and
+/// warning) on failure.
 // SAFETY: `location` is a title GPU virtual address provided by the title.
 unsafe fn shadow_buffer_view_va(location: u64, size_in_bytes: u32, kind: &str) -> Option<u64> {
     if location == 0 || size_in_bytes == 0 {
         return None;
     }
     let len = u64::from(size_in_bytes);
-    let fits = crate::mh_bridge::title_va_backing_remaining(location).is_some_and(|remaining| {
-        len <= remaining && location.checked_add(len).is_some()
-    });
+    let fits = buffer_view_within_backing(
+        crate::mh_bridge::title_va_backing_remaining(location),
+        location,
+        len,
+    );
     if !fits {
         let logged = if kind == "index" {
             &INDEX_SHADOW_RANGE_LOGGED
@@ -1847,9 +1894,9 @@ unsafe fn shadow_buffer_view_va(location: u64, size_in_bytes: u32, kind: &str) -
         }
         return None;
     }
-    // SAFETY: `location..location+len` lies inside the registered title
-    // backing (validated above); `shadow_title_buffer_va` re-validates process
-    // readability before copying into an owned upload buffer.
+    // SAFETY: `shadow_title_buffer_va` validates process readability
+    // (`readable_range`) and bounded shadow caps before copying into an owned
+    // upload buffer.
     unsafe { crate::d3d12_host::shadow_title_buffer_va(location, len, kind) }
 }
 
@@ -4158,5 +4205,15 @@ mod tests {
             cl, false, 0
         ));
         atole_mh::track::on_cmd_destroyed(cl);
+    }
+
+    #[test]
+    fn buffer_view_within_backing_allows_raw_xmem_and_checks_placed_bounds() {
+        assert!(buffer_view_within_backing(Some(1024), 0x1000, 1024));
+        assert!(buffer_view_within_backing(Some(1024), 0x1000, 512));
+        assert!(!buffer_view_within_backing(Some(1024), 0x1000, 1025));
+        assert!(buffer_view_within_backing(None, 0x000d_04a0_2400, 1_179_648));
+        assert!(!buffer_view_within_backing(None, u64::MAX - 8, 16));
+        assert!(!buffer_view_within_backing(Some(64), u64::MAX - 8, 16));
     }
 }

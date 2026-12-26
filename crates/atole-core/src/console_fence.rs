@@ -38,6 +38,7 @@ const SLOT_SIGNAL: usize = 10;
 const SLOT_GET_CREATION_FLAGS: usize = 11;
 const SLOT_GET_GPU_VIRTUAL_ADDRESS: usize = 12;
 
+const PC_SLOT_ADD_REF: usize = 1;
 const PC_SLOT_RELEASE: usize = 2;
 const PC_SLOT_GET_DEVICE: usize = 7;
 const PC_SLOT_GET_COMPLETED_VALUE: usize = 8;
@@ -170,6 +171,110 @@ unsafe fn refresh_mirror(this: *mut c_void) {
         let completed = unsafe { get_completed(object.pc_fence) };
         object.value_mirror.store(completed, Ordering::Release);
     }
+}
+
+fn mirror_wake_event() -> usize {
+    static EVENT: OnceLock<usize> = OnceLock::new();
+    *EVENT.get_or_init(|| {
+        // SAFETY: creates a process-lifetime unnamed auto-reset Win32 event.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                ptr::null(),
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        handle as usize
+    })
+}
+
+fn refresh_all_mirrors() {
+    with_registry(|map| {
+        for &console_addr in map.keys() {
+            // SAFETY: `release()` removes the entry under this same mutex
+            // before dropping `Box<ConsoleFence>`, so every key is live.
+            unsafe { refresh_mirror(console_addr as *mut c_void) };
+        }
+    });
+}
+
+fn ensure_mirror_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let event = mirror_wake_event();
+    if event == 0 {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("atole-fence-mirror".to_string())
+            .spawn(move || {
+                let handle = event as *mut c_void;
+                loop {
+                    refresh_all_mirrors();
+                    // SAFETY: `event` is a live process-lifetime auto-reset Win32 event.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::WaitForSingleObject(handle, 4);
+                    }
+                }
+            });
+    });
+}
+
+/// Registers a GPU queue signal so `ConsoleFence::value_mirror` updates as
+/// soon as the GPU completes `value` (required for title `mwaitx` loops on
+/// `GetGpuVirtualAddress()`).
+///
+/// # Safety
+/// `fence` may be null or any COM pointer; only registered live
+/// `ConsoleFence` wrappers are accessed.
+pub(crate) unsafe fn track_gpu_signal(fence: *mut c_void, value: u64) {
+    if fence.is_null() {
+        return;
+    }
+    let pc_fence = with_registry(|map| {
+        let pc = map.get(&(fence as usize)).copied()?;
+        let pc_ptr = pc as *mut c_void;
+        // SAFETY: `pc_ptr` is alive while `registry()` holds its entry; AddRef
+        // keeps it valid after the lock is dropped.
+        if let Some(add_ref_entry) = unsafe { pc_slot(pc_ptr, PC_SLOT_ADD_REF) } {
+            let add_ref_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                unsafe { std::mem::transmute(add_ref_entry) };
+            unsafe { add_ref_fn(pc_ptr) };
+        }
+        Some(pc_ptr)
+    });
+    let Some(pc_fence) = pc_fence else {
+        return;
+    };
+    ensure_mirror_thread();
+    let event = mirror_wake_event();
+    if event != 0 {
+        if let Some(entry) = unsafe { pc_slot(pc_fence, PC_SLOT_SET_EVENT_ON_COMPLETION) } {
+            // SAFETY: PC slot 9 is ID3D12Fence::SetEventOnCompletion; the
+            // `registry()` lock is NOT held across this call.
+            let pc_set: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT =
+                unsafe { std::mem::transmute(entry) };
+            let _ = unsafe { pc_set(pc_fence, value, event as *mut c_void) };
+        }
+        // SAFETY: wake the mirror thread to refresh completed values promptly.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void);
+        }
+    }
+    // SAFETY: balances the AddRef taken under `with_registry`.
+    if let Some(release_entry) = unsafe { pc_slot(pc_fence, PC_SLOT_RELEASE) } {
+        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(release_entry) };
+        unsafe { release_fn(pc_fence) };
+    }
+    // Fast path if the fence already completed before SetEventOnCompletion.
+    with_registry(|map| {
+        if map.contains_key(&(fence as usize)) {
+            // SAFETY: still registered under this lock.
+            unsafe { refresh_mirror(fence) };
+        }
+    });
 }
 
 unsafe extern "system" fn query_interface(
@@ -369,6 +474,7 @@ unsafe extern "system" fn get_gpu_virtual_address(this: *mut c_void) -> u64 {
     if this.is_null() {
         return 0;
     }
+    ensure_mirror_thread();
     // SAFETY: `this` is our live boxed ConsoleFence.
     let object = unsafe { &*(this as *const ConsoleFence) };
     unsafe { refresh_mirror(this) };
@@ -533,5 +639,65 @@ mod tests {
             FUNCTIONS.0[SLOT_GET_GPU_VIRTUAL_ADDRESS] as usize,
             get_gpu_virtual_address as *const () as usize
         );
+    }
+
+    #[test]
+    fn refresh_all_mirrors_updates_gpu_va_mirror_value() {
+        static MOCK_COMPLETED: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn mock_add_ref(_this: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn mock_release(_this: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn mock_get_completed(_this: *mut c_void) -> u64 {
+            MOCK_COMPLETED.load(Ordering::Acquire)
+        }
+        unsafe extern "system" fn mock_set_event(
+            _this: *mut c_void,
+            _val: u64,
+            _ev: *mut c_void,
+        ) -> HRESULT {
+            S_OK
+        }
+        let mut mock_vtbl = [ptr::null::<()>(); 11];
+        mock_vtbl[PC_SLOT_ADD_REF] = mock_add_ref as *const ();
+        mock_vtbl[PC_SLOT_RELEASE] = mock_release as *const ();
+        mock_vtbl[PC_SLOT_GET_COMPLETED_VALUE] = mock_get_completed as *const ();
+        mock_vtbl[PC_SLOT_SET_EVENT_ON_COMPLETION] = mock_set_event as *const ();
+
+        #[repr(C)]
+        struct MockPcFence {
+            vtbl: *const *const (),
+        }
+        let mut pc_fence = MockPcFence {
+            vtbl: mock_vtbl.as_ptr(),
+        };
+        let pc_ptr = (&mut pc_fence as *mut MockPcFence).cast::<c_void>();
+
+        let console = Box::into_raw(Box::new(ConsoleFence {
+            functions: FUNCTIONS.0.as_ptr(),
+            bits: 0,
+            refs: AtomicU32::new(1),
+            pc_fence: pc_ptr,
+            flags: 0,
+            value_mirror: AtomicU64::new(0),
+        })) as *mut c_void;
+
+        with_registry(|map| {
+            map.insert(console as usize, pc_ptr as usize);
+        });
+
+        MOCK_COMPLETED.store(0, Ordering::Release);
+        let mirror_ptr = unsafe { get_gpu_virtual_address(console) } as *const AtomicU64;
+        assert!(!mirror_ptr.is_null());
+        assert_eq!(unsafe { (*mirror_ptr).load(Ordering::Acquire) }, 0);
+
+        MOCK_COMPLETED.store(42, Ordering::Release);
+        refresh_all_mirrors();
+        assert_eq!(unsafe { (*mirror_ptr).load(Ordering::Acquire) }, 42);
+
+        // SAFETY: cleans up registry and releases our synthetic ConsoleFence.
+        assert_eq!(unsafe { release(console) }, 0);
     }
 }

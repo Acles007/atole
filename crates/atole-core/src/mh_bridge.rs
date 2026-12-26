@@ -1510,15 +1510,19 @@ pub unsafe fn register_title_va_backing(
     if title_va == 0 || resource.is_null() {
         return;
     }
-    // SAFETY: caller guarantees `resource` is a live ID3D12Resource.
-    let gpu_va = unsafe {
-        let vtbl = *(resource as *const *const usize);
-        if vtbl.is_null() {
-            return;
+    let gpu_va = if desc.dimension == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER {
+        // SAFETY: caller guarantees `resource` is a live ID3D12Resource.
+        unsafe {
+            let vtbl = *(resource as *const *const usize);
+            if vtbl.is_null() {
+                return;
+            }
+            let get_va: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(*vtbl.add(11));
+            get_va(resource)
         }
-        let get_va: unsafe extern "system" fn(*mut c_void) -> u64 =
-            std::mem::transmute(*vtbl.add(11));
-        get_va(resource)
+    } else {
+        0
     };
     let previous = {
         let Ok(mut map) = title_va_map().write() else {

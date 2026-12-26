@@ -449,9 +449,8 @@ fn log_exception_unwind(context_ptr: *const c_void, main_image_base: usize) {
         );
         frame += 1;
         let mut image_base = 0usize;
-        let mut history: usize = 0;
-        // SAFETY: lookup only consults the loaded module table.
-        let func = unsafe { lookup(control_pc, &mut image_base, &mut history as *mut usize as *mut c_void) };
+        // SAFETY: lookup only consults the loaded module table when history_table is NULL.
+        let func = unsafe { lookup(control_pc, &mut image_base, std::ptr::null_mut()) };
         if func.is_null() {
             let rsp = read_reg(&ctx, CTX_RSP);
             if rsp == 0 || !readable(rsp, 8) {
@@ -491,7 +490,261 @@ fn log_exception_unwind(context_ptr: *const c_void, main_image_base: usize) {
     }
 }
 
+#[repr(C)]
+struct ThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_thread_id: u32,
+    th32_owner_process_id: u32,
+    tp_base_pri: i32,
+    tp_delta_pri: i32,
+    dw_flags: u32,
+}
+
+fn resolve_kernel32_fn(name: *const u8) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let wide: Vec<u16> = "kernel32.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: kernel32.dll is loaded in every Windows process and `wide` is NUL-terminated.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: `module` is a live HMODULE and `name` is a NUL-terminated export name.
+    let proc = unsafe { GetProcAddress(module, name) }?;
+    Some(proc as *const () as usize)
+}
+
+fn dump_other_threads_on_av(stderr: &mut std::io::Stderr, main_image_base: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if std::env::var_os("ATOLE_DUMP_THREADS_ON_AV").is_none() {
+        return;
+    }
+    static DUMPED: AtomicBool = AtomicBool::new(false);
+    if DUMPED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    dump_other_threads_snapshot(stderr, main_image_base);
+}
+
+fn maybe_spawn_timed_thread_probe() {
+    let Some(secs) = std::env::var("ATOLE_DUMP_THREADS_AT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+    else {
+        return;
+    };
+    let secs = secs.clamp(1, 600);
+    let _ = std::thread::Builder::new()
+        .name("atole-thread-probe".to_owned())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let base = MAIN_IMAGE_BASE.load(Ordering::Acquire);
+            let mut stderr = std::io::stderr();
+            let _ = writeln!(stderr, "stage=thread_probe_begin secs={secs}");
+            dump_other_threads_snapshot(&mut stderr, base);
+            let _ = writeln!(stderr, "stage=thread_probe_end secs={secs}");
+        });
+}
+
+fn dump_other_threads_snapshot(stderr: &mut std::io::Stderr, main_image_base: usize) {
+    type CreateSnapshotFn = unsafe extern "system" fn(u32, u32) -> *mut c_void;
+    type Thread32Fn = unsafe extern "system" fn(*mut c_void, *mut ThreadEntry32) -> i32;
+    type OpenThreadFn = unsafe extern "system" fn(u32, i32, u32) -> *mut c_void;
+    type SuspendResumeFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type GetThreadContextFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+    type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    let (Some(create_snap_addr), Some(first_addr), Some(next_addr), Some(open_addr)) = (
+        resolve_kernel32_fn(c"CreateToolhelp32Snapshot".as_ptr().cast()),
+        resolve_kernel32_fn(c"Thread32First".as_ptr().cast()),
+        resolve_kernel32_fn(c"Thread32Next".as_ptr().cast()),
+        resolve_kernel32_fn(c"OpenThread".as_ptr().cast()),
+    ) else {
+        return;
+    };
+    let (Some(suspend_addr), Some(resume_addr), Some(get_ctx_addr), Some(close_addr)) = (
+        resolve_kernel32_fn(c"SuspendThread".as_ptr().cast()),
+        resolve_kernel32_fn(c"ResumeThread".as_ptr().cast()),
+        resolve_kernel32_fn(c"GetThreadContext".as_ptr().cast()),
+        resolve_kernel32_fn(c"CloseHandle".as_ptr().cast()),
+    ) else {
+        return;
+    };
+    let (Some(lookup_addr), Some(unwind_addr)) = (
+        resolve_ntdll_fn(c"RtlLookupFunctionEntry".as_ptr().cast()),
+        resolve_ntdll_fn(c"RtlVirtualUnwind".as_ptr().cast()),
+    ) else {
+        return;
+    };
+
+    // SAFETY: all resolved with documented Win32/ntdll signatures.
+    let create_snap: CreateSnapshotFn = unsafe { std::mem::transmute(create_snap_addr) };
+    let thread_first: Thread32Fn = unsafe { std::mem::transmute(first_addr) };
+    let thread_next: Thread32Fn = unsafe { std::mem::transmute(next_addr) };
+    let open_thread: OpenThreadFn = unsafe { std::mem::transmute(open_addr) };
+    let suspend_thread: SuspendResumeFn = unsafe { std::mem::transmute(suspend_addr) };
+    let resume_thread: SuspendResumeFn = unsafe { std::mem::transmute(resume_addr) };
+    let get_ctx: GetThreadContextFn = unsafe { std::mem::transmute(get_ctx_addr) };
+    let close_handle: CloseHandleFn = unsafe { std::mem::transmute(close_addr) };
+    let lookup: RtlLookupFunctionEntryFn = unsafe { std::mem::transmute(lookup_addr) };
+    let virtual_unwind: RtlVirtualUnwindFn = unsafe { std::mem::transmute(unwind_addr) };
+
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME_AND_GET_CONTEXT: u32 = 0x000A;
+    const CONTEXT_CONTROL_AND_INTEGER_AMD64: u32 = 0x0010_0003;
+    const CTX_FLAGS_OFFSET: usize = 0x30;
+    const CTX_RSP: usize = 0x98;
+    const CTX_RIP: usize = 0xf8;
+
+    // SAFETY: Win32 getters with no preconditions.
+    let pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+    let self_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    // SAFETY: TH32CS_SNAPTHREAD ignores pid.
+    let snap = unsafe { create_snap(TH32CS_SNAPTHREAD, 0) };
+    if snap.is_null() || snap as isize == -1 {
+        return;
+    }
+
+    let mut tids = Vec::new();
+    let mut entry = ThreadEntry32 {
+        dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+        cnt_usage: 0,
+        th32_thread_id: 0,
+        th32_owner_process_id: 0,
+        tp_base_pri: 0,
+        tp_delta_pri: 0,
+        dw_flags: 0,
+    };
+    // SAFETY: `snap` is a live toolhelp snapshot and `entry.dw_size` is initialized.
+    if unsafe { thread_first(snap, &mut entry) } != 0 {
+        loop {
+            if entry.th32_owner_process_id == pid && entry.th32_thread_id != self_tid {
+                tids.push(entry.th32_thread_id);
+                if tids.len() >= 64 {
+                    break;
+                }
+            }
+            entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+            // SAFETY: same snapshot and initialized entry.
+            if unsafe { thread_next(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: closing our toolhelp snapshot handle.
+    unsafe { close_handle(snap) };
+
+    for tid in tids {
+        // SAFETY: opening a sibling thread in our own process for suspend+context.
+        let handle = unsafe { open_thread(THREAD_SUSPEND_RESUME_AND_GET_CONTEXT, 0, tid) };
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: `handle` is valid with THREAD_SUSPEND_RESUME.
+        if unsafe { suspend_thread(handle) } == u32::MAX {
+            unsafe { close_handle(handle) };
+            continue;
+        }
+        let mut ctx = ContextCopy([0u8; 0x4d0]);
+        // SAFETY: `CTX_FLAGS_OFFSET` is aligned within `ContextCopy` (0x4d0 bytes).
+        unsafe {
+            *(ctx.0.as_mut_ptr().add(CTX_FLAGS_OFFSET) as *mut u32) =
+                CONTEXT_CONTROL_AND_INTEGER_AMD64;
+        }
+        // SAFETY: thread is suspended and `ctx` is 16-byte aligned full x64 CONTEXT.
+        let ok = unsafe { get_ctx(handle, ctx.0.as_mut_ptr().cast()) } != 0;
+        // SAFETY: always resume and close BEFORE unwinding or logging.
+        unsafe {
+            resume_thread(handle);
+            close_handle(handle);
+        }
+        if !ok {
+            continue;
+        }
+        let mut frames = Vec::new();
+        // SAFETY: offset is within `ContextCopy` and aligned to 8 bytes.
+        let mut control_pc = unsafe { *(ctx.0.as_ptr().add(CTX_RIP) as *const usize) };
+        let mut frame = 0usize;
+        while frame < 12 && control_pc != 0 {
+            let tag = stack_module_tag(control_pc);
+            let rva = image_rva(control_pc, main_image_base);
+            frames.push(if tag.is_empty() {
+                format!("rva=0x{rva:x}")
+            } else {
+                tag
+            });
+            frame += 1;
+            let mut image_base = 0usize;
+            // SAFETY: lookup only consults loaded module table when history_table is NULL.
+            let func = unsafe { lookup(control_pc, &mut image_base, std::ptr::null_mut()) };
+            if func.is_null() {
+                // SAFETY: offset is within `ContextCopy` and aligned to 8 bytes.
+                let rsp = unsafe { *(ctx.0.as_ptr().add(CTX_RSP) as *const usize) };
+                if rsp == 0 || !readable(rsp, 8) {
+                    break;
+                }
+                // SAFETY: readable verified 8 bytes at rsp.
+                let ret = unsafe { (rsp as *const usize).read_unaligned() };
+                // SAFETY: offsets are within `ContextCopy` and aligned to 8 bytes.
+                unsafe {
+                    *(ctx.0.as_mut_ptr().add(CTX_RIP) as *mut usize) = ret;
+                    *(ctx.0.as_mut_ptr().add(CTX_RSP) as *mut usize) = rsp + 8;
+                }
+                control_pc = ret;
+                continue;
+            }
+            let mut handler_data: *mut c_void = std::ptr::null_mut();
+            let mut establisher_frame: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `func` was returned by lookup for `control_pc`.
+            unsafe {
+                virtual_unwind(
+                    0,
+                    image_base,
+                    control_pc,
+                    func,
+                    ctx.0.as_mut_ptr().cast(),
+                    &mut handler_data,
+                    &mut establisher_frame,
+                    std::ptr::null_mut(),
+                );
+            }
+            // SAFETY: offset is within `ContextCopy` and aligned to 8 bytes.
+            let next_pc = unsafe { *(ctx.0.as_ptr().add(CTX_RIP) as *const usize) };
+            if next_pc == control_pc {
+                break;
+            }
+            control_pc = next_pc;
+        }
+        let _ = writeln!(stderr, "stage=av_thread tid={tid} frames=[{}]", frames.join(" -> "));
+    }
+}
+
 fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
+    thread_local! {
+        static IN_VEH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct VehGuard;
+    impl Drop for VehGuard {
+        fn drop(&mut self) {
+            IN_VEH.with(|flag| flag.set(false));
+        }
+    }
+    let already_in_veh = IN_VEH.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+    if already_in_veh {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let _veh_guard = VehGuard;
     if exception_info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -687,6 +940,7 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
                 let _ = writeln!(stderr, "stage=av_mem {label}=0x{ptr:x} [{}]", parts.join(" "));
             }
         }
+        dump_other_threads_on_av(&mut stderr, base);
     }
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -741,6 +995,7 @@ pub fn install_exception_logger(main_image_base: usize) {
         if handle.is_null() {
             logging::warn(format_args!("stage=exception_logger_failed"));
         }
+        maybe_spawn_timed_thread_probe();
     });
 }
 
