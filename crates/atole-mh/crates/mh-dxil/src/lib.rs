@@ -94,6 +94,7 @@ pub use convert_ms::{
     counts_can_exceed_prims, gen_vs, vs_mode_blocker, ConvertMsOptions, MsConvertMeta,
     MsConvertResult, VsConvertResult,
 };
+pub use meta::K_EMU_VS_PARAMS_OFFSET;
 pub use dxbc::{
     build_dxil_part, dxbc_md5, null_vs_bytecode, parse_dxil_part, parse_hash_part, parse_psv0,
     parse_rdef_header, parse_sfi0, parse_sig1, shader_needs_native16, DxbcContainer, DxbcPart,

@@ -18,9 +18,10 @@ use mh_dxil::dxbc::{parse_psv0, DxbcContainer};
 use mh_dxil::ir::{disassemble_dxbc_to_ll, lower_native16, parse_ps_inputs};
 use mh_dxil::meta::{
     extract_as_info_from_dxbc, extract_ms_meta_from_dxbc, should_prefer_direct_r16,
-    validate_variant_basic, MetaFile, K_AS_HEADER_OFFSET, K_AS_PAYLOAD_POOL_OFFSET,
-    K_AS_WORKLIST_OFFSET, K_DRAW_ARGS_OFFSET, K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION,
-    K_TRASH_OFFSET, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16,
+    validate_variant_basic, MetaFile, VariantMeta, K_AS_HEADER_OFFSET, K_AS_PAYLOAD_POOL_OFFSET,
+    K_AS_WORKLIST_OFFSET, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE,
+    K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AVAILABLE,
+    VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST,
     VARIANT_FLAG_NAN_SANITIZED, VARIANT_FLAG_PACKED_ATTR,
 };
 
@@ -197,7 +198,16 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
     assert_eq!(dlod_as_info.ntx, 32);
     assert_eq!(dlod_as_info.payload_bytes, 232);
 
-    // Compare against C++ v0.8.0 meta.bin files stored by samples_validation.
+    // Validate the ABI 11 *format* of the stored C++ v0.8.0 meta.bin files.
+    //
+    // Codegen revision note: these fixtures were produced by the C++ v0.8.0
+    // converter with the old 256 MiB scratch layout. Since the v0.10.12 hotfix
+    // (`DXIL_CODEGEN_REV = v11_cg12`) compacts the scratch layout to 48 MiB,
+    // their numeric scratch offsets/max_groups are *not* expected to match the
+    // current layout. Only the stable ABI 11 header contract (208 B, magic,
+    // version, header_size, convert_abi, reserved payload metadata) is asserted
+    // here; layout self-consistency with the compacted 48 MiB layout is checked
+    // below against our own converter output.
     let cpp_metas = [
         (r"MeshletRender\cache\v11\dc8fcd9ae1af148f\meta.bin", 0u32),
         (r"MeshletInstancing\cache\v11\9e491ecfe3c634b4\meta.bin", 0u32),
@@ -205,16 +215,13 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
     ];
     for (rel, expect_as_payload) in cpp_metas {
         let b = std::fs::read(root.join(rel)).unwrap();
+        assert_eq!(b.len(), 208, "MetaFile must stay 208 B {}", rel);
         let arr: [u8; 208] = b.try_into().unwrap();
         let mf = MetaFile::from_le_bytes(&arr);
         assert_eq!(mf.magic, K_META_MAGIC);
         assert_eq!(mf.version, K_META_VERSION);
         assert_eq!(mf.header_size, K_META_HEADER_SIZE as u16);
         assert_eq!(mf.convert_abi, mh_dxil::CONVERT_ABI_CURRENT);
-        assert!(validate_variant_basic(&mf.fallback, false).is_ok());
-        if (mf.fast.flags & VARIANT_FLAG_AVAILABLE) != 0 {
-            assert!(validate_variant_basic(&mf.fast, true).is_ok());
-        }
         assert_eq!(mf.reserved[2], expect_as_payload);
     }
 
@@ -248,53 +255,114 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
             .expect("DXC validate MeshletRender FAST_R16_DIRECT");
         assert!(DxbcContainer::parse(&direct_dxil).unwrap().verify_hash(&direct_dxil));
         assert_eq!(direct.meta.index_size, 2);
+        // R16 index space is capped at `min(K_MAX_FAST_GROUPS, 65536/max_verts)`
+        // independently from the smaller scratch cap: 65536/64 = 1024.
         assert_eq!(direct.meta.max_groups, 1024);
+        assert!(direct.meta.max_groups <= i64::from(K_MAX_FAST_GROUPS));
+        assert!(direct.meta.max_groups * direct.meta.max_verts <= 65536);
+        let direct_idx_bytes = direct.meta.max_prims * 3 * direct.meta.index_size;
+        assert_eq!(
+            direct.meta.idx_region,
+            (direct.meta.max_groups * direct_idx_bytes + 255) & !255
+        );
+        assert!(direct.meta.idx_region <= i64::from(K_SCRATCH_CAP));
 
-        // Compare against C++ v0.8.0 MeshletRender meta.bin exact values.
-        let cpp_mr: [u8; 208] = std::fs::read(
-            root.join(r"MeshletRender\cache\v11\dc8fcd9ae1af148f\meta.bin"),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let cpp_mf = MetaFile::from_le_bytes(&cpp_mr);
+        // Self-consistency of our converter's compacted scratch layout
+        // (`DXIL_CODEGEN_REV = v11_cg12`, 48 MiB K_SCRATCH_CAP) and validation
+        // through the ABI 11 VariantMeta contract. C++ v0.8.0 meta.bin numeric
+        // offsets are intentionally not used as expected values.
+        let cap = u64::from(K_SCRATCH_CAP);
+        let check_layout = |meta: &mh_dxil::MsConvertMeta, idx_size: i64| {
+            let idx_bytes = meta.max_prims as u64 * 3 * idx_size as u64;
+            let vtx_bytes = meta.max_verts as u64 * meta.vertex_bytes as u64;
+            assert!(meta.max_groups > 0);
+            assert_eq!(meta.idx_region % 256, 0);
+            assert!(meta.idx_region >= 0);
+            let ir = meta.idx_region as u64;
+            assert!(ir <= cap, "idx_region {ir} exceeds compacted cap {cap}");
+            assert!(ir >= meta.max_groups as u64 * idx_bytes);
+            assert!(
+                ir + meta.max_groups as u64 * vtx_bytes <= cap,
+                "idx_region + vertices exceeds compacted cap"
+            );
+            if idx_size == 2 {
+                assert!(meta.max_groups * meta.max_verts <= 65536);
+            }
+        };
+        check_layout(&fb.meta, 4);
+        check_layout(&direct.meta, 2);
+
         // `fb` was converted with `ConvertMsOptions::fallback(false, 0)`, i.e.
         // packed_attr = false: the unpacked vertex layout is 48 bytes/stage.
         assert!(!fb.meta.packed_attr);
         assert_eq!(fb.meta.vertex_bytes, 48);
-        assert_eq!(fb.meta.max_verts as u32, cpp_mf.fallback.max_verts);
-        assert_eq!(fb.meta.max_prims as u32, cpp_mf.fallback.max_prims);
-        // The C++ MeshletRender meta.bin may have been generated with the
-        // Tier-1 packed-attribute layout (VARIANT_FLAG_PACKED_ATTR, 36 B).
-        let packed = if cpp_mf.fallback.flags & VARIANT_FLAG_PACKED_ATTR != 0 {
-            assert_eq!(cpp_mf.fallback.vertex_bytes, 36);
-            let packed_opts = ConvertMsOptions {
-                packed_attr: true,
-                ..ConvertMsOptions::fallback(false, 0)
-            };
-            let packed = convert_ms_from_dxbc(&mr_ms, Some(&mr_ps), &packed_opts)
-                .expect("convert MeshletRender MS -> PACKED_ATTR FALLBACK CS");
-            assert!(packed.meta.packed_attr);
-            assert_eq!(packed.meta.vertex_bytes as u32, cpp_mf.fallback.vertex_bytes);
-            let packed_dxil = dxc
-                .assemble_and_validate(&packed.ll)
-                .expect("DXC validate MeshletRender PACKED_ATTR FALLBACK CS");
-            assert!(DxbcContainer::parse(&packed_dxil).unwrap().verify_hash(&packed_dxil));
-            Some(packed)
-        } else {
-            assert_eq!(fb.meta.vertex_bytes as u32, cpp_mf.fallback.vertex_bytes);
-            None
+        assert_eq!(fb.meta.max_verts, 64);
+        assert_eq!(fb.meta.max_prims, 126);
+
+        // Packed-attribute fallback layout (Tier-1) still converts, validates
+        // with DXC, and compacts to a strictly smaller stride under the same
+        // 48 MiB scratch cap.
+        let packed_opts = ConvertMsOptions {
+            packed_attr: true,
+            ..ConvertMsOptions::fallback(false, 0)
         };
-        // Scratch layout (max_groups / idx_region) depends on vertex_bytes, so
-        // parity is checked against whichever layout the C++ meta.bin records.
-        let (parity_max_groups, parity_idx_region) = match &packed {
-            Some(p) => (p.meta.max_groups as u32, p.meta.idx_region as u32),
-            None => (fb.meta.max_groups as u32, fb.meta.idx_region as u32),
+        let packed = convert_ms_from_dxbc(&mr_ms, Some(&mr_ps), &packed_opts)
+            .expect("convert MeshletRender MS -> PACKED_ATTR FALLBACK CS");
+        assert!(packed.meta.packed_attr);
+        assert!(packed.meta.vertex_bytes % 4 == 0);
+        assert!(packed.meta.vertex_bytes < fb.meta.vertex_bytes);
+        check_layout(&packed.meta, 4);
+        let packed_dxil = dxc
+            .assemble_and_validate(&packed.ll)
+            .expect("DXC validate MeshletRender PACKED_ATTR FALLBACK CS");
+        assert!(DxbcContainer::parse(&packed_dxil).unwrap().verify_hash(&packed_dxil));
+
+        let fb_variant = VariantMeta {
+            max_verts: fb.meta.max_verts as u32,
+            max_prims: fb.meta.max_prims as u32,
+            vertex_bytes: fb.meta.vertex_bytes as u32,
+            max_groups: fb.meta.max_groups as u32,
+            idx_region: fb.meta.idx_region as u32,
+            draw_args_offset: K_DRAW_ARGS_OFFSET,
+            trash_offset: K_TRASH_OFFSET,
+            numthreads_x: 128,
+            numthreads_y: 1,
+            numthreads_z: 1,
+            index_size: 4,
+            flags: VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED,
+            cs_size: 100,
+            vs_size: 200,
+            ..Default::default()
         };
-        assert_eq!(parity_max_groups, cpp_mf.fallback.max_groups);
-        assert_eq!(parity_idx_region, cpp_mf.fallback.idx_region);
-        assert_eq!(cpp_mf.fallback.draw_args_offset, K_DRAW_ARGS_OFFSET);
-        assert_eq!(cpp_mf.fallback.trash_offset, K_TRASH_OFFSET);
+        assert!(validate_variant_basic(&fb_variant, false).is_ok());
+        let mut packed_variant = fb_variant;
+        packed_variant.vertex_bytes = packed.meta.vertex_bytes as u32;
+        packed_variant.max_groups = packed.meta.max_groups as u32;
+        packed_variant.idx_region = packed.meta.idx_region as u32;
+        packed_variant.flags |= VARIANT_FLAG_PACKED_ATTR;
+        assert!(validate_variant_basic(&packed_variant, false).is_ok());
+
+        let direct_variant = VariantMeta {
+            max_verts: direct.meta.max_verts as u32,
+            max_prims: direct.meta.max_prims as u32,
+            vertex_bytes: 0,
+            max_groups: direct.meta.max_groups as u32,
+            idx_region: direct.meta.idx_region as u32,
+            draw_args_offset: K_DRAW_ARGS_OFFSET,
+            trash_offset: K_TRASH_OFFSET,
+            numthreads_x: 128,
+            numthreads_y: 1,
+            numthreads_z: 1,
+            index_size: 2,
+            flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_INDEX_ONLY
+                | VARIANT_FLAG_INDEX_R16
+                | VARIANT_FLAG_NAN_FREE_FAST,
+            cs_size: 100,
+            vs_size: 200,
+            ..Default::default()
+        };
+        assert!(validate_variant_basic(&direct_variant, true).is_ok());
 
         // Also verify real MeshletCull AS + MS conversion and validation via DXC.
         let cull_ms = std::fs::read(root.join(r"MeshletCull\bin\MeshletMS.cso")).unwrap();

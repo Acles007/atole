@@ -11,12 +11,44 @@ use atole_core::{amd_policy_summary, gpu_caps_summary, RuntimeConfig};
 
 struct CliArgs {
     game_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    preset: Option<String>,
+    fps_cap: Option<u32>,
+    res: Option<String>,
     require_game_dir: bool,
     boot_probe: bool,
     boot_child: bool,
     validate_dxil: bool,
+    warm_cache: bool,
     timeout_secs: u64,
     dump_frame_on_present: Option<String>,
+}
+
+const VALID_RES: &[&str] = &["540p", "720p", "1080p", "native"];
+
+fn parse_res_arg(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_RES.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(format!(
+            "--res must be one of 540p, 720p, 1080p, native (got `{raw}`)"
+        ))
+    }
+}
+
+fn parse_fps_cap_arg(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .map(|v| v.clamp(0, 240))
+        .map_err(|_| format!("--fps-cap requires a non-negative integer (got `{raw}`)"))
+}
+
+fn parse_timeout_arg(raw: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map(|v| v.clamp(1, 1_200))
+        .map_err(|_| "--timeout-secs requires a positive integer".to_owned())
 }
 
 fn parse_dump_frames_arg(raw: &str) -> Result<String, String> {
@@ -29,18 +61,70 @@ fn parse_dump_frames_arg(raw: &str) -> Result<String, String> {
         .join(","))
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args_os().skip(1);
+/// Applies `--preset vega8-playable` defaults without overriding explicit
+/// CLI flags or already-set environment variables.
+fn apply_preset(preset: &str, res_override: Option<&str>, fps_override: Option<u32>) -> Result<Vec<(&'static str, String)>, String> {
+    let normalized = preset.trim().to_ascii_lowercase();
+    if normalized != "vega8-playable" {
+        return Err(format!(
+            "unknown --preset `{preset}` (supported: vega8-playable)"
+        ));
+    }
+    let res = res_override.unwrap_or("720p").to_owned();
+    let fps = fps_override.unwrap_or(30);
+    let defaults: Vec<(&'static str, String)> = vec![
+        ("ATOLE_INTERNAL_RES", res),
+        ("ATOLE_SKIP_SHADOW_MESH", "far".to_owned()),
+        ("ATOLE_GUARDED_SHADERS", "1".to_owned()),
+        ("ATOLE_AMD_GLASS_PREPASS", "0".to_owned()),
+        ("LARP_AMD_GLASS_PREPASS", "0".to_owned()),
+        ("ATOLE_NO_DXR", "1".to_owned()),
+        ("ATOLE_FSR", "0".to_owned()),
+        ("ATOLE_FRAME_GENERATION", "0".to_owned()),
+        ("ATOLE_FPS_CAP", fps.to_string()),
+        ("MESH_HYBRID_SCRATCH_MB", "96".to_owned()),
+    ];
+    let mut applied = Vec::new();
+    for (key, value) in defaults {
+        let should_set = match key {
+            "ATOLE_INTERNAL_RES" => res_override.is_some() || std::env::var_os(key).is_none(),
+            "ATOLE_FPS_CAP" => fps_override.is_some() || std::env::var_os(key).is_none(),
+            _ => std::env::var_os(key).is_none(),
+        };
+        if should_set {
+            std::env::set_var(key, &value);
+            applied.push((key, value));
+        }
+    }
+    let effective_fps = fps_override.unwrap_or_else(|| {
+        std::env::var("ATOLE_FPS_CAP")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(30)
+    });
+    atole_core::frame_clock::set_fps_cap(effective_fps);
+    Ok(applied)
+}
+
+fn parse_args_from(iter: impl IntoIterator<Item = OsString>) -> Result<CliArgs, String> {
+    let mut args = iter.into_iter();
     let mut game_dir = None;
+    let mut cache_dir = None;
+    let mut preset = None;
+    let mut fps_cap = None;
+    let mut res = None;
     let mut require_game_dir = false;
     let mut boot_probe = false;
     let mut boot_child = false;
     let mut validate_dxil = false;
+    let mut warm_cache = false;
     let mut timeout_secs = 20u64;
     let mut dump_frame_on_present = None;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
-        if text == "--smoke" {
+        if text == "warm-cache" || text == "--warm-cache" {
+            warm_cache = true;
+        } else if text == "--smoke" {
             require_game_dir = true;
         } else if text == "--boot-probe" {
             boot_probe = true;
@@ -48,6 +132,37 @@ fn parse_args() -> Result<CliArgs, String> {
             boot_child = true;
         } else if text == "--validate-dxil" {
             validate_dxil = true;
+        } else if text == "--preset" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--preset requires a name (e.g. vega8-playable)".to_owned())?;
+            preset = Some(value.to_string_lossy().into_owned());
+        } else if let Some(value) = text.strip_prefix("--preset=") {
+            preset = Some(value.to_owned());
+        } else if text == "--fps-cap" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--fps-cap requires an integer".to_owned())?;
+            fps_cap = Some(parse_fps_cap_arg(&value.to_string_lossy())?);
+        } else if let Some(value) = text.strip_prefix("--fps-cap=") {
+            fps_cap = Some(parse_fps_cap_arg(value)?);
+        } else if text == "--res" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--res requires 540p, 720p, 1080p, or native".to_owned())?;
+            res = Some(parse_res_arg(&value.to_string_lossy())?);
+        } else if let Some(value) = text.strip_prefix("--res=") {
+            res = Some(parse_res_arg(value)?);
+        } else if text == "--cache-dir" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--cache-dir requires a path".to_owned())?;
+            cache_dir = Some(PathBuf::from(value));
+        } else if let Some(value) = text.strip_prefix("--cache-dir=") {
+            if value.is_empty() {
+                return Err("--cache-dir= requires a path".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(value));
         } else if text == "--dump-frame-on-present" {
             let value = args
                 .next()
@@ -59,16 +174,9 @@ fn parse_args() -> Result<CliArgs, String> {
             let value = args
                 .next()
                 .ok_or_else(|| "--timeout-secs requires a value".to_owned())?;
-            timeout_secs = value
-                .to_string_lossy()
-                .parse::<u64>()
-                .map_err(|_| "--timeout-secs requires a positive integer".to_owned())?
-                .clamp(1, 600);
+            timeout_secs = parse_timeout_arg(&value.to_string_lossy())?;
         } else if let Some(value) = text.strip_prefix("--timeout-secs=") {
-            timeout_secs = value
-                .parse::<u64>()
-                .map_err(|_| "--timeout-secs requires a positive integer".to_owned())?
-                .clamp(1, 600);
+            timeout_secs = parse_timeout_arg(value)?;
         } else if text == "--game-dir" {
             let value = args
                 .next()
@@ -81,13 +189,18 @@ fn parse_args() -> Result<CliArgs, String> {
             game_dir = Some(PathBuf::from(value));
         } else if text == "--help" || text == "-h" {
             println!(
-                "Usage: atole-cli [--smoke] [--game-dir <PATH>] [--dump-frame-on-present <N>]"
+                "Usage: atole-cli [--smoke] [--preset vega8-playable] [--res <540p|720p|1080p|native>] [--fps-cap <N>] [--game-dir <PATH>] [--dump-frame-on-present <N>]"
             );
-            println!("       atole-cli --boot-probe [--timeout-secs <SECS>] [--game-dir <PATH>] [--dump-frame-on-present <N>]");
+            println!("       atole-cli --boot-probe [--timeout-secs <SECS>] [--preset vega8-playable] [--game-dir <PATH>] [--dump-frame-on-present <N>]");
+            println!("       atole-cli warm-cache [--cache-dir <PATH>] [--preset vega8-playable]");
             println!("       atole-cli --validate-dxil");
             println!("  ATOLE_GAME_DIR may be used instead of --game-dir.");
-            println!("  --boot-probe runs a bounded, logged, local smoke boot (logs/ only).");
-            println!("  --validate-dxil compiles synthetic HLSL and validates PSOs with D3D12.");
+            println!("  --preset vega8-playable  configures Vega 8 Tier-0/No-DXR playable defaults.");
+            println!("  --fps-cap <N>            flat frame pacing cap (0 = uncapped, 30 default in preset).");
+            println!("  --res <MODE>             internal resolution hint (540p, 720p, 1080p, native).");
+            println!("  warm-cache               validates v11_cg12 DXIL bundles and atole_shaders.bin.");
+            println!("  --boot-probe             runs a bounded, logged, local smoke boot (logs/ only).");
+            println!("  --validate-dxil          compiles synthetic HLSL and validates PSOs with D3D12.");
             println!("  --dump-frame-on-present <N>  diagnostic: comma-separated 1-based present");
             println!("                              frame(s) saved under captures/ only when");
             println!("                              ATOLE_CAPTURE=1 (BMP for RGBA8/BGRA8, raw otherwise).");
@@ -98,17 +211,45 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     Ok(CliArgs {
         game_dir,
+        cache_dir,
+        preset,
+        fps_cap,
+        res,
         require_game_dir,
         boot_probe,
         boot_child,
         validate_dxil,
+        warm_cache,
         timeout_secs,
         dump_frame_on_present,
     })
 }
 
+fn parse_args() -> Result<CliArgs, String> {
+    parse_args_from(std::env::args_os().skip(1))
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    if let Some(ref preset_name) = args.preset {
+        let applied = apply_preset(preset_name, args.res.as_deref(), args.fps_cap)?;
+        println!(
+            "preset: {preset_name} ({})",
+            applied
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    } else {
+        if let Some(ref res) = args.res {
+            std::env::set_var("ATOLE_INTERNAL_RES", res);
+        }
+        if let Some(cap) = args.fps_cap {
+            std::env::set_var("ATOLE_FPS_CAP", cap.to_string());
+            atole_core::frame_clock::set_fps_cap(cap);
+        }
+    }
     if let Some(frames) = args.dump_frame_on_present.as_deref() {
         // Propagates to the boot-probe child (inherited environment) and is
         // read by the presenter; gated on ATOLE_CAPTURE=1 there.
@@ -116,6 +257,12 @@ fn run() -> Result<(), String> {
     }
     // Keep the Agility data exports linked into the executable for the D3D12 loader.
     let _sdk_exports = (&agility::D3D12SDKVersion, &agility::D3D12SDKPath);
+
+    if args.warm_cache {
+        let report = atole_core::warm_cache::warm_cache(args.cache_dir.as_deref())?;
+        println!("ATOLE warm-cache: {report}");
+        return Ok(());
+    }
 
     if args.validate_dxil {
         return atole_core::dxil_validation::run_cli();
@@ -261,5 +408,40 @@ mod tests {
         assert!(lines[1].contains("fsr=false"), "{}", lines[1]);
         assert!(lines[1].contains("frame_generation=false"), "{}", lines[1]);
         assert!(lines[1].contains("wave64_native=true"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn cli_parses_preset_res_fps_cap_timeout_and_warm_cache() {
+        let parsed = parse_args_from(
+            [
+                "warm-cache",
+                "--preset",
+                "vega8-playable",
+                "--res",
+                "540p",
+                "--fps-cap",
+                "30",
+                "--timeout-secs",
+                "1200",
+                "--cache-dir",
+                "tmp-cache",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(parsed.warm_cache);
+        assert_eq!(parsed.preset.as_deref(), Some("vega8-playable"));
+        assert_eq!(parsed.res.as_deref(), Some("540p"));
+        assert_eq!(parsed.fps_cap, Some(30));
+        assert_eq!(parsed.timeout_secs, 1_200);
+        assert_eq!(parsed.cache_dir, Some(PathBuf::from("tmp-cache")));
+
+        assert!(parse_res_arg("720p").is_ok());
+        assert!(parse_res_arg("4k").is_err());
+        assert_eq!(parse_fps_cap_arg("0").unwrap(), 0);
+        assert_eq!(parse_fps_cap_arg("999").unwrap(), 240);
+        assert!(parse_fps_cap_arg("abc").is_err());
+        assert!(apply_preset("unknown-preset", None, None).is_err());
     }
 }

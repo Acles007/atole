@@ -50,6 +50,8 @@ pub mod scratch {
     pub const UPLOAD_RING_MAX_BYTES: u64 = 32 << 20;
 }
 
+pub use mh_abi;
+pub use mh_abi::{dxil_cache_dir, dxil_cache_dir_name, DXIL_CODEGEN_REV};
 pub use cache::{
     init_paths as init, queue_rs_sidecar, queue_shader_sidecar, trace_cl_rs_event,
     trace_host_root_param, trace_root_param, trace_roots_enabled, trace_roots_event,
@@ -58,8 +60,9 @@ pub use cache::{
 pub use engine::{
     cl_emu_active, cl_emu_compute_active, cl_emu_graphics_active, cl_stage_emu_flags,
     debug_indirect_skip_count, debug_inflight_wait_count, debug_max_observed_inflight,
-    debug_reset_inflight_stats, debug_scratch_ranges, debug_topo_cache_stats,
-    debug_topo_plan_stats, debug_upload_slots,
+    debug_reset_inflight_stats, debug_reset_scratch_stats, debug_scratch_clamped,
+    debug_scratch_fast_slot_count, debug_scratch_fusion_batch_cap, debug_scratch_ranges,
+    debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_plan_stats, debug_upload_slots,
     flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
     handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
     handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
@@ -69,7 +72,10 @@ pub use engine::{
     set_barrier_fusion_override, set_device_native16, try_handle_execute_indirect_mesh, EmuClOps,
     EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists, ScratchDebugRange,
 };
-pub use logic::{max_inflight_submissions, set_max_inflight_override};
+pub use logic::{
+    max_inflight_submissions, set_max_inflight_override, set_scratch_pool_mb_override,
+    SCRATCH_FUSION_BATCH_CAP,
+};
 pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 pub use root_sig::{
     build_host_root_signature_blob, build_root_signature_variants,

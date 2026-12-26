@@ -158,6 +158,11 @@ pub struct ClState {
     pub emu_scratch_state: D3D12ResourceStates,
     /// Fast/compacted scratch slot owned by this CL (`SCRATCH_NO_SLOT` = none).
     pub emu_scratch_fast_slot: u32,
+    /// Recording generation in which `emu_scratch_fast_slot` was acquired and
+    /// its full-window owner registered. A matching generation permits the
+    /// hot path to reuse the slot without scanning device owners; reset/upload
+    /// reset bumps `emu_scratch_gen` and clears the slot.
+    pub emu_scratch_fast_owner_gen: u64,
     /// Fallback base offsets owned by this CL (indexed by pending batch item).
     pub emu_scratch_fallback_bases: Vec<u64>,
     /// `true` when this CL holds the exclusive AS scratch reservation (base 0).
@@ -272,6 +277,7 @@ impl ClState {
             emu_upload_slots: Vec::new(),
             emu_scratch_state: EMU_SCRATCH_READ,
             emu_scratch_fast_slot: SCRATCH_NO_SLOT,
+            emu_scratch_fast_owner_gen: 0,
             emu_scratch_fallback_bases: Vec::new(),
             emu_scratch_as_owned: false,
             emu_scratch_has_owner: false,
@@ -439,6 +445,7 @@ impl ClState {
         self.emu_upload_slots.clear();
         self.emu_scratch_state = EMU_SCRATCH_READ;
         self.emu_scratch_fast_slot = SCRATCH_NO_SLOT;
+        self.emu_scratch_fast_owner_gen = 0;
         self.emu_scratch_fallback_bases.clear();
         self.emu_scratch_as_owned = false;
         self.emu_scratch_has_owner = false;

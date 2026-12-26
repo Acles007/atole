@@ -20,6 +20,7 @@ use crate::ir::{
     AS_PAYLOAD_POOL_OFFSET, AS_WORKLIST_OFFSET, DRAW_ARGS, EMU_SPACE, INDIRECT_COUNT_OFFSET,
     INDIRECT_DRAW_ARG_STRIDE, MAX_FAST_GROUPS, SCRATCH_CAP, TRASH,
 };
+use crate::meta::K_EMU_VS_PARAMS_OFFSET;
 use crate::DxilError;
 
 #[derive(Clone, Debug, Default)]
@@ -387,6 +388,59 @@ fn emit_group_index_saturating(out: &mut Vec<String>, max_groups: i64) {
         out.push("  %emu.g = trunc i64 %emu.g64 to i32".into());
         out.push(format!("  %emu.ok = icmp ult i64 %emu.l2b, {max_groups}"));
     }
+}
+
+/// Emits the shared 32-byte VS params record at [`K_EMU_VS_PARAMS_OFFSET`]:
+/// - `[0..16)`: `[dimx, dimy, dimz, 0]`
+/// - `[16..32)`: `[magic_x, magic_y, 0, 0]`
+///
+/// Magic matches `mh_emu::logic::pack_fast_udiv_magic`: `(s << 20) | m`,
+/// `sh = floor(log2 d)`, `s = 16 + sh`, `m = ceil(2^s / d)`, or `0` when
+/// `d == 0 || d > 65535`. `floor(log2 d)` is derived from the f32 exponent
+/// (exact for `1..=65535`); invalid divisors use a safe divisor of 1 so no
+/// `udiv` by zero is emitted. Callers must invoke this only from the
+/// `tid == 0` path so the divisions run once per group, not once per vertex.
+fn emit_emu_vs_params(out: &mut Vec<String>) {
+    for (axis, dim) in [("x", "%emu.dimx"), ("y", "%emu.dimy")] {
+        let n = |suffix: &str| format!("%emu.vp{axis}{suffix}");
+        out.push(format!("  {} = icmp ne i32 {dim}, 0", n("nz")));
+        out.push(format!("  {} = icmp ule i32 {dim}, 65535", n("le")));
+        out.push(format!("  {} = and i1 {}, {}", n("ok"), n("nz"), n("le")));
+        out.push(format!(
+            "  {} = select i1 {}, i32 {dim}, i32 1",
+            n("d"),
+            n("ok")
+        ));
+        out.push(format!("  {} = uitofp i32 {} to float", n("f"), n("d")));
+        out.push(format!("  {} = bitcast float {} to i32", n("b"), n("f")));
+        out.push(format!("  {} = lshr i32 {}, 23", n("e"), n("b")));
+        out.push(format!("  {} = sub i32 {}, 127", n("sh"), n("e")));
+        out.push(format!("  {} = add i32 {}, 16", n("s"), n("sh")));
+        out.push(format!("  {} = shl i32 1, {}", n("p2"), n("s")));
+        out.push(format!("  {} = sub i32 {}, 1", n("dm1"), n("d")));
+        out.push(format!(
+            "  {} = add i32 {}, {}",
+            n("num"),
+            n("p2"),
+            n("dm1")
+        ));
+        out.push(format!("  {} = udiv i32 {}, {}", n("m"), n("num"), n("d")));
+        out.push(format!("  {} = shl i32 {}, 20", n("s20"), n("s")));
+        out.push(format!("  {} = or i32 {}, {}", n("pk"), n("s20"), n("m")));
+        out.push(format!(
+            "  {} = select i1 {}, i32 {}, i32 0",
+            n("mg"),
+            n("ok"),
+            n("pk")
+        ));
+    }
+    out.push(format!(
+        "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {K_EMU_VS_PARAMS_OFFSET}, i32 undef, i32 %emu.dimx, i32 %emu.dimy, i32 %emu.dimz, i32 0, i8 15, i32 4)"
+    ));
+    out.push(format!(
+        "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {}, i32 undef, i32 %emu.vpxmg, i32 %emu.vpymg, i32 0, i32 0, i8 15, i32 4)",
+        K_EMU_VS_PARAMS_OFFSET + 16
+    ));
 }
 
 /// Saturating `min(dimx*dimy*dimz, max_groups)` into `%emu.cn3` (u32),
@@ -1559,6 +1613,16 @@ pub fn convert_ms(
             out.push(format!(
                 "  store i32 {max_prims}, i32* %emu.primbound, align 4"
             ));
+            if opts.index_only && !opts.compacted {
+                // Only `tid == 0` publishes the shared params record; non-zero
+                // threads branch around the division math entirely.
+                out.push("  %emu.vpt0 = icmp eq i32 %emu.tid, 0".into());
+                out.push("  br i1 %emu.vpt0, label %emu.vpw, label %emu.vpd".into());
+                out.push("emu.vpw:".into());
+                emit_emu_vs_params(&mut out);
+                out.push("  br label %emu.vpd".into());
+                out.push("emu.vpd:".into());
+            }
             if opts.compacted {
                 out.push(format!(
                     "  %emu.aa0 = mul i32 %emu.g, {INDIRECT_DRAW_ARG_STRIDE}"
@@ -1570,6 +1634,7 @@ pub fn convert_ms(
                 out.push("  %emu.at0 = icmp eq i32 %emu.tid, 0".into());
                 out.push("  br i1 %emu.at0, label %emu.aw, label %emu.ac".into());
                 out.push("emu.aw:".into());
+                emit_emu_vs_params(&mut out);
                 out.push(format!("  %emu.iv2 = mul i32 %emu.g, {}", max_prims * 3));
                 out.push(
                     "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.aa, i32 undef, i32 0, i32 1, i32 %emu.iv2, i32 0, i8 15, i32 4)".into(),
@@ -2544,30 +2609,38 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
             }
             out.push("  %emu.od3 = extractvalue %dx.types.CBufRet.i32 %emu.o, 3".into());
             out.push("  %emu.hasm = icmp ne i32 %emu.od3, 0".into());
-            out.push("  br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv".into());
-            // Fast 32-bit magic division path (direct DispatchMesh, exact for 0..=65535).
-            // The dims payload at `%emu.args` only holds `[nx,ny,nz,0,magic_x,magic_y,...]`
-            // on direct uploads, so the magic load belongs inside this branch.
-            out.push("emu.fdiv:".into());
+            out.push("  br i1 %emu.hasm, label %emu.fmag, label %emu.sdiv".into());
+            // Magic-validity probe: only reached when the CBV marker is
+            // non-zero. Direct uploads are >=32 B and new indirect launches
+            // bind the 32 B params record; old 12 B indirect records never
+            // reach this block (`%emu.hasm` is false).
+            out.push("emu.fmag:".into());
             out.push(
                 "  %emu.dm = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 16, i32 undef, i8 3, i32 4)".into(),
             );
             out.push("  %emu.px = extractvalue %dx.types.ResRet.i32 %emu.dm, 0".into());
             out.push("  %emu.py = extractvalue %dx.types.ResRet.i32 %emu.dm, 1".into());
             out.push("  %emu.mx = and i32 %emu.px, 1048575".into());
+            out.push("  %emu.my = and i32 %emu.py, 1048575".into());
+            out.push("  %emu.mxok = icmp ne i32 %emu.mx, 0".into());
+            out.push("  %emu.myok = icmp ne i32 %emu.my, 0".into());
+            out.push("  %emu.magicok = and i1 %emu.mxok, %emu.myok".into());
+            out.push("  br i1 %emu.magicok, label %emu.fdiv, label %emu.sdiv".into());
+            // Fast 32-bit magic division path (exact for 0..=65535).
+            out.push("emu.fdiv:".into());
             out.push("  %emu.sx = lshr i32 %emu.px, 20".into());
             out.push("  %emu.gx0 = mul i32 %emu.g, %emu.mx".into());
             out.push("  %emu.qf = lshr i32 %emu.gx0, %emu.sx".into());
             out.push("  %emu.qxm = mul i32 %emu.qf, %emu.dimx".into());
             out.push("  %emu.cxf = sub i32 %emu.g, %emu.qxm".into());
-            out.push("  %emu.my = and i32 %emu.py, 1048575".into());
             out.push("  %emu.sy = lshr i32 %emu.py, 20".into());
             out.push("  %emu.qy0 = mul i32 %emu.qf, %emu.my".into());
             out.push("  %emu.czf = lshr i32 %emu.qy0, %emu.sy".into());
             out.push("  %emu.qym = mul i32 %emu.czf, %emu.dimy".into());
             out.push("  %emu.cyf = sub i32 %emu.qf, %emu.qym".into());
             out.push("  br label %emu.djoin".into());
-            // Fallback udiv/urem path (ExecuteIndirect where GPU writes only [nx,ny,nz,0]).
+            // Fallback udiv/urem path: reads only offset-0 dims, never the
+            // offset-16 magic payload.
             out.push("emu.sdiv:".into());
             out.push("  %emu.cxs = urem i32 %emu.g, %emu.dimx".into());
             out.push("  %emu.qs = udiv i32 %emu.g, %emu.dimx".into());
@@ -3817,6 +3890,112 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
     }
 
     #[test]
+    fn index_only_variants_publish_vs_params_record_before_indices() {
+        // Numeric model of the exact bit math emitted by `emit_emu_vs_params`:
+        // float exponent -> floor(log2 d), safe divisor 1, s = 16 + sh,
+        // m = ceil(2^s / d) via (2^s + d - 1) / d, packed = (s << 20) | m.
+        fn model_emitted_magic(d: u32) -> u32 {
+            let ok = d != 0 && d <= 65535;
+            let dd = if ok { d } else { 1 };
+            let bits = (dd as f32).to_bits();
+            let e = bits >> 23;
+            let sh = e - 127;
+            let s = sh + 16;
+            let p2 = 1u32.wrapping_shl(s);
+            let num = p2.wrapping_add(dd.wrapping_sub(1));
+            let m = num / dd;
+            let pk = (s << 20) | m;
+            if ok { pk } else { 0 }
+        }
+        fn ref_magic(d: u32) -> u32 {
+            if d == 0 || d > 65535 {
+                return 0;
+            }
+            let sh = 31 - d.leading_zeros();
+            let s = 16 + sh;
+            let m = ((1u64 << s).div_ceil(u64::from(d))) as u32;
+            (s << 20) | m
+        }
+        for d in 1..=65535u32 {
+            assert_eq!(model_emitted_magic(d), ref_magic(d), "d={d}");
+            assert_ne!(model_emitted_magic(d), 0, "valid d={d} must have magic");
+        }
+        for d in [0u32, 65536, 70_000, u32::MAX] {
+            assert_eq!(model_emitted_magic(d), 0, "invalid d={d}");
+        }
+
+        let params = K_EMU_VS_PARAMS_OFFSET.to_string();
+        let params_hi = (K_EMU_VS_PARAMS_OFFSET + 16).to_string();
+        for (name, opts) in [
+            ("DIRECT", ConvertMsOptions::fast_r16_direct(false)),
+            ("COMPACTED", ConvertMsOptions::fast_r16_compacted(false)),
+            ("R32", ConvertMsOptions::fast_r32_legacy(false)),
+        ] {
+            let res = convert_ms(MS_TRI, None, &opts)
+                .unwrap_or_else(|e| panic!("{name} convert failed: {e}"));
+            let ll = &res.ll;
+            assert!(
+                ll.contains(&format!(
+                    "rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {params}, i32 undef, i32 %emu.dimx, i32 %emu.dimy, i32 %emu.dimz, i32 0, i8 15, i32 4)"
+                )),
+                "{name}: missing 16 B dims store at params offset"
+            );
+            assert!(
+                ll.contains(&format!(
+                    "rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {params_hi}, i32 undef, i32 %emu.vpxmg, i32 %emu.vpymg, i32 0, i32 0, i8 15, i32 4)"
+                )),
+                "{name}: missing 16 B magic store at params+16"
+            );
+            for needle in [
+                "%emu.vpxok = and i1 %emu.vpxnz, %emu.vpxle",
+                "%emu.vpxle = icmp ule i32 %emu.dimx, 65535",
+                "%emu.vpxd = select i1 %emu.vpxok, i32 %emu.dimx, i32 1",
+                "%emu.vpxf = uitofp i32 %emu.vpxd to float",
+                "%emu.vpxm = udiv i32 %emu.vpxnum, %emu.vpxd",
+                "%emu.vpxp2 = shl i32 1, %emu.vpxs",
+                "%emu.vpxmg = select i1 %emu.vpxok, i32 %emu.vpxpk, i32 0",
+                "%emu.vpyok = and i1 %emu.vpynz, %emu.vpyle",
+                "%emu.vpym = udiv i32 %emu.vpynum, %emu.vpyd",
+                "%emu.vpymg = select i1 %emu.vpyok, i32 %emu.vpypk, i32 0",
+            ] {
+                assert!(ll.contains(needle), "{name}: missing `{needle}`");
+            }
+            // No udiv ever divides by the raw unchecked dimension.
+            assert!(!ll.contains("udiv i32 %emu.vpxnum, %emu.dimx"));
+            assert!(!ll.contains("udiv i32 %emu.vpynum, %emu.dimy"));
+
+            let lines: Vec<&str> = ll.lines().collect();
+            let pos = |needle: &str| {
+                lines
+                    .iter()
+                    .position(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("{name}: missing `{needle}`"))
+            };
+            if opts.compacted {
+                // Params are written inside the tid==0 `emu.aw` block before
+                // the draw-args store and before any index emit path.
+                let aw = pos("emu.aw:");
+                let first_store = pos(&format!("i32 {params}, i32 undef, i32 %emu.dimx"));
+                let draw_store = pos("i32 %emu.iv2");
+                assert!(aw < first_store && first_store < draw_store, "{name}");
+                assert!(!ll.contains("%emu.vpt0"), "{name}: compacted reuses emu.at0");
+            } else {
+                let t0 = pos("%emu.vpt0 = icmp eq i32 %emu.tid, 0");
+                let br = pos("br i1 %emu.vpt0, label %emu.vpw, label %emu.vpd");
+                let vpw = pos("emu.vpw:");
+                let first_store = pos(&format!("i32 {params}, i32 undef, i32 %emu.dimx"));
+                let vpd = pos("emu.vpd:");
+                assert!(t0 < br && br < vpw && vpw < first_store && first_store < vpd, "{name}");
+                // Params write precedes the degenerate index fill.
+                assert!(vpd < pos("%emu.pfp0 = add i32"), "{name}");
+            }
+        }
+        // FALLBACK does not publish the VS params record.
+        let fb = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(!fb.ll.contains(&format!("i32 {params}, i32 undef, i32 %emu.dimx")));
+    }
+
+    #[test]
     fn converts_ms_with_as_typed_payload() {
         let ms_as = "\
 %struct.Payload = type { [4 x i32], float }\n\
@@ -4176,43 +4355,65 @@ declare i32 @dx.op.threadIdInGroup.i32(i32, i32)",
         let o_load = find("call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59");
         let od3 = find("= extractvalue %dx.types.CBufRet.i32 %emu.o, 3");
         let hasm = find("%emu.hasm = icmp ne i32 %emu.od3, 0");
-        let br = find("br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv");
-        let fdiv = find("emu.fdiv:");
+        let br = find("br i1 %emu.hasm, label %emu.fmag, label %emu.sdiv");
+        let fmag = find("emu.fmag:");
         let dm = find("rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 16");
+        let fbr = find("br i1 %emu.magicok, label %emu.fdiv, label %emu.sdiv");
+        let fdiv = find("emu.fdiv:");
         let sdiv = find("emu.sdiv:");
         let djoin = find("emu.djoin:");
-        assert!(o_load < od3 && od3 < hasm && hasm < br && br < fdiv);
-        assert!(fdiv < dm && dm < sdiv, "dims tail load must be inside fast path");
-        assert!(sdiv < djoin);
+        assert!(o_load < od3 && od3 < hasm && hasm < br && br < fmag);
+        assert!(fmag < dm && dm < fbr && fbr < fdiv);
+        assert!(fdiv < sdiv && sdiv < djoin);
         assert!(!ll.contains("%emu.hasm = icmp ne i32 %emu.px"));
-        // Slow path uses only offset-0 dims (valid on indirect 12-byte args).
+        // The offset-16 magic load is strictly guarded by `od3 != 0`.
+        let check_block: Vec<&str> = lines[fmag..fdiv].to_vec();
+        assert!(check_block.iter().any(|l| l.contains("rawBufferLoad.i32(i32 139")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.px = extractvalue")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.py = extractvalue")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.mx = and i32 %emu.px, 1048575")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.my = and i32 %emu.py, 1048575")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.mxok = icmp ne i32 %emu.mx, 0")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.myok = icmp ne i32 %emu.my, 0")));
+        assert!(check_block.iter().any(|l| l.contains("%emu.magicok = and i1 %emu.mxok, %emu.myok")));
+        // Slow path uses only offset-0 dims (valid on indirect 12-byte args)
+        // and never references the offset-16 magic payload.
         let slow: Vec<&str> = lines[sdiv..djoin].to_vec();
         assert!(slow.iter().any(|l| l.contains("urem i32 %emu.g, %emu.dimx")));
         assert!(slow.iter().any(|l| l.contains("udiv i32 %emu.g, %emu.dimx")));
         assert!(slow.iter().any(|l| l.contains("urem i32 %emu.qs, %emu.dimy")));
         assert!(slow.iter().any(|l| l.contains("udiv i32 %emu.qs, %emu.dimy")));
-        assert!(!slow.iter().any(|l| l.contains("%emu.px") || l.contains("%emu.py")));
-        // Fast path extracts magic operands only after loading offset 16.
+        assert!(!slow.iter().any(|l| {
+            l.contains("%emu.px")
+                || l.contains("%emu.py")
+                || l.contains("%emu.mx")
+                || l.contains("%emu.my")
+                || l.contains("rawBufferLoad")
+        }));
+        // Fast math block consumes the validated magic operands.
         let fast: Vec<&str> = lines[fdiv..sdiv].to_vec();
-        assert!(fast.iter().any(|l| l.contains("rawBufferLoad.i32(i32 139")));
-        assert!(fast.iter().any(|l| l.contains("%emu.px = extractvalue")));
-        assert!(fast.iter().any(|l| l.contains("and i32 %emu.px, 1048575")));
+        assert!(fast.iter().any(|l| l.contains("%emu.sx = lshr i32 %emu.px, 20")));
+        assert!(fast.iter().any(|l| l.contains("%emu.sy = lshr i32 %emu.py, 20")));
+        assert!(fast.iter().any(|l| l.contains("mul i32 %emu.g, %emu.mx")));
 
-        // Model both paths: direct gets magic dims + marker nx>=1; indirect
-        // has marker 0 and ignores whatever bytes sit at +16 (e.g. next record).
+        // Model both paths: direct/32 B params use magic only when marker != 0
+        // and both magics are valid; otherwise fall back to udiv/urem.
         fn magic(d: u32) -> u32 {
+            if d == 0 || d > 65535 {
+                return 0;
+            }
             let sh = 31 - d.leading_zeros();
             let s = 16 + sh;
             let m = ((1u64 << s).div_ceil(u64::from(d))) as u32;
             (s << 20) | m
         }
         fn run(dimx: u32, dimy: u32, px: u32, py: u32, od3: u32, g: u32) -> (u32, u32, u32) {
-            if od3 != 0 {
-                let mx = px & 0xF_FFFF;
+            let mx = px & 0xF_FFFF;
+            let my = py & 0xF_FFFF;
+            if od3 != 0 && mx != 0 && my != 0 {
                 let sx = px >> 20;
                 let qf = g.wrapping_mul(mx) >> sx;
                 let cx = g - qf.wrapping_mul(dimx);
-                let my = py & 0xF_FFFF;
                 let sy = py >> 20;
                 let cy = qf - (qf.wrapping_mul(my) >> sy).wrapping_mul(dimy);
                 let cz = qf.wrapping_mul(my) >> sy;
@@ -4227,16 +4428,35 @@ declare i32 @dx.op.threadIdInGroup.i32(i32, i32)",
         }
         // Direct: dims (3,2), upload offset marker nx=3, magic payload.
         let (mx, my) = (magic(3), magic(2));
+        assert_ne!(mx, 0);
+        assert_ne!(my, 0);
         for g in 0..6u32 {
             let (cx, cy, cz) = run(3, 2, mx, my, 3, g);
             assert_eq!((cx, cy, cz), (g % 3, (g / 3) % 2, g / 6));
         }
-        // Indirect: args [x=5,y=1,z=1], marker from zeroed CBV = 0. Bytes at
-        // +16 belong to the next 12-byte record (y=0xDEADBEEF) and must not
-        // influence the result.
+        // Indirect new 32 B params record: dims (5,1), marker od3=1, magics
+        // for (5,1) are valid -> fast path.
+        let rec = [5u32, 1, 1, 0, magic(5), magic(1), 0, 0];
+        assert_ne!(rec[4] & 0xF_FFFF, 0);
+        assert_ne!(rec[5] & 0xF_FFFF, 0);
+        for g in 0..10u32 {
+            let (cx, cy, cz) = run(rec[0], rec[1], rec[4], rec[5], 1, g);
+            assert_eq!((cx, cy, cz), (g % 5, 0, g / 5));
+        }
+        // Indirect old 12 B args: marker od3=0 and garbage in the next record
+        // at +16. The shader must not read +16 and falls back to udiv/urem.
         for g in 0..10u32 {
             let (cx, cy, cz) = run(5, 1, 0xDEAD_BEEF, 0x1234_5678, 0, g);
             assert_eq!((cx, cy, cz), (g % 5, 0, g / 5));
+        }
+        // Marker set but invalid magics (0) -> slow path.
+        for g in 0..6u32 {
+            let (cx, cy, cz) = run(3, 2, 0, 0, 3, g);
+            assert_eq!((cx, cy, cz), (g % 3, (g / 3) % 2, g / 6));
+            let (cx, cy, cz) = run(3, 2, mx, 0, 3, g);
+            assert_eq!((cx, cy, cz), (g % 3, (g / 3) % 2, g / 6));
+            let (cx, cy, cz) = run(3, 2, 0, my, 3, g);
+            assert_eq!((cx, cy, cz), (g % 3, (g / 3) % 2, g / 6));
         }
     }
 

@@ -14,6 +14,7 @@ pub mod boot;
 pub mod config;
 pub mod d3d12_host;
 pub mod dxil_validation;
+pub mod frame_clock;
 pub mod gpu;
 pub mod hle;
 pub mod loader;
@@ -30,6 +31,7 @@ pub mod policy;
 pub mod presenter;
 pub mod shader_cache;
 pub mod switch;
+pub mod warm_cache;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {

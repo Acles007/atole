@@ -661,18 +661,23 @@ fn mapped_texture_vtables() -> &'static Mutex<HashMap<usize, usize>> {
     TABLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: u32 = 256;
+
 fn mapped_texture_layout(
     desc: &mh_d3d12_raw::types::D3D12ResourceDesc,
 ) -> Option<(u32, u32, usize)> {
     let (bytes, block) = texture_format_block(desc.format)?;
     let width = u32::try_from(desc.width).ok()?;
     let height = desc.height;
-    let row_pitch = width.div_ceil(block).checked_mul(bytes)?.max(1);
+    let raw_row_pitch = width.div_ceil(block).checked_mul(bytes)?.max(1);
+    let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    let row_pitch = raw_row_pitch.checked_add(align - 1)? & !(align - 1);
     let rows = height.div_ceil(block).max(1);
     let depth_pitch = row_pitch.checked_mul(rows)?;
     let layers = u64::from(desc.depth_or_array_size.max(1))
         .checked_mul(u64::from(desc.mip_levels.max(1)))?;
-    let total = u64::from(depth_pitch).checked_mul(layers)?;
+    let raw_total = u64::from(depth_pitch).checked_mul(layers)?;
+    let total = raw_total.checked_add(4095)? & !4095;
     if total == 0 || total > MAPPED_TEXTURE_SHADOW_LIMIT as u64 {
         return None;
     }
@@ -12051,10 +12056,13 @@ unsafe fn shadow_cbv_buffer(host: &HostState, raw_location: u64, size: u64) -> O
             // buffer and release our duplicate COM resource.
             release_com_resource(resource);
         } else {
-            logging::info(format_args!(
-                "stage=cbv_shadow_created location=0x{raw_location:x} size={size} resource=0x{:x} gpu_va=0x{gpu_va:x}",
-                resource as usize
-            ));
+            static CBV_SHADOW_LOGS: AtomicU64 = AtomicU64::new(0);
+            if CBV_SHADOW_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                logging::info(format_args!(
+                    "stage=cbv_shadow_created location=0x{raw_location:x} size={size} resource=0x{:x} gpu_va=0x{gpu_va:x}",
+                    resource as usize
+                ));
+            }
         }
         entry
     };
@@ -12147,9 +12155,12 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
         (size + 255) & !255
     };
     if aligned_size != size {
-        logging::info(format_args!(
-            "stage=cbv_size_adjusted from={size} to={aligned_size}"
-        ));
+        static CBV_SIZE_LOGS: AtomicU64 = AtomicU64::new(0);
+        if CBV_SIZE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+            logging::info(format_args!(
+                "stage=cbv_size_adjusted from={size} to={aligned_size}"
+            ));
+        }
         size = aligned_size;
     }
     let translated_location = crate::mh_bridge::translate_title_va(raw_location);
@@ -13084,8 +13095,9 @@ unsafe extern "system" fn hook_frame_set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
+    if length > 0 { crate::frame_clock::set_title_interval_us(length); }
     if trace_device_slots_enabled() {
-        logging::info(format_args!("stage=frame_set_interval_ms length={length}"));
+        logging::info(format_args!("stage=frame_set_interval_us length={length}"));
     }
     windows_sys::Win32::Foundation::S_OK
 }
@@ -13147,7 +13159,7 @@ unsafe extern "system" fn hook_frame_wait(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match *last {
-            Some(at) if now.duration_since(at) < std::time::Duration::from_micros(16_667) => {
+            Some(at) if now.duration_since(at) < crate::frame_clock::origin_interval() => {
                 hr = windows_sys::Win32::Foundation::S_FALSE;
             }
             Some(_) => {
@@ -14817,6 +14829,27 @@ mod tests {
                 std::mem::transmute(*buf.vtbl.add(2));
             assert_eq!(rel_fn(buf_ptr), 0);
         }
+    }
+
+    #[test]
+    fn mapped_texture_layout_aligns_row_pitch_to_256_for_bink_planes() {
+        let desc = mh_d3d12_raw::types::D3D12ResourceDesc {
+            dimension: RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 61, // DXGI_FORMAT_R8_UNORM
+            sample_desc: mh_d3d12_raw::types::DxgiSampleDesc { count: 1, quality: 0 },
+            layout: 0,
+            flags: 0,
+        };
+        let (row_pitch, depth_pitch, total) = mapped_texture_layout(&desc).expect("valid 1080p R8 layout");
+        assert_eq!(row_pitch, 2048); // 0x800
+        assert_eq!(depth_pitch, 2048 * 1080);
+        assert!(total >= 2048 * 1080);
+        assert_eq!(total % 4096, 0);
     }
 
     #[test]

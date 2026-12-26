@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::{d3d12x, files, kernel, stubs, xg, xgameruntime, xmem};
+use super::{audio, d3d12x, files, gameinput, kernel, stubs, xg, xgameruntime, xmem};
 
 /// One function we implement, under the name the title imports (`#n` for an
 /// ordinal).
@@ -48,6 +48,8 @@ pub fn registry() -> &'static [HleModule] {
                 d3d12x::module(),
                 xgameruntime::module(),
                 xg::module(),
+                audio::module(),
+                gameinput::module(),
                 stubs::module(),
             ]
         })

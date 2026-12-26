@@ -1,10 +1,12 @@
 //! HLE registry, host pass-through policy, and minimal Xbox/Win32 shims ported
 //! from `refs/vodka` `larp-hle`.
 
+pub mod audio;
 mod d3d12x;
 mod display;
 pub mod events;
 pub mod files;
+pub mod gameinput;
 mod host;
 mod kernel;
 mod registry;

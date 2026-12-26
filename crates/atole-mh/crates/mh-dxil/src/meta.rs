@@ -24,24 +24,29 @@ pub const K_META_MAGIC: u32 = 0x544D_484D; // "MHMT" LE
 pub const K_META_VERSION: u16 = 1;
 pub const K_META_HEADER_SIZE: u32 = 208;
 
-pub const K_SCRATCH_CAP: u32 = 256 << 20;
+pub const K_SCRATCH_CAP: u32 = 48 << 20;
 pub const K_DRAW_ARGS_OFFSET: u32 = K_SCRATCH_CAP;
 pub const K_INDIRECT_DRAW_ARG_STRIDE: u32 = 20;
 pub const K_DRAW_ARGS_REGION_BYTES: u32 = 64 * 1024;
 pub const K_INDIRECT_COUNT_RESERVE_BYTES: u32 = 256;
 pub const K_MAX_FAST_GROUPS: u32 =
     (K_DRAW_ARGS_REGION_BYTES - K_INDIRECT_COUNT_RESERVE_BYTES) / K_INDIRECT_DRAW_ARG_STRIDE; // 3264
+/// Shared 32-byte VS params record written by GPU for `index_only` variants:
+/// `[dimx, dimy, dimz, 0, magic_x, magic_y, 0, 0]`. It lives in the free gap
+/// between the compacted draw-args array and `K_INDIRECT_COUNT_OFFSET`.
+pub const K_EMU_VS_PARAMS_OFFSET: u32 =
+    K_DRAW_ARGS_OFFSET + K_MAX_FAST_GROUPS * K_INDIRECT_DRAW_ARG_STRIDE;
 pub const K_INDIRECT_COUNT_OFFSET: u32 = K_DRAW_ARGS_OFFSET + K_DRAW_ARGS_REGION_BYTES - 16;
 pub const K_TRASH_OFFSET: u32 = K_SCRATCH_CAP + K_DRAW_ARGS_REGION_BYTES;
 pub const K_TRASH_REGION_BYTES: u32 = 1 << 20;
-pub const K_AS_HEADER_OFFSET: u32 = K_TRASH_OFFSET + K_TRASH_REGION_BYTES; // 0x1011_0000
+pub const K_AS_HEADER_OFFSET: u32 = K_TRASH_OFFSET + K_TRASH_REGION_BYTES; // 0x0311_0000
 pub const K_AS_HEADER_BYTES: u32 = 256;
 pub const K_AS_DISPATCH_ARGS_OFFSET: u32 = K_AS_HEADER_OFFSET + 16;
-pub const K_AS_WORKLIST_OFFSET: u32 = K_AS_HEADER_OFFSET + K_AS_HEADER_BYTES; // 0x1011_0100
+pub const K_AS_WORKLIST_OFFSET: u32 = K_AS_HEADER_OFFSET + K_AS_HEADER_BYTES; // 0x0311_0100
 pub const K_AS_WORKLIST_ENTRY_BYTES: u32 = 16;
 pub const K_AS_WORKLIST_BYTES: u32 = 4 << 20;
 pub const K_AS_MAX_WORKLIST_ENTRIES: u32 = K_AS_WORKLIST_BYTES / K_AS_WORKLIST_ENTRY_BYTES; // 262_144
-pub const K_AS_PAYLOAD_POOL_OFFSET: u32 = K_AS_WORKLIST_OFFSET + K_AS_WORKLIST_BYTES; // 0x1051_0100
+pub const K_AS_PAYLOAD_POOL_OFFSET: u32 = K_AS_WORKLIST_OFFSET + K_AS_WORKLIST_BYTES; // 0x0351_0100
 pub const K_AS_PAYLOAD_POOL_BYTES: u32 = 16 << 20;
 pub const K_AS_MAX_PAYLOAD_BYTES: u32 = 16_384;
 pub const K_SCRATCH_TOTAL: u32 = K_AS_PAYLOAD_POOL_OFFSET + K_AS_PAYLOAD_POOL_BYTES;
@@ -1023,11 +1028,28 @@ define void @main() {\n\
 
     #[test]
     fn scratch_constants_match_abi11() {
-        assert_eq!(K_AS_HEADER_OFFSET, 0x1011_0000);
-        assert_eq!(K_AS_WORKLIST_OFFSET, 0x1011_0100);
-        assert_eq!(K_AS_PAYLOAD_POOL_OFFSET, 0x1051_0100);
+        // v0.10.12: scratch layout compacted to 48 MiB.
+        assert_eq!(K_SCRATCH_CAP, 48 << 20);
+        assert_eq!(K_DRAW_ARGS_OFFSET, 48 << 20);
+        assert_eq!(K_AS_HEADER_OFFSET, 0x0311_0000);
+        assert_eq!(K_AS_WORKLIST_OFFSET, 0x0311_0100);
+        assert_eq!(K_AS_PAYLOAD_POOL_OFFSET, 0x0351_0100);
         assert_eq!(K_MAX_FAST_GROUPS, 3264);
+        assert_eq!(K_SCRATCH_TOTAL, 0x0451_0100);
         assert_eq!(K_SCRATCH_TOTAL, K_AS_PAYLOAD_POOL_OFFSET + K_AS_PAYLOAD_POOL_BYTES);
+        // Shared VS params record fits the free 240 B gap before the count.
+        assert_eq!(
+            K_EMU_VS_PARAMS_OFFSET,
+            K_DRAW_ARGS_OFFSET + K_MAX_FAST_GROUPS * K_INDIRECT_DRAW_ARG_STRIDE
+        );
+        const {
+            assert!(K_EMU_VS_PARAMS_OFFSET >= K_DRAW_ARGS_OFFSET);
+            assert!(K_EMU_VS_PARAMS_OFFSET + 32 <= K_INDIRECT_COUNT_OFFSET);
+            assert!(
+                K_EMU_VS_PARAMS_OFFSET + 32
+                    <= K_DRAW_ARGS_OFFSET + K_DRAW_ARGS_REGION_BYTES
+            );
+        }
     }
 
     #[test]

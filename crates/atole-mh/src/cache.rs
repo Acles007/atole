@@ -799,6 +799,71 @@ fn core_module_fingerprint() -> Option<u64> {
     Some(fnv1a64_le16(md.file_size(), md.last_write_time()))
 }
 
+/// Queries the dedicated video memory (bytes) of the DXGI adapter backing
+/// `dev` via dynamically loaded DXGI (`CreateDXGIFactory2/1` +
+/// `EnumAdapterByLuid` + `IDXGIAdapter1::GetDesc`). Returns `None` when any
+/// step fails (unknown VRAM -> conservative default scratch pool).
+///
+/// # Safety
+/// `dev` must be null or a valid live `ID3D12Device*`.
+pub unsafe fn query_adapter_dedicated_vram(dev: *mut ID3D12Device) -> Option<u64> {
+    if dev.is_null() {
+        return None;
+    }
+    let mut luid = Luid::default();
+    // SAFETY: `dev` is live; MSVC x64 returns `LUID` via hidden out-pointer 2nd argument.
+    unsafe {
+        ((*(*dev).vtbl).get_adapter_luid)(dev, &mut luid);
+    }
+    let dxgi = RealDxgi::load().ok()?;
+    let mut factory_raw: *mut c_void = ptr::null_mut();
+    let mut hr = if let Some(f2) = dxgi.create_factory2 {
+        // SAFETY: `f2` resolved from System32\dxgi.dll; IID matches `IDXGIFactory4`.
+        unsafe { f2(0, &IID_IDXGI_FACTORY4, &mut factory_raw) }
+    } else {
+        -1
+    };
+    if hr < 0 || factory_raw.is_null() {
+        factory_raw = ptr::null_mut();
+        if let Some(f1) = dxgi.create_factory1 {
+            // SAFETY: `f1` resolved from System32\dxgi.dll; IID matches `IDXGIFactory4`.
+            hr = unsafe { f1(&IID_IDXGI_FACTORY4, &mut factory_raw) };
+        }
+    }
+    if hr < 0 || factory_raw.is_null() {
+        return None;
+    }
+    // SAFETY: Factory creation succeeded with `IID_IDXGI_FACTORY4`.
+    let factory = unsafe { ComPtr::from_raw(factory_raw as *mut IDXGIFactory4) }?;
+    let mut adp_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `factory` is live; `Luid` is passed by value on Win64.
+    let ahr = unsafe {
+        ((*(*factory.as_ptr()).vtbl).enum_adapter_by_luid)(
+            factory.as_ptr(),
+            luid,
+            &IID_IDXGI_ADAPTER1,
+            &mut adp_raw,
+        )
+    };
+    if ahr < 0 || adp_raw.is_null() {
+        return None;
+    }
+    // SAFETY: `EnumAdapterByLuid` succeeded with `IID_IDXGI_ADAPTER1`.
+    let adapter = unsafe { ComPtr::from_raw(adp_raw as *mut IDXGIAdapter1) }?;
+    let mut desc = DxgiAdapterDesc::default();
+    // SAFETY: `IDXGIAdapter1` inherits `IDXGIAdapter`; `desc` is writable.
+    let dhr = unsafe {
+        ((*(*adapter.as_ptr()).vtbl).base.get_desc)(
+            adapter.as_ptr() as *mut IDXGIAdapter,
+            &mut desc,
+        )
+    };
+    if dhr < 0 {
+        return None;
+    }
+    Some(desc.dedicated_video_memory as u64)
+}
+
 /// Queries `(adapter_luid, driver_version)` with exact `pso_cache_identity.h` parity.
 ///
 /// # Safety
@@ -1279,7 +1344,7 @@ pub fn fallback_ps_barycentrics_bytes() -> Option<Arc<[u8]>> {
 }
 
 // ---------------------------------------------------------------------------
-// Translated DXIL bundle cache (`<cacheRoot>/v11/<layout16>/`)
+// Translated DXIL bundle cache (`<cacheRoot>/<DXIL_CODEGEN_REV>/`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default)]
@@ -1317,15 +1382,17 @@ pub struct ConvertBundleRequest<'a> {
 }
 
 /// Returns the canonical per-parity bundle directory:
-/// `<cache_root>/v<abi>/<layout16>` for packed-attribute FALLBACK bundles and
-/// `<cache_root>/v<abi>/<layout16>_np` for non-packed FALLBACK bundles.
+/// `<cache_root>/<DXIL_CODEGEN_REV>/<layout16>` for packed-attribute FALLBACK
+/// bundles and `<cache_root>/<DXIL_CODEGEN_REV>/<layout16>_np` for non-packed
+/// FALLBACK bundles. The subdirectory is shared verbatim with `d3d12.dll`
+/// (`mh_abi::dxil_cache_dir` / `dxil_cache_dir_name`).
 /// The directory parity is the **effective** `VARIANT_FLAG_PACKED_ATTR` from
 /// `meta.fallback.flags` (not the requested/env mode): LINE shaders and MS
 /// without compressible attributes always produce a non-packed layout and are
 /// written under `_np`. Legacy caches may still contain non-packed bundles in
 /// `<layout16>`; readers accept that legacy form when packing is requested.
 pub fn bundle_dir_for_parity(cache_root: &Path, layout_hash: u64, packed_attr: bool) -> PathBuf {
-    let base = cache_root.join(format!("v{CONVERT_ABI_CURRENT}"));
+    let base = mh_abi::dxil_cache_dir(cache_root);
     if packed_attr {
         base.join(format!("{layout_hash:016x}"))
     } else {
@@ -1760,7 +1827,9 @@ fn find_cached_bundle(
     }
 }
 
-/// Loads a pre-translated DXIL bundle from `<cacheRoot>/v11/<layout16>/`, or
+/// Loads a pre-translated DXIL bundle from
+/// `<cacheRoot>/<DXIL_CODEGEN_REV>/<layout16>/`, or the `_np` parity directory
+/// per the effective `VARIANT_FLAG_PACKED_ATTR`,
 /// translates it in-process using `mh-dxil` + `DxcSession` and saves atomically.
 pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundle {
     let cache_root = get_paths().cache_root;
@@ -2274,6 +2343,23 @@ mod tests {
         assert_ne!(packed_dir, np_dir);
         assert_eq!(packed_dir.file_name().unwrap(), "0123456789abcdef");
         assert_eq!(np_dir.file_name().unwrap(), "0123456789abcdef_np");
+        // Shared DXIL codegen-versioned subdirectory with `d3d12.dll`.
+        assert_eq!(mh_abi::dxil_cache_dir_name(), mh_abi::DXIL_CODEGEN_REV);
+        assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg12");
+        assert_eq!(CONVERT_ABI_CURRENT, 11);
+        assert_eq!(
+            packed_dir,
+            mh_abi::dxil_cache_dir(&root).join(format!("{layout:016x}"))
+        );
+        assert_eq!(
+            np_dir,
+            mh_abi::dxil_cache_dir(&root).join(format!("{layout:016x}_np"))
+        );
+        assert!(packed_dir
+            .parent()
+            .unwrap()
+            .ends_with(mh_abi::dxil_cache_dir_name()));
+        assert!(np_dir.starts_with(mh_abi::dxil_cache_dir(&root)));
 
         let packed_meta = write_parity_bundle(
             &packed_dir,

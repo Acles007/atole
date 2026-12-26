@@ -57,6 +57,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod codegen;
 pub mod crc32;
 pub mod hash;
 pub mod meta_index;
@@ -64,6 +65,7 @@ pub mod pipeline_lib;
 pub mod pso_cache;
 pub mod registry;
 
+pub use codegen::{dxil_cache_dir, dxil_cache_dir_name, DXIL_CODEGEN_REV};
 pub use crc32::{crc32_ieee, crc32_update};
 pub use hash::{
     compute_layout_hash, compute_stream_fast_hash, fast_hash64, fnv1a64, fnv1a64_le16,

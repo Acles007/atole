@@ -2258,11 +2258,15 @@ mod tests {
             plan_topo_miss(1, 1, 1, max_prims_huge, 64, 1024, false, true).is_none(),
             "num_blocks exceeds 65535"
         );
-        // Exactly 65535 blocks is allowed.
-        let max_prims_edge = 65535u32 * 256;
+        // The compact 48 MiB scratch cap admits at most 32768 compaction
+        // blocks (each block = 256 prims * 3 indices * 2 bytes = 1536 B);
+        // 65535 blocks exceed K_SCRATCH_CAP and are rejected fail-safe.
+        assert!(plan_topo_miss(1, 1, 1, 65535u32 * 256, 64, 1024, false, true).is_none());
+        let max_prims_edge = 32768u32 * 256;
         let pe = plan_topo_miss(1, 1, 1, max_prims_edge, 64, 1024, false, true)
-            .expect("65535 blocks allowed");
-        assert_eq!(pe.num_blocks, 65535);
+            .expect("32768 blocks fit the 48 MiB scratch cap");
+        assert_eq!(pe.num_blocks, 32768);
+        assert_eq!(pe.idx_bytes_aligned, u64::from(K_SCRATCH_CAP));
         // max_indices overflow beyond u32.
         assert!(plan_topo_miss(1290, 1, 1, 1_000_000, 64, 65535, false, true).is_none());
         // Non-compact allocation does not include blocks region.

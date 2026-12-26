@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "atole-amd-fallback"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "atole-blake3"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "atole-cli"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "atole-amd-fallback",
  "atole-core",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "atole-core"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "atole-amd-fallback",
  "atole-blake3",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "atole-mh"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "atole-shader"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "atole-blake3",
  "atole-tracy",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "atole-shader-replace"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "atole-amd-fallback",
  "atole-blake3",
@@ -64,11 +64,11 @@ dependencies = [
 
 [[package]]
 name = "atole-tracy"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "atole-zlib"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "mh-abi"

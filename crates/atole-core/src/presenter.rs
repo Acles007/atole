@@ -2252,12 +2252,27 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     }
 
     let (sync_interval, present_flags) = present_params(presenter.tearing);
+    let present_start = Instant::now();
     // SAFETY: live swap chain.
     let hr = unsafe { swapchain_present(presenter.swap_chain, sync_interval, present_flags) };
+    let prep_us = present_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    let stats = crate::frame_clock::on_present(prep_us);
     if frame == 1 || frame.is_multiple_of(30) {
         crate::logging::info(format_args!(
             "stage=present count={frame} sync_interval={sync_interval} flags=0x{:x} hr=0x{:08x}",
             present_flags, hr as u32
+        ));
+    }
+    if frame == 1 || frame.is_multiple_of(120) {
+        crate::logging::info(format_args!(
+            "stage=frame_stats frame={frame} fps_cap={} avg_fps={:.2} low1_fps={:.2} med_ms={:.2} p95_ms={:.2} p99_ms={:.2} prep_ms={:.2}",
+            crate::frame_clock::fps_cap(),
+            stats.avg_fps,
+            stats.one_percent_low_fps,
+            stats.median_ms,
+            stats.p95_ms,
+            stats.p99_ms,
+            stats.avg_prep_ms
         ));
     }
     if hr < 0 {
