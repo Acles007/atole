@@ -3,9 +3,6 @@ resolver = "2"
 members = [
     "crates/atole-core",
     "crates/atole-mh",
-    "crates/atole-mh/crates/mh-abi",
-    "crates/atole-mh/crates/mh-dxil",
-    "crates/atole-mh/crates/mh-d3d12-raw",
     "crates/atole-amd-fallback",
     "crates/atole-blake3",
     "crates/atole-zlib",
@@ -19,3 +16,12 @@ members = [
 version = "0.1.0-alpha.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+# Pinned to mesh-hybrid-rs v0.10.12 (`5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0`).
+# Use `.cargo/config.toml` (see `.cargo/config.toml.example`) to override this
+# with a local `mesh-hybrid-rs` checkout without copying its sources.
+mh-abi = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
+mh-d3d12-raw = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
+mh-dxil = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
+mh-emu = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }

@@ -1,21 +1,12 @@
 [package]
 name = "atole-mh"
-description = "Native ATOLE mesh/amplification shader emulation engine ported from mesh-hybrid-rs v0.10.11"
+description = "Thin ATOLE adapter over the pinned mesh-hybrid-rs (mh-emu) emulation engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-mh-abi = { path = "crates/mh-abi" }
-mh-d3d12-raw = { path = "crates/mh-d3d12-raw" }
-mh-dxil = { path = "crates/mh-dxil" }
-windows-sys = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
-] }
+mh-abi.workspace = true
+mh-d3d12-raw.workspace = true
+mh-dxil.workspace = true
+mh-emu.workspace = true

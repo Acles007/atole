@@ -54,3 +54,6 @@ Thumbs.db
 desktop.ini
 
 *.lnk
+
+# Override local de Cargo (usar .cargo/config.toml.example como plantilla)
+.cargo/config.toml

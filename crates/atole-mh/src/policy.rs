@@ -1,7 +1,8 @@
-//! ATOLE integration policy on top of the ported `mesh-hybrid-rs` v0.10.8 engine.
+//! ATOLE integration policy on top of the pinned `mesh-hybrid-rs` (`mh-emu`) engine.
 //!
-//! Keeps the original ATOLE dispatch-mode facade while the native engine modules
-//! (`engine`, `topo_cache`, `root_sig`, `track`, ...) provide the real runtime.
+//! Keeps the original ATOLE dispatch-mode facade (`DispatchHint` /
+//! `ATOLE_SKIP_SHADOW_MESH` far-shadow skip flags) while the `mh-emu` crate
+//! provides the native runtime.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshDispatchMode {

@@ -11,7 +11,7 @@ atole-shader-replace = { path = "../atole-shader-replace" }
 atole-zlib = { path = "../atole-zlib" }
 blake3 = { package = "atole-blake3", path = "../atole-blake3" }
 larp-shader = { package = "atole-shader", path = "../atole-shader" }
-mh-d3d12-raw = { path = "../atole-mh/crates/mh-d3d12-raw" }
+mh-d3d12-raw.workspace = true
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

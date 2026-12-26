@@ -23,8 +23,8 @@ Primary target: **AMD Ryzen 7 7730U + Radeon Vega 8 (GCN 5, wave64 native, MeshS
         │               └──► crates/atole-core (host device, queue/list hooks, shader/pipeline cache)
         │
         └── DispatchMesh / Amplification Shaders / ExecuteIndirect(DISPATCH_MESH)
-                └── refs/mesh-hybrid-rs: crates/mh-emu v0.10.8
-                        └──► crates/atole-mh (native in-process engine, NO d3d12.dll proxy)
+                └── pinned mesh-hybrid-rs: crates/mh-emu v0.10.12 (Cargo Git dep)
+                        └──► crates/atole-mh (thin adapter, in-process engine, NO d3d12.dll proxy)
                                 │
                                 ▼
                     Agility SDK 1.620.2 -> AMD Vega 8 (GCN 5 / wave64)
@@ -35,7 +35,7 @@ Primary target: **AMD Ryzen 7 7730U + Radeon Vega 8 (GCN 5, wave64 native, MeshS
 | Crate | Responsibility | Key consumers |
 | :--- | :--- | :--- |
 | `atole-core` | Hito 2 runtime base ported from `refs/vodka` v0.9.2: config/switches/policy/logging, PE parser, loader/import stubs/TLS, minimal HLE (`kernel`, `xmem`, `d3d12x` boundary, `files` virtual drives, `xgameruntime` areas + GameInput/DStorage objects), 32 GiB UMA WriteWatch/VEH watchdog, Agility `1.620.2` host GPU probe, controlled boot probe | `atole-cli`, `atole-mh`, `atole-amd-fallback` |
-| `atole-mh` | Native embed of `refs/mesh-hybrid-rs/crates/mh-emu` v0.10.9: Tier-0 Indexed routing, VRAM `TopologyCache` with deferred retirement, strict VRAM admission, Root Signature isolation/restore, PSO cache | `atole-core` host list/device hooks, `atole-cli` |
+| `atole-mh` | Thin ATOLE adapter over the pinned `mesh-hybrid-rs` `mh-emu` (Cargo Git dependency `v0.10.12`): `DispatchHint`/far-shadow skip policy, bridge helpers and minimal re-exports; engine provides Tier-0 Indexed routing, VRAM `TopologyCache` with deferred retirement, strict VRAM admission, Root Signature isolation/restore and PSO cache | `atole-core` host list/device hooks, `atole-cli` |
 | `atole-amd-fallback` | Vega 8 / GCN 5 guardrails: no-DXR path, `LARP_AMD_GLASS_PREPASS=0`, AMD guarded shaders, `ATOLE_SKIP_SHADOW_MESH=far`, 32 GB UMA memory watchdog | `atole-core`, `atole-mh`, shader replacement layer |
 | `atole-cli` | Headless launcher, smoke runner, diagnostics and runtime verification entry point | Users, `scripts/verify-run.ps1` |
 | `shaders/replace` | Replacement HLSL + sidecars (`.views`, `.interface`, `.cbvs/.srvs/.tsrvs/.tuavs`) | `atole-core` replacement loader, `atole-amd-fallback` |
@@ -80,10 +80,10 @@ Upstream producer table (full mapping and Hito 3 deferrals):
 2. `larp-hle::xmem` maps title memory -> `larp-gpu::watch`/`copyback` tracks writes and page faults -> refreshed bytes are copied to host resources before GPU use.
 3. `larp-shader` translates GFX10 programs -> `shader_replace` checks `<hash>.<stage>` against `shaders/replace/` and validates bindings against `PSV0` -> `larp-gpu::pipeline` compiles/caches host PSOs.
 
-## 2. Native Mesh Emulation: `refs/mesh-hybrid-rs` v0.10.8 -> `crates/atole-mh`
+## 2. Native Mesh Emulation: pinned `mesh-hybrid-rs` `v0.10.12` -> `crates/atole-mh`
 
-Source revision: `131259b119e0261776764e97c66218af7a66fc81` (`v0.10.8`, GPL-3.0-or-later). Target: a **native in-process crate** in `crates/atole-mh`; **no `d3d12.dll` proxy layer and no double proxy**.
-Ported layout: `crates/atole-mh/src/` holds the `mh-emu` engine; `crates/atole-mh/crates/{mh-abi,mh-dxil,mh-d3d12-raw}` are minimal workspace crates compiled natively into the same binary. `crates/atole-core/src/{agility.rs,mesh.rs}` validates `runtime/D3D12/` (Agility SDK `1.620.2`), exports `D3D12SDKVersion=620`/`D3D12SDKPath=.\D3D12\`, and initializes `atole-mh` paths; `crates/atole-cli/build.rs` stages the Agility runtime beside the executable.
+Source revision: `5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0` (tag `v0.10.12`, GPL-3.0-or-later). Target: a **native in-process crate** in `crates/atole-mh`; **no `d3d12.dll` proxy layer and no double proxy**.
+Dependency layout: workspace `Cargo.toml` pins `mh-abi`, `mh-dxil`, `mh-d3d12-raw` and `mh-emu` directly to `https://github.com/Acles007/mesh-hybrid-rs` tag `v0.10.12`; `crates/atole-mh` keeps only the ATOLE policy, bridge helpers and minimal re-exports. Never copy engine sources: use the gitignored `.cargo/config.toml` (`[patch."https://github.com/Acles007/mesh-hybrid-rs"]`, template `.cargo/config.toml.example`) for a local checkout. `crates/atole-core/src/{agility.rs,mesh.rs}` validates `runtime/D3D12/` (Agility SDK `1.620.2`), exports `D3D12SDKVersion=620`/`D3D12SDKPath=.\D3D12\`, and initializes `atole-mh` paths; `crates/atole-cli/build.rs` stages the Agility runtime beside the executable.
 
 | Producer in `refs/mesh-hybrid-rs/` | Data / contract produced | Consumer in `crates/atole-mh` / `atole-core` | Port notes |
 | :--- | :--- | :--- | :--- |
@@ -93,13 +93,13 @@ Ported layout: `crates/atole-mh/src/` holds the `mh-emu` engine; `crates/atole-m
 | `crates/mh-emu/src/root_sig.rs` | `space 999` root-signature rewriting, 56–64 DWORD variants/canonicalization, `build_host_root_signature_blob`, `register_root_signature`, `set_root_sig_api` | `atole-mh::root_sig`; called from `atole-core` root-signature creation | Internal auxiliary root signatures never leak to the host; host receives original/sanitized RS. |
 | `crates/mh-emu/src/stream.rs`, `logic.rs` | `D3D12_PIPELINE_STATE_STREAM_DESC` parser + 8-byte-aligned builder, variant selection, chunk plans, `ExecuteIndirect` signature parsing (up to 64 args) | `atole-mh::stream`, `atole-mh::logic` | Keep pure validation and fail-safe `indirect_skip` behavior. |
 | `crates/mh-emu/src/cache.rs`, `standin.rs` | `mesh_registry.bin` ABI 11, `meta_index.bin` MHMI v1, `pso_cache.bin` v2, `pipeline_lib.bin` MHPL v1, stand-in PSOs, persistent `capture.jsonl` writer, negative PSO `E_INVALIDARG` cache | `atole-mh::cache`, `atole-mh::standin` | Capture writer has zero cost with `MESH_HYBRID_CAPTURE=0`; diagnostics only. |
-| `crates/mh-abi`, `crates/mh-dxil`, `crates/mh-d3d12-raw` | Binary formats/hashes/CRC, DXIL LLVM 3.7 parser/rewriter, COM vtables/GUIDs and runtime loaders | Embedded workspace crates at `crates/atole-mh/crates/{mh-abi,mh-dxil,mh-d3d12-raw}` | Keep `#![forbid(unsafe_code)]` in `mh-abi` and `mh-dxil`; dynamic `LoadLibraryExW`/`GetProcAddress` only, no static `d3d12.lib`/`dxcompiler.lib` imports. |
+| `crates/mh-abi`, `crates/mh-dxil`, `crates/mh-d3d12-raw` | Binary formats/hashes/CRC, DXIL LLVM 3.7 parser/rewriter, COM vtables/GUIDs and runtime loaders | Pinned Cargo Git dependencies (`mesh-hybrid-rs` `v0.10.12`); re-exported by `crates/atole-mh` | Keep `#![forbid(unsafe_code)]` in `mh-abi` and `mh-dxil`; dynamic `LoadLibraryExW`/`GetProcAddress` only, no static `d3d12.lib`/`dxcompiler.lib` imports. |
 | `crates/mh-proxy/src/hooks.rs` + `.def`/thunks | Former `d3d12.dll` proxy vtable hooks: the 12 `Set{Compute,Graphics}Root*` setters, `SetPipelineState`, `SetDescriptorHeaps`, `IASet*`, `Close`, `Draw*`, `Dispatch`, `ExecuteIndirect`, `ExecuteCommandLists`, `Reset`/`Destroy`, device create/release, `QueryInterface` re-hooking | **Not** a DLL: hook behavior is re-implemented in `atole-core::gpu` list/device dispatch calling `atole-mh` APIs | Single D3D12 path from `atole-core` to Agility SDK `1.620.2`. Do not copy `d3d12.def`, thunks or `mh-proxy` cdylib. |
 | `crates/mh-warmer` (`mesh_warmer.exe`) | Offline PSO warm/prepare CLI; emits normalized sidecars and `pso_cache.bin` v2 / `pipeline_lib.bin` MHPL v1 / `meta_index.bin` MHMI v1 | Offline tool (optional `atole` warmer binary); outputs consumed by `atole-mh::cache` | No runtime dependency on `mesh_warmer.exe`; keep benchmark/tooling separate from the in-game path. |
 
-Hard ceilings to preserve from `v0.10.8`:
+Hard ceilings to preserve from `v0.10.12`:
 
-- Scratch allocation ceiling: `339,804,416 B` (`324.06 MiB`; `K_SCRATCH_TOTAL` + `31 x 2 MiB`, 32 slots).
+- Scratch: compact pool `96 MiB` default (`128 MiB` on hosts with enough RAM; `MESH_HYBRID_SCRATCH_MB` clamped `72..512 MiB`), `4 MiB` FAST slot stride, `K_SCRATCH_TOTAL = 72,417,536 B`; the ATOLE adapter's `uma_memory_plan` reservation estimate is `137,429,248 B` (`131.06 MiB`; `K_SCRATCH_TOTAL` + `31 x 2 MiB`).
 - Upload ring: at most `32` blocks / `32 MiB`, recycled by fence.
 - `TopologyCache`: `64 MiB` default, hard max `2048 MiB`, LRU with deferred retirement; admission gate rejects uncached chunks when active + pending + new would exceed the budget.
 

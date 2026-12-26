@@ -1,0 +1,17 @@
+# Copia este archivo a `.cargo/config.toml` (ignorado por Git) y sustituye
+# `<PATH_TO_LOCAL_MESH_HYBRID_RS>` por la ruta de tu checkout local de
+# `mesh-hybrid-rs` para compilar contra su desarrollo en vivo sin copiar
+# fuentes dentro de `crates/atole-mh`.
+#
+# Nota: si la version local difiere de la fijada en Cargo.lock (p.ej. v0.10.13
+# local frente a v0.10.12 fijada), Cargo ignora el patch en un `cargo build`
+# normal (avisa "patch was not used") y anade `[[patch.unused]]` a Cargo.lock.
+# Para activar el override: `cargo update -p mh-abi -p mh-dxil -p mh-d3d12-raw
+# -p mh-emu`. Antes de commitear, restaura el lockfile trackeado
+# (`git checkout -- Cargo.lock` o elimina esas secciones) para dejar solo el pin.
+
+[patch."https://github.com/Acles007/mesh-hybrid-rs"]
+mh-abi = { path = "<PATH_TO_LOCAL_MESH_HYBRID_RS>/crates/mh-abi" }
+mh-dxil = { path = "<PATH_TO_LOCAL_MESH_HYBRID_RS>/crates/mh-dxil" }
+mh-d3d12-raw = { path = "<PATH_TO_LOCAL_MESH_HYBRID_RS>/crates/mh-d3d12-raw" }
+mh-emu = { path = "<PATH_TO_LOCAL_MESH_HYBRID_RS>/crates/mh-emu" }
