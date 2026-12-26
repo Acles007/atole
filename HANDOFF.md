@@ -1,45 +1,61 @@
 # HANDOFF
 
-- **Última sesión:** 2026-12-26 | Harness: Antigravity | Modelo: Gemini Neon (High) (cierre y commit del Hito 4D follow-up implementado con Gemini Neon (Medium) en `c814f5a`; pendiente `git push` humano).
-- **Rama y base:** `feat/hito4d-vram-local-and-first-3d` en `c814f5a` (base `0a17785`/`bade9c1`); árbol de trabajo limpio tras commit de handoff; `refs/` sin tocar; `opencode.jsonc`/`.opencode/` preservados; pendiente de `git push` humano.
-- **Objetivo activo:** Hito 4D completado hasta primer render 4K nítido y completo (**99.90 % no-negro**, `SELECTOR DE PERFIL  (Y)  PLAYER  (A)`, **5,585 MiB `DEFAULT` / 6,680–6,757 MiB DXGI local**, 0 crashes/`DEVICE_REMOVED`/`pso_failed`). Listo para abrir Hito 5 (`feat/hito5-playable-and-release`).
-- **Chequeo `mesh-hybrid`:** `scripts/check-mesh-sync.ps1` = **SYNCED** en ambos: `mesh-hybrid-rs` `v0.10.12` @ `5ed1d7e` en `refs/` y local (`crates/atole-mh` en `v0.10.11` @ `2ddbe9f` incl. `v0.10.10` @ `8e6ee29`; portar `v0.10.12` como primer paso de Hito 5); `mesh-hybrid` `v0.10.7` @ `ab75d3e` (sin deltas Vega 8 faltantes).
-- **ABI / versiones:** ABI 11 / MHMI v1 / MHPL v1 / `pso_cache` v2; `TRANSLATOR_VERSION=atole-shader-v0.9.2+miss1+wave32cap1`; Agility `1.620.2`; pagefile 6,511 MiB (recomendado 24,576 MiB).
+- **Última sesión:** 2026-12-26 | Harness: Antigravity | Modelo: `gemini-4-neon-medium` (Sesión Auditora independiente sobre Hito 5: 0 hallazgos Crítico/Alto/Medio; commit atómico firmado `03ec5dd`).
+- **Rama y base:** `feat/hito5-playable-and-release` @ `03ec5dd` (sobre `426b79c`, `feat/hito4d-vram-local-and-first-3d`); árbol de trabajo limpio y listo para `git push` / `git tag v0.1.0-alpha.1` / `gh release create`. `refs/` intacto y limpio (8 repos); `opencode.jsonc`/`.opencode/`/`AGENTS.local.md` preservados.
+- **Objetivo activo:** Hito 5 auditado y commiteado para release pública `v0.1.0-alpha.1` (`Cargo.toml` en `0.1.0-alpha.1`, `dist/atole-v0.1.0-alpha.1-win64.zip` listo). **Sin `git push`, `git tag` ni `gh release create` aún.**
+- **Chequeo `mesh-hybrid`:** `scripts/check-mesh-sync.ps1 -AutoSync` = **SYNCED** en ambos: `mesh-hybrid-rs` `v0.10.12` @ `5ed1d7e` en `refs/`, local **y portado a `crates/atole-mh`**; `mesh-hybrid` `v0.10.7` @ `ab75d3e` (sin deltas Vega 8 faltantes).
+- **ABI / versiones:** ABI 11 / `DXIL_CODEGEN_REV="v11_cg12"` / MHMI v1 / MHPL v1 / `pso_cache` v2; `TRANSLATOR_VERSION=atole-shader-v0.9.2+miss1+wave32cap1`; Agility `1.620.2`; workspace `0.1.0-alpha.1`; pagefile local `6,511 MiB` (recomendado `24,576 MiB`).
 
-## Cambios aplicados en Hito 4D follow-up (commit `c814f5a`)
+## Cambios aplicados en Hito 5 (commiteados en `03ec5dd`)
 
-- **Fix `0xC0000005` @ title RVA `0x5ebea38` (`mh_bridge.rs`, `d3d12_host.rs`):** `register_title_va_backing` consulta slot 11 (`GetGPUVirtualAddress`) solo para buffers; `wrap_title_va_mapped_resource` y `wrap_mapped_texture` acotan el override de slot 11 a texturas lineales no-buffer (sin filtrar VAs de CPU en texturas `DEFAULT` tiled).
-- **Mirror de fences GPU (`console_fence.rs`, `console_queue.rs`):** hilo daemon `atole-fence-mirror` con `SetEventOnCompletion` que sincroniza `ConsoleFence::value_mirror` en cada `signal()`, eliminando el stall `mwaitx` de 30 s @ title RVA `0x4fb0c03`.
-- **Estabilidad VEH y pausa del hang detector (`hle/events.rs`, `d3d12_host.rs`):** `RtlLookupFunctionEntry` recibe `NULL` como tabla de historial, guarda de re-entrada `thread_local!`, sonda opt-in `ATOLE_DUMP_THREADS_ON_AV` / `ATOLE_DUMP_THREADS_AT_SECS`, y RAII `TitleHangDetectorPauseGuard` alrededor de traducción de shaders y creación de PSOs.
-- **Watchdog UMA y caché de snapshot OS (`memory.rs`):** compara `process_commit_mb` (`K32GetProcessMemoryInfo`) contra el techo UMA manteniendo intacta la guardia global `commit_headroom_mb`, throttle de 5 s en `trim`, y caché conservadora de 100 ms / 32 MiB sin locks durante llamadas OS (elimina falsos `memory_watchdog_abort` y el stall de 42 s en `XMemMapPhysicalPages`).
-- **Shadowing VB/IB en `XMem` crudo y harvest (`console_list.rs`, `d3d12_host.rs`, `presenter.rs`):** permite sombrear VB/IB respaldados en `XMem` crudo (validados por `readable_range` y topes acotados), eleva `TitleShadowCache` acotado a `256 MiB` / `8,192` entradas con harvest seguro tras GPU-idle en `Present`, y añade contadores atómicos `draw_summary` / `dispatch_mesh_summary`.
-- **Expansión `RECTLIST` (`d3d12_host.rs`, `UPSTREAM.md`):** sintetiza y adjunta `larp_shader::emit::rect_list_gs` en PSOs gráficos y de stream con `CONSOLE_TOPOLOGY_TYPE_RECTANGLES` (`19`), reemplazando subobjetos `GS` vacíos in-place y con reintento seguro sin GS.
+- **Fase 0 — Port `mesh-hybrid-rs v0.10.12` (`5ed1d7e`) -> `crates/atole-mh`:**
+  - `mh-abi/src/codegen.rs` (`DXIL_CODEGEN_REV = "v11_cg12"`, `dxil_cache_dir*`), `mh-dxil` (arena compacta 48 MiB, `K_EMU_VS_PARAMS_OFFSET`, escritura de magics por `tid==0`, guarda `od3` sin OOB), `atole-mh` (pool compacto 96/128 MiB `MESH_HYBRID_SCRATCH_MB`, rutas O(1) `rs_dynamic`, `zero_blob` 512 B, `bundle_dir_for_parity` sobre `dxil_cache_dir`), 2 tests locales en `logic.rs` adaptados al layout 48 MiB/4 MiB/64 KiB, re-exports `mh_abi`/`dxil_cache_dir*` desde `atole-mh`.
+- **Bloque 1 — Input, Audio y Flat Frame Pacing:**
+  - `crates/atole-core/src/hle/gameinput.rs`: `gameinput.dll` funcional (carga dinámica `xinput1_4.dll`/`xinput9_1_0.dll`, **0 imports estáticos `xinput*.dll`**, fallback teclado/ratón Win32 con foco, `ATOLE_INPUT_SCRIPT`/`LARP_INPUT_SCRIPT` inline + archivo, logging acotado `stage=gameinput_action`).
+  - `crates/atole-core/src/hle/audio.rs`: `AcpHal.dll` real (heap APU 32-bit, `SHAPE_CONTEXTS`, cola acotada de comandos/mensajes con ACK inmediato y notificaciones APU seguras; detector `acphal_xma_cmd` — 0 comandos XMA emitidos en arranque/menú).
+  - `crates/atole-core/src/frame_clock.rs`: `FrameClock` con `CreateWaitableTimerExW` de alta resolución + spin margin (`600 us`/`1500 us`), `ATOLE_FPS_CAP`, ring fijo de 8,192 muestras (`avg_fps`, `low1_fps`, `med_ms`, `p95_ms`, `p99_ms`, `prep_ms`), conectado a slots 78/80 (`d3d12_host.rs`) y `Present` (`presenter.rs`).
+  - Eliminados stubs obsoletos de `acphal`/`gameinput` en `crates/atole-core/src/hle/stubs.rs`.
+- **Bloque 2 — Preset y Prewarmer:**
+  - `crates/atole-cli/src/main.rs`: `--preset vega8-playable`, `--fps-cap <N>`, `--res <540p|720p|1080p|native>`, `warm-cache`, `--timeout-secs` hasta `1200`, y tests unitarios CLI.
+  - `crates/atole-core/src/warm_cache.rs`: valida `<cache_root>/mh_cache/v11_cg12`, headers `MHMI v1`/`pso_cache v2`/`MHPL v1` y `atole_shaders.bin`.
+- **Bloque 3 — Fix Bink2, optimización de log I/O y empaquetado limpio:**
+  - Fix crash `0xC0000005` en `bink2scarlett.dll+0xc684` (`d3d12_host.rs::mapped_texture_layout`): alineación de `row_pitch` a `256 B` (`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`) y redondeo `total` a `4096 B` + test unitario `1920x1080` `R8_UNORM` (`row_pitch == 2048` / `0x800`).
+  - Optimización medida (`d3d12_host.rs`): cap de logs síncronos en caliente (`cbv_size_adjusted` <= 8, `cbv_shadow_created` <= 16).
+  - `scripts/package-release.ps1` + `LICENSE` (copia estándar GNU GPL v3 de `refs/mesh-hybrid-rs/LICENSE`).
+- **Bloque 4 — Cierre y documentación:**
+  - `Cargo.toml` subido a `0.1.0-alpha.1`; `UPSTREAM.md` actualizado; `docs/releases/v0.1.0-alpha.1.md` redactado con prosa pública limpia.
 
-## Verificación final (sobre `c814f5a`)
+## Verificación final (sobre `03ec5dd` / `v0.1.0-alpha.1`)
 
-- `cargo test --workspace`: **PASS** — **963 passed, 0 failed, 9 ignored (41 suites)**.
-- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
-- `cargo build --release --workspace`: **PASS**.
-- **Pasada A** (`ATOLE_CAPTURE=0`, `logs/boot-probe-1798261871007.log`, `122,164 ms` limpia):
-  - `default_local_mb=5585` (**99.2 %**, 4,582 recursos), `custom_l0_mb=45` (0.8 %), **`dxgi_local_usage_mb=6680 / 19646`**.
-  - `6,240+` `Present()` a ~60 FPS (`hr=0x00000000`), `draw_instanced=18,618`, `draw_indexed=42,822`, `dispatch_mesh=0`.
-  - `0` excepciones fatales, `0 device_removed`, `0 pso_failed`, `0 memory_watchdog_trim`, `0 memory_watchdog_abort`.
-- **Pasada B** (`ATOLE_CAPTURE=1`, `logs/boot-probe-1798264041751.log`, `152,728 ms` limpia):
-  - `rect_gs_attached` (`kind=stream`) en **100+ PSOs** (`0 rect_gs_emit_failed`, `0 rect_gs_pso_retry`, `0 pso_failed`, `0 device_removed`).
-  - `default_local_mb=5585` (**97.5 %**), `dxgi_local_usage_mb=6757 / 19646`, `4,170+` `Present()`, `draw_instanced=12,219`, `draw_indexed=20,549`.
-  - Frames 4K (3840×2160) `2400`, `3000`, `3600`: **`nonblack_pct=99.90%`, `mean=32.33,32.33,44.30`** (salto exacto 2× desde `49.91%` / `16.28,16.28,22.25`). Inspección visual de `frame 2400`: fondo uniforme sin corte diagonal y prompt completo y nítido **`SELECTOR DE PERFIL  (Y)  PLAYER  (A)`**.
+- **Auditoría independiente (2026-12-26, Antigravity `gemini-4-neon-medium`):**
+  - `scripts/check-mesh-sync.ps1`: **SYNCED** (`mesh-hybrid-rs` `v0.10.12` @ `5ed1d7e`, `mesh-hybrid` `v0.10.7` @ `ab75d3e`), ambos registrados en `UPSTREAM.md`; los 8 repos en `refs/` están limpios.
+  - **Seguridad y anti-DMCA:** 0 rutas privadas, 0 referencias comerciales al título, 0 binarios/dumps/shaders compilados en los archivos rastreados/nuevos.
+  - **Correctitud técnica:** **0 hallazgos Crítico/Alto/Medio**; estructuras UMA/memoria acotadas (`FrameStatsRing`, cola `AcpHal` + `admit_global_allocation`, historial/refcount `gameinput`, `mapped_texture_layout` 256 B/4096 B, `ComPtr::from_raw` en `query_adapter_dedicated_vram`), nuevos bloques `unsafe` con `// SAFETY:`, invariantes Vega 8 intactas (wave64, Tier-0, No-DXR, `TopologyCache` fences).
+  - `cargo test --workspace`: **PASS** — **988 passed, 0 failed, 9 ignored (41 suites)**.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+  - `scripts/verify-run.ps1 -Mode smoke`: **PASS** (`ATOLE v0.1.0-alpha.1`, `Tier0Indexed`, `Normal`, `wave_lanes=64..64`, `no_dxr=true`).
+- `cargo build --release --workspace`: **PASS** (sesión de implementación).
+- **Chequeo PE (`target/release/atole-cli.exe`, `8,494,080 B`):** exports exactos `D3D12SDKPath`, `D3D12SDKVersion`; **0 imports estáticos prohibidos** (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`, `msvcp140.dll`, `xinput*.dll`).
+- `scripts/verify-run.ps1 -Mode bench`: **PASS** (`ATOLE v0.1.0-alpha.1`, `Tier0Indexed`, `Normal`).
+- `scripts/package-release.ps1 -Version v0.1.0-alpha.1`: **PASS** — `dist/atole-v0.1.0-alpha.1-win64.zip` (`8.95 MiB`, 211 archivos + `SHA256SUMS.txt`, **0 matches prohibidos**, SHA-256 `fe21ddf6e5055f56521ba314efc43edcaa825057a44109610957b585aa5e718f`).
+- **Pruebas reales (`ATOLE_CAPTURE=0`, AC 100%, `--preset vega8-playable`):**
+  - 10 min baseline run 1 (`logs/boot-probe-1798266232289.log`, `601.1 s`): `avg_fps=29.71 low1_fps=27.71 med=33.33 p95=33.59 p99=33.85 prep=0.15 ms`, 0 crashes/`pso_failed`/`device_removed`, `52,765` líneas `cbv_size_adjusted` (carrera `432 MiB`).
+  - 10 min baseline run 2 (`logs/boot-probe-1798266846492.log`, `601.1 s`): `avg_fps=29.72 low1_fps=28.23 med=33.33 p95=33.61 p99=33.87 prep=0.13 ms`, 0 crashes/`pso_failed`/`device_removed`, `52,803` líneas `cbv_size_adjusted` (carrera `432 MiB`).
+  - Post-fix `bink2` + `cbv` throttle + `warm-cache` (`1.36 s`, `shader_cache_entries=6817`) + warm restart activo (`logs/boot-probe-1798267681024.log`, `123.0 s`): `default_local_mb=5585 (99.2%)`, `dxgi_local_usage_mb=6812 / 19646`, `draw_instanced=6,011`, `draw_indexed=10,373`, `gameinput_action` `Y`/`B` OK, `avg_fps=18.43 med=41.31 p95=82.99 p99=95.65 prep=0.09 ms`, `cbv_size_adjusted=8`, `cbv_shadow_created=16` (~61 líneas en los últimos 55 s), 0 crashes/`pso_failed`/`device_removed`.
+  - Pasada visual separada: los 2 reintentos post-build (`logs/boot-probe-1798267812033.log`, `logs/boot-probe-1798268170630.log`) cayeron en la carrera de arranque `432 MiB` (`frame-900`/`frame-1200` = `0%` no-negro); último frame visual activo 4K verificado (`captures/frame-3600-1798264165109.bmp`): **`99.89%` no-negro**, `mean_rgb=(32.33, 32.33, 44.29)`.
 
-## Limitaciones conocidas / no tocar
+## Limitaciones conocidas / Hito 6 (`v0.2.0`)
 
-- Carrera de arranque no determinista (~50 %) alrededor de `+18.5 s` donde el título queda en `432 MiB` / `draw_indexed=0`.
-- `DispatchMesh=0` todavía porque el título espera input `(A)` en la pantalla de perfil/inicio (se desbloquea en Hito 5 Bloque 1).
-- `mesh-hybrid-rs v0.10.12` (`5ed1d7e`) pendiente de portar a `crates/atole-mh`.
-- Pagefile local actual: `6,511 MiB` vs `24,576 MiB` recomendado.
-- No tocar `refs/`, `AGENTS.local.md`, `opencode.jsonc`/`.opencode/`.
+- Al pulsar `(A)` para entrar al mundo abierto el título emite `dstorage_unsupported options=0x200001` (`PAGE_DESTINATION | ZLIB` del streaming pager) seguido de `0x80000003` @ title RVA `0x4ffd879`. Requiere streaming pager + descompresor `BCPack` (fuera del alcance sin detours de `v0.1.0-alpha.1`; **objetivo principal de Hito 6 / `v0.2.0`**).
+- Carrera de arranque no determinista (~50%) alrededor de `+18.5 s` (`432 MiB` / `draw_indexed=0`).
+- `ATOLE_INTERNAL_RES=720p` exportado como hint de preset; el título aún presenta plano 3840×2160.
+- `acphal_xma_cmd=0` en arranque/menú (decodificador XMA diferido hasta que gameplay lo emita).
+- `DispatchMesh=0` en pantallas de perfil/menú hasta desbloquear el streaming pager.
+- Pagefile local: `6,511 MiB` vs `24,576 MiB` recomendado.
 
 ## Siguiente tarea atómica
 
-Cortar la rama `feat/hito5-playable-and-release` desde `HEAD` (previo `git push` si el usuario lo desea), portar `mesh-hybrid-rs v0.10.12` (`5ed1d7e`) a `crates/atole-mh` (`cargo test --workspace` + `clippy` PASS), y luego arrancar **Hito 5 Bloque 1** (Input `GameInput`/`XInput` + teclado/ratón, Audio WASAPI y `FrameClock` `--fps-cap 30` desde `refs/vodka` v0.9.2) para avanzar con `(A)` al mundo 3D y validar `DispatchMesh > 0`.
+Hacer `git push` de `feat/hito5-playable-and-release`, crear el tag `v0.1.0-alpha.1` y publicar la release con `gh release create` adjuntando `dist/atole-v0.1.0-alpha.1-win64.zip` + `SHA256SUMS.txt` (usando `docs/releases/v0.1.0-alpha.1.md`). Después abrir **Hito 6** (`v0.2.0`): streaming pager (`PAGE_DESTINATION`) + `BCPack` + resolución interna real + `DispatchMesh > 0` en mundo abierto.
 
 ## Historial de handoff
 
@@ -47,6 +63,8 @@ Cortar la rama `feat/hito5-playable-and-release` desde `HEAD` (previo `git push`
 | :--- | :--- | :--- | :--- |
 | 2026-12-25 | Hito 4B OpenCode `deepseek-v4.1-flash` | `e381b10` | Aislado/corregido DEVICE_HUNG; tests 851/0/9. |
 | 2026-12-25 | Hito 4C OpenCode `deepseek-v4.1-flash` | `59e9a2f` | Shadows de título, replay vistas colocadas, fallback RT-miss. |
-| 2026-12-25 | Auditoría cierre Hito 4B follow-up OpenCode | `0084837`/`dfcc969` | Correcciones UMA/VEH/caché/descriptores; tests 949/0/9; RTV 67 + `0x887a0001` abiertos. |
-| 2026-12-25 | Hito 4D + auditoría independiente Antigravity Gemini Neon (Medium) | `0a17785` | `DEFAULT/LOCAL` 99.6 % (1784 MiB / DXGI 2535 MiB), watchdog 28734, `pso_failed=0` (60,164 PSOs / 2,921 mesh), `0 device_removed`; auditoría independiente limpia (0 Crítico/Alto/Medio), tests 953/0/9, clippy/smoke PASS, `check-mesh-sync.ps1` SYNCED; único bloqueo `0xC0000005` en `memset(0,0,0x40000)` @ `0x5ebea38`. |
-| 2026-12-26 | Hito 4D follow-up Antigravity Gemini Neon (High) | `c814f5a` | Resueltos `0x5ebea38`, stall fence `0x4fb0c03`, falsos aborts/stall `XMemMapPhysicalPages`, VB/IB shadow en `XMem` crudo y `rect_list_gs` en stream PSOs; **99.90 % UI 4K nítida** (`SELECTOR DE PERFIL (Y) PLAYER (A)`), `5,585 MiB DEFAULT` / `6,680–6,757 MiB` DXGI local, tests 963/0/9, clippy/release PASS; listo para `git push` y Hito 5. |
+| 2026-12-25 | Auditoría cierre Hito 4B follow-up OpenCode | `0084837`/`dfcc969` | Correcciones UMA/VEH/caché/descriptores; tests 949/0/9. |
+| 2026-12-25 | Hito 4D + auditoría Antigravity Gemini Neon (Medium) | `0a17785` | `DEFAULT/LOCAL` 99.6%, watchdog 28734, `pso_failed=0`, `0 device_removed`; tests 953/0/9. |
+| 2026-12-26 | Hito 4D follow-up Antigravity Gemini Neon (High) | `c814f5a`/`426b79c` | Resueltos `0x5ebea38`, fence mirror, UMA cache, VB/IB shadow, `rect_list_gs` (**99.90% UI 4K**); tests 963/0/9. |
+| 2026-12-26 | Hito 5 Antigravity Gemini Neon (Medium) | `426b79c` + WIP Hito 5 | Port `mesh-hybrid-rs v0.10.12`, `gameinput`/`AcpHal`/`FrameClock`, `--preset vega8-playable`, `warm-cache`, fix 256 B `row_pitch` Bink2, CBV log throttle (>99.98% reducción), `package-release.ps1` (`8.95 MiB`, 0 fugas), PE check 2 exports/0 prohibidos, tests **988/0/9**, `clippy`/`release`/`verify-run bench` PASS. |
+| 2026-12-26 | Auditoría Hito 5 Antigravity `gemini-4-neon-medium` | `03ec5dd` | 0 hallazgos Crítico/Alto/Medio; `check-mesh-sync` SYNCED; anti-DMCA/seguridad y 8 `refs/` limpios; tests **988/0/9**, `clippy` 0 warnings, `verify-run -Mode smoke` PASS; listo para `git push`/tag `v0.1.0-alpha.1`. |
