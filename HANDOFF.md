@@ -1,7 +1,7 @@
 # HANDOFF
 
 - **Última sesión:** 2026-12-26 | Harness: OpenCode | Modelo: `deepseek-v4.1-flash` (auditoría independiente + commit Prompt B).
-- **Rama y base:** `fix/startup-432mb-race-and-black-flicker` (creada desde `5bf7335`). Trabajo de código+docs en `43b029f` y actualización de este `HANDOFF.md` en el commit siguiente; **sin push** (listo para `git push`, pendiente decisión humana). `refs/` sin tocar; `Cargo.lock` restaurado al pin `mesh-hybrid-rs v0.10.12`.
+- **Rama y base:** `fix/startup-432mb-race-and-black-flicker` (creada desde `5bf7335`). Trabajo de código+docs en `43b029f` y `HANDOFF.md` en `b06aa04`; **rama publicada** en `origin/fix/startup-432mb-race-and-black-flicker` (push 2026-12-26). `refs/` sin tocar; `Cargo.lock` restaurado al pin `mesh-hybrid-rs v0.10.12`.
 
 ## Cambios aplicados (commiteados)
 
@@ -25,6 +25,7 @@
 - **5/5 arranques consecutivos de 80 s:** `pso_created=57,823` en todos, `draw_indexed=748-3,962`, `draw_instanced=3,348-4,368`, `default_local_mb=1,961`, 0 `present_fence_timeout`, 0 `present_skipped`, 0 `queue_idle_wait_timed_out`, 0 `present_failed`/`pso_failed`.
 - **Pasada visual separada (`ATOLE_CAPTURE=1`, frames `1300..1304`, 80 s):** 5 frames consecutivos 3840x2160 con `nonblack_pct=99.90%` y `mean_rgb=(32.33,32.33,44.30)` idéntico, 0 frames negros, 0 esperas/saltos de dump; `draw_indexed=3,864`, `pso_created=57,823`.
 - **Auditoría independiente (2026-12-26):** `scripts/check-mesh-sync.ps1` con `mesh-hybrid-rs` (`refs/` `v0.10.13`, pin Cargo `v0.10.12`) y `mesh-hybrid` (`v0.10.7`) en estado `SYNCED` y registrados en `UPSTREAM.md`; escaneo de privacidad/anti-DMCA limpio y `refs/` intacto; 0 hallazgos Crítico/Alto, 1 Medio (reciclado del allocator/fuente si falla el `Signal` del fence) y 1 Bajo (formato de tabla/guiones en docs) corregidos y re-verificados: `cargo test --workspace` **743 passed / 0 failed / 9 ignored**, `cargo clippy --workspace --all-targets -- -D warnings` **PASS**, `scripts/verify-run.ps1 -Mode smoke` **PASS** (`Tier0Indexed`, Agility `1.620.2`, wave64 `64..64`, `no_dxr=true`, watchdog `Normal`).
+- **Prueba de arranque (release, capture-off, `--boot-probe --preset vega8-playable --timeout-secs 60`, 2026-12-26):** `pso_created=57,823`, 1,140 `present` (`hr=0`), `draw_indexed=841`, `draw_instanced=3,255`, `default_local_mb=1,961`, `shaders translated=212 cached=112,232`, 0 `present_fence_timeout`/`present_skipped`/`queue_idle_wait_timed_out`/`present_failed`/`pso_failed`; `timed_out=true` por el límite acotado de 60 s (`last_stage=present`).
 
 ## Limitaciones / notas
 
@@ -33,7 +34,5 @@
 - La instrumentación temporal de diagnóstico (wrappers `hle/waits.rs`, trazas en `xasync/xuser/console_fence/console_queue/events`) fue revertida; solo quedan los dos archivos de código y los tres docs modificados.
 
 ## Siguiente tarea atómica
-
-**Pendiente humano inmediato:** `git push` de `fix/startup-432mb-race-and-black-flicker` (árbol limpio, commit firmado; no ejecutado).
 
 **Prompt C: DirectStorage streaming pager + BCPack + resolución real + DispatchMesh > 0.**
