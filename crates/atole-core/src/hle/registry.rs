@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::{audio, d3d12x, files, gameinput, kernel, stubs, xg, xgameruntime, xmem};
+use super::{apu, audio, d3d12x, dstorage, files, gameinput, kernel, stubs, xg, xgameruntime, xmem};
 
 /// One function we implement, under the name the title imports (`#n` for an
 /// ordinal).
@@ -48,6 +48,8 @@ pub fn registry() -> &'static [HleModule] {
                 d3d12x::module(),
                 xgameruntime::module(),
                 xg::module(),
+                dstorage::module(),
+                apu::module(),
                 audio::module(),
                 gameinput::module(),
                 stubs::module(),
@@ -84,6 +86,7 @@ mod tests {
         assert!(serves("api-ms-win-core-libraryloader-l1-2-0.dll"));
         assert!(serves("xgameruntime.dll"));
         assert!(serves("xg_xs.dll"));
+        assert!(serves("xapu.dll"));
         assert!(serves("gameinput.dll"));
         assert!(!serves("atole-unknown.dll"));
 
@@ -95,6 +98,8 @@ mod tests {
         assert!(lookup("d3d12_xs.dll", "D3D12XboxCreateDevice").is_some());
         assert!(lookup("d3d12_xs.dll", "IID_ID3D12Device").is_some());
         assert!(lookup("kernel32.dll", "GetProcAddress").is_some());
+        assert!(lookup("xapu.dll", "XApuConnect").is_some());
+        assert!(lookup("xapu.dll", "XApuGetResultCount").is_some());
         assert!(lookup("gameinput.dll", "#1").is_some());
         assert!(lookup("xmem.dll", "XGCreateTextureComputer").is_none());
         assert!(lookup("xmem.dll", "NoSuchExport").is_none());
@@ -109,7 +114,7 @@ mod tests {
             }
         }
         let names: Vec<_> = registry().iter().map(|m| m.name).collect();
-        for required in ["kernel", "xmem", "d3d12x", "xgameruntime", "stubs"] {
+        for required in ["kernel", "xmem", "d3d12x", "xgameruntime", "apu", "stubs"] {
             assert!(names.contains(&required), "missing module {required}");
         }
     }

@@ -10,6 +10,8 @@
 use atole_amd_fallback::{AmdPolicy, ShadowSkip};
 
 pub mod agility;
+mod api_stats;
+pub mod bcpack;
 pub mod boot;
 pub mod config;
 pub mod d3d12_host;
@@ -28,9 +30,12 @@ pub mod mh_bridge;
 pub mod mesh;
 pub mod pe;
 pub mod policy;
+pub mod pager_trace;
 pub mod presenter;
+pub mod resolution;
 pub mod shader_cache;
 pub mod switch;
+pub mod title_probe;
 pub mod warm_cache;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -41,10 +41,6 @@ use mh_d3d12_raw::types::{
 use windows_sys::core::{BOOL, GUID, HRESULT};
 use windows_sys::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, S_OK, TRUE, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetClientRect, GetMessageW,
@@ -346,45 +342,7 @@ fn readable_range(ptr: *const c_void, len: usize) -> bool {
     if ptr.is_null() || len == 0 {
         return false;
     }
-    let start = ptr as usize;
-    let Some(end) = start.checked_add(len) else {
-        return false;
-    };
-    let mut addr = start;
-    while addr < end {
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: `mbi` is writable with its exact size; VirtualQuery only
-        // inspects memory metadata for the address range.
-        let queried = unsafe {
-            VirtualQuery(
-                addr as *const c_void,
-                &mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if queried == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0 {
-            return false;
-        }
-        let prot = mbi.Protect & 0xff;
-        let readable = matches!(
-            prot,
-            PAGE_READONLY
-                | PAGE_READWRITE
-                | PAGE_WRITECOPY
-                | PAGE_EXECUTE_READ
-                | PAGE_EXECUTE_READWRITE
-                | PAGE_EXECUTE_WRITECOPY
-        );
-        if !readable {
-            return false;
-        }
-        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        if region_end <= addr {
-            return false;
-        }
-        addr = region_end;
-    }
-    true
+    crate::memory::fast_range_readable(ptr as usize, len)
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,7 +1729,15 @@ unsafe fn create_presenter(
 
 // SAFETY: `plan.readback` is a live READBACK resource sized for
 // row_pitch * height and the GPU copy plus fence wait have completed.
-unsafe fn dump_readback_to_file(plan: &DumpPlan, width: u32, height: u32, format: u32, frame: u64) {
+unsafe fn dump_readback_to_file(
+    plan: &DumpPlan,
+    width: u32,
+    height: u32,
+    format: u32,
+    frame: u64,
+    planes: u32,
+    source_resource: usize,
+) {
     let resource = plan.readback.as_ptr();
     // SAFETY: `resource` is a live readback ID3D12Resource created for this
     // dump.
@@ -1823,11 +1789,11 @@ unsafe fn dump_readback_to_file(plan: &DumpPlan, width: u32, height: u32, format
     }
     match stats {
         Some(stats) => crate::logging::info(format_args!(
-            "stage=frame_dump frame={frame} path=captures/{filename} width={width} height={height} format={format} nonblack_pct={:.2} mean={:.2},{:.2},{:.2}",
+            "stage=frame_dump frame={frame} path=captures/{filename} width={width} height={height} format={format} planes={planes} resource=0x{source_resource:x} nonblack_pct={:.2} mean={:.2},{:.2},{:.2}",
             stats.nonblack_pct, stats.mean_r, stats.mean_g, stats.mean_b
         )),
         None => crate::logging::info(format_args!(
-            "stage=frame_dump frame={frame} path=captures/{filename} width={width} height={height} format={format} stats=unavailable"
+            "stage=frame_dump frame={frame} path=captures/{filename} width={width} height={height} format={format} planes={planes} resource=0x{source_resource:x} stats=unavailable"
         )),
     }
 }
@@ -1986,6 +1952,9 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     };
 
     if guard.presenter.is_none() {
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        crate::logging::info(format_args!("stage=present_thread tid={tid}"));
         // SAFETY: `pc_queue` is the live presenting queue and the swap-chain
         // description was validated from the source descriptor above.
         match unsafe { create_presenter(pc_queue, width, height, format) } {
@@ -2142,13 +2111,16 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
             unsafe { com_release(presenter.held_source) };
             presenter.held_source = ptr::null_mut();
         }
-        if crate::console_queue::wait_all_queues_idle() {
-            // All GPU queues are idle: descriptor/table allocations from the
-            // completed frame and retired title shadows can be recycled.
+        if crate::console_queue::queues_currently_idle() {
+            // All GPU queues are already idle: descriptor/table allocations
+            // from the completed frame and retired title shadows can be
+            // recycled. Poll non-blocking here: a title queue may wait on a
+            // fence the title signals after this frame, and blocking the
+            // present thread on it would starve the GPU into a TDR.
             crate::d3d12_host::reset_native_allocation_arenas();
             if crate::d3d12_host::has_retired_title_shadows() {
-                // SAFETY: `wait_all_queues_idle` confirmed every GPU queue is
-                // idle, so retired shadow upload buffers are unreferenced.
+                // SAFETY: `queues_currently_idle` confirmed every GPU queue
+                // is idle, so retired shadow upload buffers are unreferenced.
                 unsafe { crate::d3d12_host::harvest_retired_title_shadows() };
             }
         }
@@ -2345,7 +2317,9 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
             if done {
                 // SAFETY: readback buffer is live and the GPU copy into it
                 // has completed.
-                unsafe { dump_readback_to_file(plan, width, height, format, frame) };
+                unsafe {
+                    dump_readback_to_file(plan, width, height, format, frame, planes, resource as usize)
+                };
             } else {
                 static DUMP_TIMEOUT: AtomicBool = AtomicBool::new(false);
                 log_once_warn(
@@ -2379,7 +2353,11 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
             stats.p99_ms,
             stats.avg_prep_ms
         ));
+        crate::api_stats::log_summary(frame);
+        crate::title_probe::log_pager_state(frame);
+        crate::hle::dstorage::log_progress(frame);
     }
+    crate::title_probe::note_state_change(frame);
     if hr < 0 {
         if !guard.present_failed_logged {
             guard.present_failed_logged = true;

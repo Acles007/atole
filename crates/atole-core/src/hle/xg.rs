@@ -156,6 +156,224 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
 
 const MIPS: usize = 15;
 
+/// Mip levels of a resource description: the full chain for 0, as
+/// `GetResourceAllocationInfo` reads it.
+fn full_mip_count(desc: &ResourceDesc) -> u32 {
+    let depth = if desc.dimension == TEXTURE_3D {
+        u64::from(desc.depth_or_array)
+    } else {
+        1
+    };
+    match desc.mips {
+        0 => {
+            64 - desc
+                .width
+                .max(u64::from(desc.height))
+                .max(depth)
+                .max(1)
+                .leading_zeros()
+        }
+        n => u32::from(n),
+    }
+}
+
+/// The console layout of a texture description, for allocation sizing
+/// (`refs/vodka` `larp-gpu/src/resource.rs` `layout_key`).
+fn allocation_layout(desc: &ResourceDesc) -> Option<Texture> {
+    let dimension = match desc.dimension {
+        TEXTURE_1D => Dimension::Tex1d,
+        3 => Dimension::Tex2d,
+        TEXTURE_3D => Dimension::Tex3d,
+        _ => return None,
+    };
+    let swizzle = match desc.layout {
+        0 => suggested(desc),
+        ROW_MAJOR => Swizzle::LINEAR,
+        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
+        _ => return None,
+    };
+    let mips = full_mip_count(desc);
+    if !(1..=16).contains(&mips) {
+        return None;
+    }
+    let texture = Texture::new(&TextureDesc {
+        dimension,
+        width: u32::try_from(desc.width).ok()?,
+        height: desc.height,
+        depth_or_array: u32::from(desc.depth_or_array),
+        mips,
+        format: desc.format,
+        samples: desc.samples.max(1),
+        swizzle,
+    })
+    .ok()?;
+    (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
+}
+
+/// Bytes per element and block edge of a console format, for descriptions
+/// with no console layout (`refs/vodka` `larp-gpu/src/resource.rs`
+/// `element`).
+fn element(format: u32) -> Option<(u64, u64)> {
+    Some(match format {
+        1..=4 => (16, 1),
+        5..=8 => (12, 1),
+        9..=22 => (8, 1),
+        23..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1),
+        118..=120 => (3, 1),
+        48..=59 | 68 | 69 | 85 | 86 | 115 => (2, 1),
+        60..=65 | 190 => (1, 1),
+        70..=72 | 79..=81 => (8, 4),
+        73..=78 | 82..=84 | 94..=99 => (16, 4),
+        _ => return None,
+    })
+}
+
+/// Console allocation `(size, alignment)` for a resource description, as the
+/// console runtime's `GetResourceAllocationInfo` reports it: textures take
+/// their console layout's own size and alignment (4 KiB for the 4 KiB
+/// modes, where a PC runtime says 64 KiB), other descriptions the packed
+/// mip/slice/sample chain rounded up to 64 KiB. The title keeps these sizes
+/// in its texture tables and its streaming asserts when they disagree with
+/// the streamed layout (`refs/vodka` `larp-gpu/src/resource.rs` `footprint`).
+pub(crate) fn allocation_footprint(desc: &ResourceDesc) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    const MIB_4: u64 = 4 << 20;
+    if desc.dimension != BUFFER {
+        if let Some(texture) = allocation_layout(desc) {
+            let alignment = desc.alignment.max(texture.alignment);
+            if alignment == 0 || !alignment.is_power_of_two() {
+                return None;
+            }
+            return Some((
+                texture.size.checked_next_multiple_of(alignment)?,
+                alignment,
+            ));
+        }
+    }
+    let bytes = if desc.dimension == BUFFER {
+        desc.width
+    } else {
+        let (element_size, block) = element(desc.format)?;
+        let (depth, slices) = if desc.dimension == TEXTURE_3D {
+            (u64::from(desc.depth_or_array), 1u64)
+        } else {
+            (1u64, u64::from(desc.depth_or_array))
+        };
+        let height = u64::from(desc.height);
+        let mips = full_mip_count(desc);
+        let mut chain = 0u64;
+        for mip in 0..mips.min(64) {
+            let w = (desc.width >> mip).max(1).div_ceil(block);
+            let h = (height >> mip).max(1).div_ceil(block);
+            let d = (depth >> mip).max(1);
+            chain = chain.checked_add(
+                w.checked_mul(h)?
+                    .checked_mul(d)?
+                    .checked_mul(element_size)?,
+            )?;
+        }
+        chain
+            .checked_mul(slices)?
+            .checked_mul(u64::from(desc.samples.max(1)))?
+    };
+    if bytes == 0 {
+        return None;
+    }
+    let minimum = if desc.samples > 1 { MIB_4 } else { KIB_64 };
+    let alignment = desc.alignment.max(minimum);
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some((bytes.checked_next_multiple_of(KIB_64)?, alignment))
+}
+
+/// One resource's placement in a multi-resource console allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlacedAllocation {
+    pub(crate) offset: u64,
+    pub(crate) alignment: u64,
+    pub(crate) size: u64,
+}
+
+/// Console allocation of one or more resources laid out one after another
+/// (`refs/vodka` `larp-gpu/src/resource.rs` `place`), used by
+/// `GetResourceAllocationInfo` / `GetResourceAllocationInfo2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AllocationPlacement {
+    pub(crate) size: u64,
+    pub(crate) alignment: u64,
+    pub(crate) each: Vec<PlacedAllocation>,
+}
+
+const KIB_64: u64 = 64 << 10;
+
+/// Places console resource descriptions one after another. `None` when any
+/// description has no known console footprint (the caller reports `u64::MAX`).
+pub(crate) fn place_allocations(descs: &[ResourceDesc]) -> Option<AllocationPlacement> {
+    let mut size = 0u64;
+    let mut alignment = KIB_64;
+    let mut each = Vec::with_capacity(descs.len());
+    for desc in descs {
+        let (one_size, one_alignment) = allocation_footprint(desc)?;
+        if one_alignment == 0 || !one_alignment.is_power_of_two() {
+            return None;
+        }
+        let offset = size.next_multiple_of(one_alignment);
+        each.push(PlacedAllocation {
+            offset,
+            alignment: one_alignment,
+            size: one_size,
+        });
+        size = offset.checked_add(one_size)?;
+        alignment = alignment.max(one_alignment);
+    }
+    Some(AllocationPlacement {
+        size,
+        alignment,
+        each,
+    })
+}
+
+/// Console resource description from a raw `D3D12_RESOURCE_DESC` as passed
+/// by the title to the console device methods.
+pub(crate) fn resource_desc_from_raw(
+    d: &mh_d3d12_raw::types::D3D12ResourceDesc,
+) -> ResourceDesc {
+    ResourceDesc {
+        dimension: d.dimension,
+        alignment: d.alignment,
+        width: d.width,
+        height: d.height,
+        depth_or_array: d.depth_or_array_size,
+        mips: d.mip_levels,
+        format: d.format,
+        samples: d.sample_desc.count,
+        quality: d.sample_desc.quality,
+        layout: d.layout,
+        flags: d.flags,
+    }
+}
+
+/// Console resource description from the leading description of a raw
+/// `D3D12_RESOURCE_DESC1` (`GetResourceAllocationInfo2`).
+pub(crate) fn resource_desc_from_raw1(
+    d: &mh_d3d12_raw::types::D3D12ResourceDesc1,
+) -> ResourceDesc {
+    ResourceDesc {
+        dimension: d.dimension,
+        alignment: d.alignment,
+        width: d.width,
+        height: d.height,
+        depth_or_array: d.depth_or_array_size,
+        mips: d.mip_levels,
+        format: d.format,
+        samples: d.sample_desc.count,
+        quality: d.sample_desc.quality,
+        layout: d.layout,
+        flags: d.flags,
+    }
+}
+
 /// PC DXGI format for a console format word: console depth/stencil encodings
 /// 118..120 map to PC 45..47 (the reverse of the console's PC-facing forms).
 pub(crate) fn pc_format(format: u32) -> u32 {
@@ -1300,5 +1518,158 @@ mod tests {
             Err(Error::Unsupported)
         );
         assert!(placed_texture_shape(&placed_words(3, 4, 4, 1, 1, 61, 0x100 | xor.0)).is_none());
+    }
+
+    #[test]
+    fn allocation_footprint_uses_the_console_layout_size_and_alignment() {
+        // 4 KiB-mode texture: the console reports its layout size and 4 KiB
+        // alignment (a PC runtime would round the allocation up to 64 KiB).
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 128,
+            height: 4,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_4KB_S.0,
+            flags: 0,
+        };
+        let (size, alignment) = allocation_footprint(&desc).expect("console layout");
+        let texture = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 128,
+            height: 4,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .expect("layout");
+        assert_eq!(size, texture.size.next_multiple_of(texture.alignment));
+        assert_eq!(alignment, texture.alignment);
+        assert!(size >= texture.size);
+    }
+
+    #[test]
+    fn allocation_footprint_treats_zero_mips_as_the_full_chain() {
+        let base = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mips: 0,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_4KB_S.0,
+            flags: 0,
+        };
+        let explicit = ResourceDesc { mips: 7, ..base };
+        assert_eq!(allocation_footprint(&base), allocation_footprint(&explicit));
+    }
+
+    #[test]
+    fn allocation_footprint_uses_4_kib_layout_size_for_streamed_textures() {
+        // A 128x4 streamed texture in a 4 KiB swizzle mode takes 16 KiB with
+        // 4 KiB alignment (the title's class table relies on this size).
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 128,
+            height: 4,
+            depth_or_array: 1,
+            mips: 1,
+            format: 11,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_4KB_S.0,
+            flags: 0x30_0000,
+        };
+        assert_eq!(allocation_footprint(&desc), Some((16 << 10, 4 << 10)));
+    }
+
+    #[test]
+    fn allocation_footprint_rounds_buffers_to_64_kib() {
+        let desc = ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: 1000,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            allocation_footprint(&desc),
+            Some((64 << 10, 64 << 10))
+        );
+    }
+
+    #[test]
+    fn place_allocations_offsets_match_console_alignments() {
+        // A 16 KiB 4 KiB-aligned streamed texture followed by a buffer: the
+        // buffer starts at the next 64 KiB boundary (its own alignment).
+        let streamed = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 128,
+            height: 4,
+            depth_or_array: 1,
+            mips: 1,
+            format: 11,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_4KB_S.0,
+            flags: 0,
+        };
+        let buffer = ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: 1000,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let placed = place_allocations(&[streamed, buffer]).expect("known sizes");
+        assert_eq!(placed.each[0].offset, 0);
+        assert_eq!(placed.each[0].size, 16 << 10);
+        assert_eq!(placed.each[0].alignment, 4 << 10);
+        assert_eq!(placed.each[1].offset, 64 << 10);
+        assert_eq!(placed.each[1].size, 64 << 10);
+        assert_eq!(placed.size, 128 << 10);
+        assert_eq!(placed.alignment, 64 << 10);
+    }
+
+    #[test]
+    fn place_allocations_reports_unknown_descriptions() {
+        let unknown = ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: 0,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert!(place_allocations(&[unknown]).is_none());
+        assert!(place_allocations(&[]).is_some_and(|p| p.size == 0 && p.alignment == 64 << 10));
     }
 }

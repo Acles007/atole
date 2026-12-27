@@ -2,8 +2,10 @@
 //! from `refs/vodka` `larp-hle`.
 
 pub mod audio;
+pub(crate) mod apu;
 mod d3d12x;
 mod display;
+pub(crate) mod dstorage;
 pub mod events;
 pub mod files;
 pub mod gameinput;
@@ -11,6 +13,7 @@ mod host;
 mod kernel;
 mod registry;
 pub mod runtime;
+mod speech;
 mod storage;
 pub(crate) mod xg;
 #[allow(dead_code)]
@@ -19,9 +22,11 @@ mod stubs;
 mod xasync;
 mod xgame;
 mod xgameruntime;
+mod xgamesave;
 pub(crate) mod xmem;
 mod xnetworking;
 mod xpackage;
+pub(crate) mod xstore;
 mod xsystem;
 mod xuser;
 

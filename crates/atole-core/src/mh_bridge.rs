@@ -1103,9 +1103,19 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
         )
     };
     if emulated {
-        DISPATCH_EMULATED.fetch_add(1, Ordering::Relaxed);
+        let n = DISPATCH_EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 10 || n.is_multiple_of(1024) {
+            logging::info(format_args!(
+                "stage=mesh_dispatch_emulated count={n} x={x} y={y} z={z}"
+            ));
+        }
     } else {
-        DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        let n = DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 10 || n.is_multiple_of(1024) {
+            logging::warn(format_args!(
+                "stage=mesh_dispatch_skipped count={n} x={x} y={y} z={z}"
+            ));
+        }
     }
     emulated
 }

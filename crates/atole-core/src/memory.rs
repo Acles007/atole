@@ -1337,6 +1337,71 @@ pub(crate) fn ensure_lazy_commit_range(addr: usize, len: usize) -> bool {
 /// Commits registered lazy pages and still-reserved pages with watchdog
 /// admission, and upgrades read-only protections when necessary. Returns
 /// `false` for free or non-committable ranges instead of faulting.
+/// Whether every 4 KiB page of `[addr, addr + len)` is readable by this
+/// process, answered without `VirtualQuery`'s page-table walk to the end of
+/// the containing region (milliseconds in the title's multi-GiB blocks): the
+/// working-set query reports residency per page in batches of 256, and pages
+/// outside the working set are probed with a one-byte kernel read (a page
+/// that is committed but trimmed is still readable). Lazy XMem pages are
+/// committed on demand by the caller before retrying.
+pub(crate) fn fast_range_readable(addr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess};
+    const KERNEL_PAGE: usize = 4096;
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    // SAFETY: GetCurrentProcess returns a pseudo-handle with no preconditions.
+    let process = unsafe { GetCurrentProcess() };
+    let first = addr / KERNEL_PAGE;
+    let last = (end - 1) / KERNEL_PAGE;
+    // SAFETY: plain POD array zeroed into a valid representation.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let mut page = first;
+    while page <= last {
+        let n = (last - page + 1).min(info.len());
+        for (i, entry) in info[..n].iter_mut().enumerate() {
+            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+        }
+        // SAFETY: `n` entries of the documented size for this process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(
+                process,
+                info.as_mut_ptr().cast(),
+                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        for (i, entry) in info[..n].iter().enumerate() {
+            // SAFETY: union read of the queried working-set flags (bit 0:
+            // valid/resident).
+            let valid = asked && (unsafe { entry.VirtualAttributes.Flags } & 1 != 0);
+            if valid {
+                continue;
+            }
+            let mut byte = 0u8;
+            // SAFETY: one-byte probe into our owned `byte`.
+            let read = unsafe {
+                ReadProcessMemory(
+                    process,
+                    ((page + i) * KERNEL_PAGE) as *const core::ffi::c_void,
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    std::ptr::null_mut(),
+                )
+            };
+            if read == 0 {
+                return false;
+            }
+        }
+        page += n;
+    }
+    true
+}
+
 pub(crate) fn ensure_committed_writable(addr: usize, len: usize) -> bool {
     if addr == 0 || len == 0 {
         return false;

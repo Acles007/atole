@@ -56,6 +56,13 @@ fn storage_root() -> Option<PathBuf> {
     Some(root)
 }
 
+/// Host folder backing `XGameSave` containers; created on demand.
+pub(crate) fn saves_root() -> Option<PathBuf> {
+    let saves = storage_root()?.join("saves");
+    std::fs::create_dir_all(&saves).ok()?;
+    Some(saves)
+}
+
 /// The path titles get: the storage root with a trailing separator. None
 /// (the path calls fail) if the root cannot be prepared.
 fn folder() -> Option<String> {

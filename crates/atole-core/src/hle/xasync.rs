@@ -1027,6 +1027,27 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
+    {
+        static BEGIN_LOGS: AtomicU64 = AtomicU64::new(0);
+        let n = BEGIN_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 96 {
+            let name = if _identity_name.is_null() {
+                String::new()
+            } else {
+                // SAFETY: the identity name is a NUL-terminated C string.
+                unsafe { std::ffi::CStr::from_ptr(_identity_name.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            crate::logging::info(format_args!(
+                "stage=xasync_begin n={n} block=0x{:x} context=0x{:x} identity=0x{:x} name=\"{name}\" provider=0x{:x}",
+                block as usize,
+                context as usize,
+                identity as usize,
+                provider as usize
+            ));
+        }
+    }
     let call = match register(block, context, identity, Registration::Provider(provider)) {
         Ok(call) => call,
         Err(hr) => return hr,
@@ -1162,6 +1183,17 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 }
 
 fn complete_call(call: &Call, result: HRESULT, required_size: usize) {
+    {
+        static COMPLETE_LOGS: AtomicU64 = AtomicU64::new(0);
+        let n = COMPLETE_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 96 || n.is_multiple_of(4096) {
+            crate::logging::info(format_args!(
+                "stage=xasync_complete n={n} block=0x{:x} result=0x{:08x} size={required_size}",
+                call.caller,
+                result as u32
+            ));
+        }
+    }
     if let Some(completion) = publish_call(call, result, required_size) {
         completion.deliver();
     }

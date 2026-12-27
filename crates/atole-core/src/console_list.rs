@@ -319,6 +319,8 @@ static DRAW_INSTANCED_CALLS: AtomicU64 = AtomicU64::new(0);
 static DRAW_INDEXED_CALLS: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_MESH_CALLS: AtomicU64 = AtomicU64::new(0);
 static EXECUTE_INDIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
+static MESH_INDIRECT_EMULATED: AtomicU64 = AtomicU64::new(0);
+static MESH_INDIRECT_FAILED: AtomicU64 = AtomicU64::new(0);
 static TOTAL_DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
 
 fn record_draw_summary(counter: &AtomicU64) {
@@ -1080,6 +1082,7 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
     let slot = diagnostic_slot(this, 25);
     trace("op=set_pipeline_state");
     catch_ffi(slot, (), || unsafe {
+        crate::api_stats::bump(&crate::api_stats::SET_PIPELINE_STATE);
         let pc = pc_of(this);
         if pc.is_null() {
             return;
@@ -1220,6 +1223,7 @@ unsafe extern "system" fn list_dispatch(this: *mut ConsoleList, x: u32, y: u32, 
         ));
     }
     catch_ffi(14, (), || unsafe {
+        crate::api_stats::bump(&crate::api_stats::DISPATCHES);
         let pc = pc_of(this);
         if pc.is_null() {
             return;
@@ -1254,6 +1258,7 @@ unsafe extern "system" fn list_dispatch_x(
         ));
     }
     catch_ffi(slot, (), || unsafe {
+        crate::api_stats::bump(&crate::api_stats::DISPATCHES);
         let pc = pc_of(this);
         if pc.is_null() {
             return;
@@ -1390,6 +1395,25 @@ unsafe extern "system" fn list_execute_indirect(
             count,
             count_offset,
         );
+        match outcome {
+            ExecuteIndirectOutcome::Emulated => {
+                let n = MESH_INDIRECT_EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 10 || n.is_multiple_of(1024) {
+                    crate::logging::info(format_args!(
+                        "stage=mesh_indirect_emulated count={n} max={max_count}"
+                    ));
+                }
+            }
+            ExecuteIndirectOutcome::Failed => {
+                let n = MESH_INDIRECT_FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 10 || n.is_multiple_of(1024) {
+                    crate::logging::warn(format_args!(
+                        "stage=mesh_indirect_failed count={n} max={max_count}"
+                    ));
+                }
+            }
+            ExecuteIndirectOutcome::NotMesh => {}
+        }
         if execute_indirect_forwards_native(outcome) {
             crate::mh_bridge::flush_emu_state_if_active(pc);
             let _ = pc_call!(
@@ -1526,6 +1550,7 @@ unsafe extern "system" fn list_copy_texture_region_x(
     _flags: u32,
 ) {
     catch_ffi(83, (), || unsafe {
+        crate::api_stats::bump(&crate::api_stats::COPY_TEXTURE_REGION);
         let pc = pc_of(this);
         if pc.is_null() {
             return;
@@ -1591,6 +1616,7 @@ unsafe extern "system" fn list_copy_resource_x(
     _flags: u32,
 ) {
     catch_ffi(84, (), || unsafe {
+        crate::api_stats::bump(&crate::api_stats::COPY_RESOURCE);
         let pc = pc_of(this);
         if pc.is_null() {
             return;
@@ -1609,20 +1635,60 @@ unsafe extern "system" fn list_copy_resource_x(
 
 unsafe extern "system" fn list_copy_memory(
     this: *mut ConsoleList,
-    _dst: u64,
-    _src: u64,
-    _len: u64,
+    dst: u64,
+    src: u64,
+    len: u64,
     _flags: u32,
 ) {
     let slot = diagnostic_slot(this, 60);
     catch_ffi(slot, (), || unsafe {
-        _ = pc_of(this);
-        if log_slot_once(slot) {
-            crate::logging::warn(format_args!(
-                "stage=console_list_method slot={slot} status=stub_copy_memory_once once=true"
+        let _ = pc_of(this);
+        crate::api_stats::bump(&crate::api_stats::COPY_MEMORY);
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(1024) {
+            crate::logging::info(format_args!(
+                "stage=console_copy_memory count={n} dst=0x{dst:x} src=0x{src:x} len={len} flags={_flags}"
             ));
         }
+        copy_title_memory(dst, src, len);
     });
+}
+
+/// Copies `len` bytes between title-memory ranges (`CopyMemoryX`), mirroring
+/// the non-owned title-memory path of `refs/vodka` `larp-gpu/src/list.rs`
+/// `copy_memory`. Ranges are committed on demand so lazy XMem reservations
+/// are touched through the same path the title uses.
+unsafe fn copy_title_memory(dst: u64, src: u64, len: u64) {
+    if dst == 0 || src == 0 || len == 0 {
+        return;
+    }
+    let Ok(len) = usize::try_from(len) else {
+        return;
+    };
+    if len > 256 * 1024 * 1024 {
+        return;
+    }
+    if !crate::memory::ensure_committed_writable(dst as usize, len)
+        || !crate::memory::ensure_committed_writable(src as usize, len)
+    {
+        static SKIPPED: AtomicU64 = AtomicU64::new(0);
+        if SKIPPED.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::logging::warn(format_args!(
+                "stage=console_copy_memory_skipped dst=0x{dst:x} src=0x{src:x} len={len}"
+            ));
+        }
+        return;
+    }
+    // SAFETY: both ranges were committed readable/writable above.
+    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    let count = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 8 || count.is_multiple_of(1024) {
+        crate::logging::info(format_args!(
+            "stage=console_copy_memory_done count={count} dst=0x{dst:x} src=0x{src:x} len={len}"
+        ));
+    }
 }
 
 unsafe extern "system" fn list_resolve_subresource(
@@ -3758,6 +3824,8 @@ mod tests {
 
     unsafe fn noop_release_pc(_pc: *mut c_void) {}
 
+    static TEST_WRAPPER_LOCK: Mutex<()> = Mutex::new(());
+
     struct TestWrapper {
         ptr: *mut ConsoleList,
         pc_sentinel: *mut c_void,
@@ -3896,6 +3964,7 @@ mod tests {
 
     #[test]
     fn refcount_add_ref_and_release_reach_zero_and_unregister() {
+        let _guard = TEST_WRAPPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let wrapper = unsafe { TestWrapper::new(ptr::null_mut(), ptr::null_mut()) };
         let console = wrapper.ptr.cast::<c_void>();
         assert!(is_console_list(console));
@@ -3910,6 +3979,7 @@ mod tests {
 
     #[test]
     fn resolve_and_map_translate_console_and_pass_through_unknown() {
+        let _guard = TEST_WRAPPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pc = 0x1111_2222usize as *mut c_void;
         let dev = 0x3333_4444usize as *mut c_void;
         let wrapper = unsafe { TestWrapper::new(pc, dev) };
@@ -3939,6 +4009,7 @@ mod tests {
 
     #[test]
     fn private_data_roundtrip_and_unknown_query_interface() {
+        let _guard = TEST_WRAPPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let wrapper = unsafe { TestWrapper::new(ptr::null_mut(), ptr::null_mut()) };
         let key = GUID::from_u128(0x1234_5678_9abc_def0_1122_3344_5566_7788);
         let payload = [1u8, 2, 3, 4];
@@ -4067,6 +4138,7 @@ mod tests {
 
     #[test]
     fn uploads_clear_on_successful_reset_only() {
+        let _guard = TEST_WRAPPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut vtbl = [0usize; 16];
         vtbl[10] = fake_list_reset_ok as *const () as usize;
         let mut fake_pc = FakeListPc {

@@ -530,23 +530,41 @@ fn dump_other_threads_on_av(stderr: &mut std::io::Stderr, main_image_base: usize
 }
 
 fn maybe_spawn_timed_thread_probe() {
-    let Some(secs) = std::env::var("ATOLE_DUMP_THREADS_AT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&secs| secs > 0)
-    else {
+    let Some(raw) = std::env::var("ATOLE_DUMP_THREADS_AT_SECS").ok() else {
         return;
     };
-    let secs = secs.clamp(1, 600);
+    let mut times: Vec<u64> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.clamp(1, 600))
+        .collect();
+    if times.is_empty() {
+        return;
+    }
+    times.sort_unstable();
     let _ = std::thread::Builder::new()
         .name("atole-thread-probe".to_owned())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-            let base = MAIN_IMAGE_BASE.load(Ordering::Acquire);
-            let mut stderr = std::io::stderr();
-            let _ = writeln!(stderr, "stage=thread_probe_begin secs={secs}");
-            dump_other_threads_snapshot(&mut stderr, base);
-            let _ = writeln!(stderr, "stage=thread_probe_end secs={secs}");
+            let start = std::time::Instant::now();
+            for (index, secs) in times.into_iter().enumerate() {
+                let deadline = std::time::Duration::from_secs(secs);
+                let now = start.elapsed();
+                if deadline > now {
+                    std::thread::sleep(deadline - now);
+                }
+                let base = MAIN_IMAGE_BASE.load(Ordering::Acquire);
+                let mut stderr = std::io::stderr();
+                let _ = writeln!(
+                    stderr,
+                    "stage=thread_probe_begin sample={index} secs={secs}"
+                );
+                dump_other_threads_snapshot(&mut stderr, base);
+                let _ = writeln!(
+                    stderr,
+                    "stage=thread_probe_end sample={index} secs={secs}"
+                );
+            }
         });
 }
 
@@ -624,7 +642,7 @@ fn dump_other_threads_snapshot(stderr: &mut std::io::Stderr, main_image_base: us
         loop {
             if entry.th32_owner_process_id == pid && entry.th32_thread_id != self_tid {
                 tids.push(entry.th32_thread_id);
-                if tids.len() >= 64 {
+                if tids.len() >= 256 {
                     break;
                 }
             }

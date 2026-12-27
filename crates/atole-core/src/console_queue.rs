@@ -51,6 +51,8 @@ const SLOT_DESC_OLD: usize = 26;
 const SLOT_PRESENT_OLD: usize = 30;
 const SLOT_SIGNAL2_X_OLD: usize = 32;
 const SLOT_EXECUTE_X_OLD: usize = 33;
+/// Older `CopyPageMappingsBatchX`; newer layout shifts it to 31.
+const SLOT_COPY_PAGE_MAPPINGS_OLD: usize = 29;
 
 // Newer layout slots (every slot >= 14 is shifted by +2).
 const SLOT_SIGNAL_NEW: usize = 16;
@@ -547,6 +549,7 @@ unsafe extern "system" fn execute_command_lists(
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: slot 10 forwards to our wrapper state if `this` is ours.
+        crate::api_stats::bump(&crate::api_stats::EXECUTE_LISTS);
         unsafe { execute_lists_inner(this, num, lists) };
     }));
     if result.is_err() {
@@ -573,6 +576,7 @@ unsafe extern "system" fn execute_x(
         ));
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        crate::api_stats::bump(&crate::api_stats::EXECUTE_LISTS);
         // SAFETY: forwards to the same wrapped execution path as slot 10.
         unsafe { execute_lists_inner(this, count, lists) };
     }));
@@ -598,6 +602,7 @@ unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u
         ));
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        crate::api_stats::bump(&crate::api_stats::SIGNALS);
         if this.is_null() {
             return E_INVALIDARG;
         }
@@ -718,7 +723,7 @@ const fn newer_slot(slot: usize) -> usize {
     }
 }
 
-const METHODS: [(usize, *const ()); 19] = [
+const METHODS: [(usize, *const ()); 20] = [
     (SLOT_QUERY_INTERFACE, query_interface as *const ()),
     (SLOT_ADD_REF, add_ref as *const ()),
     (SLOT_RELEASE, release as *const ()),
@@ -744,10 +749,146 @@ const METHODS: [(usize, *const ()); 19] = [
         timestamp_frequency as *const (),
     ),
     (SLOT_DESC_OLD, desc as *const ()),
+    (
+        SLOT_COPY_PAGE_MAPPINGS_OLD,
+        copy_page_mappings as *const (),
+    ),
     (SLOT_PRESENT_OLD, present as *const ()),
     (SLOT_SIGNAL2_X_OLD, signal2_x as *const ()),
     (SLOT_EXECUTE_X_OLD, execute_x as *const ()),
 ];
+
+/// `CopyPageMappingsBatchX(count, batches, pool, pool_pages, flags)`:
+/// maps pages of the streaming pool (addresses in the title's mapped
+/// physical-page windows) into the title's heap addresses, as the console
+/// page-mapping batch does. Ported ABI from `refs/victory-rx580`
+/// `crates/victory-gpu/src/queue.rs`.
+#[repr(C)]
+struct PageRange {
+    kind: u32,
+    start: u32,
+    count: u32,
+}
+
+#[repr(C)]
+struct PageBatch {
+    destination: u64,
+    count: u32,
+    ranges: *const PageRange,
+}
+
+const PAGE_MAPPING_BYTES: u64 = 64 << 10;
+
+unsafe extern "system" fn copy_page_mappings(
+    _this: *mut c_void,
+    count: u32,
+    batches: *const PageBatch,
+    pool: u64,
+    pool_pages: u32,
+    _flags: u32,
+) -> HRESULT {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        crate::api_stats::bump(&crate::api_stats::COPY_PAGE_MAPPINGS);
+        if batches.is_null() && count > 0 {
+            return E_INVALIDARG;
+        }
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut log_batch = call <= 8 || call.is_multiple_of(256);
+        let mut mapped_total = 0usize;
+        let mut unmapped_total = 0usize;
+        let mut range_total = 0u64;
+        let mut ok = true;
+        if count > 0 {
+            // SAFETY: the title passes `count` readable page batches.
+            let slice = unsafe { std::slice::from_raw_parts(batches, count as usize) };
+            for batch in slice {
+                if batch.ranges.is_null() {
+                    continue;
+                }
+                // SAFETY: each batch carries `count` readable ranges.
+                let ranges =
+                    unsafe { std::slice::from_raw_parts(batch.ranges, batch.count as usize) };
+                let mut at = batch.destination;
+                for range in ranges {
+                    range_total += 1;
+                    let inside = |pages: u32| {
+                        range
+                            .start
+                            .checked_add(pages)
+                            .is_some_and(|end| end <= pool_pages)
+                    };
+                    let len = u64::from(range.count) * PAGE_MAPPING_BYTES;
+                    let source = pool.wrapping_add(u64::from(range.start) * PAGE_MAPPING_BYTES);
+                    match range.kind {
+                        // Map the pool pages onto the destination addresses.
+                        0 if inside(range.count) => {
+                            let mapped = crate::hle::xmem::map_physical_pages_from_views(
+                                source as usize,
+                                at as usize,
+                                range.count as usize,
+                            );
+                            mapped_total += mapped;
+                            if mapped != range.count as usize {
+                                ok = false;
+                            }
+                        }
+                        // Map the same first pool page onto each destination page.
+                        1 if inside(1) => {
+                            let mut mapped = 0usize;
+                            for k in 0..range.count {
+                                let dst = at.wrapping_add(u64::from(k) * PAGE_MAPPING_BYTES);
+                                mapped += crate::hle::xmem::map_physical_pages_from_views(
+                                    source as usize,
+                                    dst as usize,
+                                    1,
+                                );
+                            }
+                            mapped_total += mapped;
+                            if mapped != range.count as usize {
+                                ok = false;
+                            }
+                        }
+                        // Unmap the destination pages.
+                        2 => {
+                            unmapped_total += crate::hle::xmem::unmap_physical_page_views(
+                                at as usize,
+                                range.count as usize,
+                            );
+                        }
+                        // Already mapped / no-op.
+                        3 => {}
+                        _ => {
+                            ok = false;
+                        }
+                    }
+                    at = at.wrapping_add(len);
+                }
+            }
+        }
+        if log_batch && call <= 8 {
+            log_batch = true;
+        }
+        if log_batch {
+            crate::logging::info(format_args!(
+                "stage=console_page_mappings count={call} batches={count} pool=0x{pool:x} pool_pages={pool_pages} ranges={range_total} mapped={mapped_total} unmapped={unmapped_total} ok={ok}"
+            ));
+        }
+        if !ok {
+            static FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+                crate::logging::warn(format_args!(
+                    "stage=console_page_mappings_partial pool=0x{pool:x} pool_pages={pool_pages} mapped={mapped_total} unmapped={unmapped_total}"
+                ));
+            }
+        }
+        S_OK
+    }));
+    result.unwrap_or_else(|_| {
+        logging::warn(format_args!("stage=console_queue_panic slot=29"));
+        E_FAIL
+    })
+}
 
 const fn queue_table(newer: bool) -> [*const (); VTABLE_LEN] {
     let mut table = missing_table!(
@@ -982,6 +1123,19 @@ unsafe fn release_pc_object(object: *mut c_void) {
 /// headless `WaitFrame` so the title can safely reset and reuse its command
 /// lists (the PC debug layer otherwise reports COMMAND_LIST_SYNC).
 pub(crate) fn wait_all_queues_idle() -> bool {
+    queues_idle(Some(Duration::from_secs(2)))
+}
+
+/// Non-blocking variant of [`wait_all_queues_idle`]: signals the shared fence
+/// on every wrapped queue and reports whether they all completed without
+/// waiting. Used on the present path so a queue that waits on a fence the
+/// title signals after the frame never stalls the render thread (which would
+/// starve the GPU and trip a TDR).
+pub(crate) fn queues_currently_idle() -> bool {
+    queues_idle(None)
+}
+
+fn queues_idle(budget: Option<Duration>) -> bool {
     static SYNC_FENCE: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
     static SIGNAL_VALUE: AtomicU64 = AtomicU64::new(1);
 
@@ -994,7 +1148,10 @@ pub(crate) fn wait_all_queues_idle() -> bool {
             .collect()
     });
     if queues.is_empty() {
-        return false;
+        // Nothing to wait for: a blocking wait reports failure (no queue
+        // proved idle), while the poll reports idle since no GPU work is
+        // tracked.
+        return budget.is_none();
     }
     let mut guard = SYNC_FENCE
         .get_or_init(|| Mutex::new(None))
@@ -1073,9 +1230,8 @@ pub(crate) fn wait_all_queues_idle() -> bool {
     let get_completed: unsafe extern "system" fn(*mut c_void) -> u64 =
         // SAFETY: ID3D12Fence slot 8 is GetCompletedValue -> UINT64.
         unsafe { std::mem::transmute(get_completed_entry) };
-    let mut timed_out = false;
     let mut all_signaled = true;
-    for queue in &queues {
+    for (index, queue) in queues.iter().enumerate() {
         let pc_queue = queue.as_ptr();
         let Some(signal_entry) = (unsafe { pc_slot(pc_queue, PC_SLOT_SIGNAL) }) else {
             all_signaled = false;
@@ -1098,17 +1254,24 @@ pub(crate) fn wait_all_queues_idle() -> bool {
             if completed >= value {
                 break;
             }
-            if started.elapsed() > Duration::from_secs(2) {
-                timed_out = true;
+            let Some(budget) = budget else {
+                all_signaled = false;
+                break;
+            };
+            if started.elapsed() > budget {
+                logging::warn(format_args!(
+                    "stage=queue_idle_wait_timed_out queue={index} queues={} value={value} completed={completed} elapsed_ms={} pc=0x{:x}",
+                    queues.len(),
+                    started.elapsed().as_millis(),
+                    pc_queue as usize
+                ));
+                all_signaled = false;
                 break;
             }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
-    if timed_out {
-        logging::warn(format_args!("stage=queue_idle_wait_timed_out"));
-    }
-    all_signaled && !timed_out
+    all_signaled
 }
 
 /// If `ptr` is a live console queue wrapper, returns its underlying PC queue

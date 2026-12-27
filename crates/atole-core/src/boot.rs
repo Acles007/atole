@@ -497,6 +497,16 @@ pub fn child_boot(game_dir: &Path, log_file: &Path) -> Result<(), String> {
     })?;
     write_missing_log("exe", "main", &report);
 
+    // Install the internal-resolution settings hook before any title code runs.
+    let _ = crate::resolution::install(image.base());
+    crate::pager_trace::install(image.base());
+    crate::title_probe::install(image.base());
+    if let Some((width, height)) = crate::resolution::request() {
+        logging::info(format_args!(
+            "stage=resolution_requested width={width} height={height}"
+        ));
+    }
+
     let image = Arc::new(image);
     logging::info(format_args!("stage=main_spawning"));
     // SAFETY: the image is mapped and its and every loaded title DLL's

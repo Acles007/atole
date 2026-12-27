@@ -17,7 +17,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::{display, storage, xasync, xgame, xnetworking, xpackage, xsystem, xuser};
+use super::{
+    display, speech, storage, xasync, xgame, xgamesave, xnetworking, xpackage, xstore, xsystem, xuser,
+};
 use super::{HleExport, HleModule};
 use crate::logging;
 
@@ -107,6 +109,9 @@ const AREAS: &[&[Interface]] = &[
     xnetworking::INTERFACES,
     xpackage::INTERFACES,
     display::INTERFACES,
+    speech::INTERFACES,
+    xgamesave::INTERFACES,
+    xstore::INTERFACES,
 ];
 
 /// `AddRef` and `Release`.

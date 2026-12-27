@@ -123,7 +123,6 @@ const SLOT_CREATE_SAMPLER: usize = 22;
 const SLOT_COPY_DESCRIPTORS: usize = 23;
 const SLOT_COPY_DESCRIPTORS_SIMPLE: usize = 24;
 const SLOT_GET_RESOURCE_ALLOCATION_INFO: usize = 25;
-const SLOT_GET_RESOURCE_ALLOCATION_INFO2: usize = 68;
 const SLOT_GET_CUSTOM_HEAP_PROPERTIES: usize = 26;
 const SLOT_CREATE_COMMITTED_RESOURCE: usize = 27;
 const SLOT_CREATE_HEAP: usize = 28;
@@ -7679,6 +7678,66 @@ pub(crate) unsafe fn shadow_root_va(address: u64, va_kind: u32) -> Option<u64> {
     }
 }
 
+/// Logs a view description whose dimension, mip or array range disagrees with
+/// the host resource's description (a PC `Create*View` violation that can
+/// remove the device). Bounded diagnostic; does not alter the view.
+fn log_view_resource_shape_mismatch(
+    op: &str,
+    resource: &mh_d3d12_raw::types::D3D12ResourceDesc,
+    unordered: bool,
+    words: &[u32; 10],
+) {
+    let dim = words[1];
+    let depth = u32::from(resource.depth_or_array_size).max(1);
+    let mips = u32::from(resource.mip_levels).max(1);
+    let mismatch = if unordered {
+        match dim {
+            2 | 4 => words[2] >= mips,
+            3 | 5 => {
+                let first = words[3];
+                let array_size = words[4];
+                words[2] >= mips
+                    || first >= depth
+                    || (array_size > 0 && array_size > depth.saturating_sub(first))
+            }
+            8 => {
+                let slice = depth >> words[2].min(31);
+                words[2] >= mips || words[3] >= slice.max(1)
+            }
+            _ => false,
+        }
+    } else {
+        let first_mip = words[4];
+        let mip_levels = words[5];
+        let mips_bad = first_mip >= mips || (mip_levels > 0 && mip_levels > mips - first_mip);
+        match dim {
+            // Texture2D on an array resource has no valid PC view.
+            4 => mips_bad || (resource.dimension == 3 && depth > 1),
+            // Texture1D / Texture2D / Texture3D.
+            2 | 8 => mips_bad,
+            // Texture1DArray / Texture2DArray.
+            3 | 5 => {
+                let first = words[6];
+                let array_size = words[7];
+                mips_bad
+                    || first >= depth
+                    || (array_size > 0 && array_size > depth.saturating_sub(first))
+            }
+            _ => false,
+        }
+    };
+    if !mismatch {
+        return;
+    }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        logging::warn(format_args!(
+            "stage=view_resource_shape_mismatch op={op} unordered={unordered} view_dim={dim} res_dim={} w={} h={} depth={depth} mip={mips} fmt={} view_words={words:08x?}",
+            resource.dimension, resource.width, resource.height, resource.format
+        ));
+    }
+}
+
 // SAFETY: `host` holds the live device/original vtable, `device` is the live
 // host device and `desc_words`/`dest_cpu` come from validated console descriptions.
 unsafe fn create_placed_view_descriptor(
@@ -7690,8 +7749,24 @@ unsafe fn create_placed_view_descriptor(
     dest_cpu: u64,
 ) {
     atole_mh::notify_descriptor_mutated();
+    crate::api_stats::bump(if unordered {
+        &crate::api_stats::CREATE_UAV
+    } else {
+        &crate::api_stats::CREATE_SRV
+    });
     record_dsv_dimensions(dest_cpu, None);
     let mut aligned = AlignedViewDescWords(*desc_words);
+    if !resource.is_null() {
+        // SAFETY: `resource` is a live `ID3D12Resource*`.
+        if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            log_view_resource_shape_mismatch(
+                if unordered { "placed_uav" } else { "placed_srv" },
+                &res_desc,
+                unordered,
+                &aligned.0,
+            );
+        }
+    }
     if unordered && !resource.is_null() {
         // SAFETY: `resource` is a live `ID3D12Resource*`.
         if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
@@ -10313,6 +10388,36 @@ fn barrier_layout_to_state(layout: u32) -> u32 {
     }
 }
 
+/// Logs the distinct large 2D resources created by the title (render target
+/// dimension evidence for resolution verification). Bounded to 32 entries.
+fn log_large_texture_target(source: &'static str, desc: &mh_d3d12_raw::types::D3D12ResourceDesc) {
+    // D3D12_RESOURCE_DIMENSION_TEXTURE2D = 3.
+    if desc.dimension != 3 {
+        return;
+    }
+    if desc.width < 640 || desc.height < 360 || desc.width > 8192 || desc.height > 8192 {
+        return;
+    }
+    type TargetKey = (u64, u32, u32, u16, u32);
+    static SEEN: std::sync::OnceLock<Mutex<Vec<TargetKey>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (desc.width, desc.height, desc.format, desc.mip_levels, desc.flags);
+    if seen.len() >= 32 || seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    logging::info(format_args!(
+        "stage=render_target_created source={source} width={} height={} format={} mips={} depth={} flags=0x{:x}",
+        desc.width,
+        desc.height,
+        desc.format,
+        desc.mip_levels,
+        desc.depth_or_array_size,
+        desc.flags
+    ));
+}
+
 /// Console slot 127 `CreateCommittedResource3`: forwards to PC
 /// `CreateCommittedResource` with console-only flags masked and the enhanced
 /// barrier layout mapped to a legacy initial state.
@@ -10344,9 +10449,11 @@ unsafe extern "system" fn hook_console_create_committed3(
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(host.orig_create_committed_resource) };
-    if !out.is_null() {
+    if out.is_null() {
         // SAFETY: caller's writable COM out pointer.
         unsafe { *out = ptr::null_mut() };
+    } else {
+        crate::api_stats::bump(&crate::api_stats::CREATE_COMMITTED);
     }
     let sanitized = if desc.is_null() {
         None
@@ -10357,6 +10464,9 @@ unsafe extern "system" fn hook_console_create_committed3(
         Some(d)
     };
     let desc_ptr = sanitized.as_ref().map_or(desc, std::ptr::from_ref);
+    if let Some(d) = sanitized.as_ref() {
+        log_large_texture_target("committed3", d);
+    }
     let state = barrier_layout_to_state(layout);
     if trace_mesh_hooks() {
         logging::info(format_args!(
@@ -10400,7 +10510,8 @@ unsafe extern "system" fn hook_console_create_committed3(
         )
     };
     if hr >= 0 && !out.is_null() {
-        match unsafe { allocate_title_resource_memory(this, heap, desc_ptr) } {
+        // The raw console description sizes the title-allocator reservation.
+        match unsafe { allocate_title_resource_memory(this, heap, desc) } {
             Err(error) => {
                 // SAFETY: original succeeded and returned a live host resource in `out`.
                 release_com_resource(unsafe { *out });
@@ -10553,6 +10664,7 @@ unsafe extern "system" fn hook_console_create_at_address(
     if this.is_null() || desc.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
+    crate::api_stats::bump(&crate::api_stats::CREATE_AT_ADDRESS);
     let host = match host() {
         Ok(host) => host,
         Err(_) => return E_FAIL,
@@ -10560,6 +10672,7 @@ unsafe extern "system" fn hook_console_create_at_address(
     // Console resource description matches the PC 56-byte layout.
     // SAFETY: caller passes a readable resource description.
     let mut d = unsafe { *(desc as *const mh_d3d12_raw::types::D3D12ResourceDesc) };
+    let raw_desc = d;
     let console_flags = d.flags;
     let raw_console_layout = d.layout;
     if trace_mesh_hooks() {
@@ -10573,10 +10686,11 @@ unsafe extern "system" fn hook_console_create_at_address(
     }
     // Host only accepts PC resource flags/layouts; drop console-only encodings.
     sanitize_resource_desc(&mut d);
-    // SAFETY: `this` is the live hooked host device for this call and `d` is
-    // a valid local resource description.
+    log_large_texture_target("at_address", &d);
+    // SAFETY: `this` is the live hooked host device for this call and the
+    // raw description is a valid local console description.
     let lazy_commit_bytes =
-        match unsafe { resource_allocation_info(this, &d) } {
+        match unsafe { console_resource_allocation_info(this, &raw_desc) } {
             Some(info) => info.size_in_bytes as usize,
             None if d.dimension
                 == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER =>
@@ -10696,8 +10810,8 @@ unsafe extern "system" fn hook_console_create_at_address(
             unsafe { wrap_mapped_texture(created, &final_desc, address) };
         }
         // SAFETY: `created` is the live resource just created by this device
-        // and `final_desc` is a readable local description.
-        let backing_size = match unsafe { resource_allocation_info(this, &final_desc) } {
+        // and the raw description is a readable local console description.
+        let backing_size = match unsafe { console_resource_allocation_info(this, &raw_desc) } {
             Some(info) => info.size_in_bytes,
             None if final_desc.dimension
                 == mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER =>
@@ -10805,9 +10919,54 @@ struct AllocationInfo1 {
     size: u64,
 }
 
-/// Console slot 108 `GetResourceAllocationInfo2`: translates the console
-/// hidden-sret ABI to PC `ID3D12Device8::GetResourceAllocationInfo2` (slot 68)
-/// with sanitized resource descriptions.
+/// Console allocation info for a raw console description: the console
+/// footprint when known (`refs/vodka` `resource::footprint`), else the host
+/// device's own allocation info.
+unsafe fn console_resource_allocation_info(
+    this: *mut c_void,
+    raw: &mh_d3d12_raw::types::D3D12ResourceDesc,
+) -> Option<AllocationInfo> {
+    let desc = crate::hle::xg::resource_desc_from_raw(raw);
+    if let Some((size_in_bytes, alignment)) = crate::hle::xg::allocation_footprint(&desc) {
+        return Some(AllocationInfo {
+            size_in_bytes,
+            alignment,
+        });
+    }
+    // SAFETY: `this` is the live host device and `raw` is a readable resource
+    // description; `resource_allocation_info` sanitizes its own copy.
+    unsafe { resource_allocation_info(this, raw as *const _) }
+}
+
+fn log_console_allocation_info_unknown(
+    op: &str,
+    descs: &[crate::hle::xg::ResourceDesc],
+) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+        let first = descs.first().map(|d| {
+            (
+                d.dimension,
+                d.width,
+                d.height,
+                d.depth_or_array,
+                d.mips,
+                d.format,
+                d.layout,
+                d.flags,
+            )
+        });
+        logging::warn(format_args!(
+            "stage=console_allocation_info_unknown op={op} count={} first={first:?}",
+            descs.len()
+        ));
+    }
+}
+
+/// Console slot 108 `GetResourceAllocationInfo2`: returns the console
+/// footprint of the described resources placed one after another (the same
+/// contract as `refs/vodka` `resource::allocation_info2`), telling where each
+/// goes through `each`.
 unsafe extern "system" fn hook_console_get_resource_allocation_info2(
     out: *mut AllocationInfo,
     this: *mut c_void,
@@ -10816,127 +10975,76 @@ unsafe extern "system" fn hook_console_get_resource_allocation_info2(
     descs: *const mh_d3d12_raw::types::D3D12ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    if !out.is_null() {
-        // SAFETY: caller's writable hidden-sret output.
-        unsafe {
-            *out = AllocationInfo {
-                size_in_bytes: u64::MAX,
-                alignment: 0,
+    let _ = (this, visible_node_mask);
+    if out.is_null() {
+        return out;
+    }
+    crate::api_stats::bump(&crate::api_stats::ALLOC_INFO);
+    let list: Vec<mh_d3d12_raw::types::D3D12ResourceDesc1> = if descs.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: caller passes `count` readable console resource descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }.to_vec()
+    };
+    let console: Vec<crate::hle::xg::ResourceDesc> = list
+        .iter()
+        .map(crate::hle::xg::resource_desc_from_raw1)
+        .collect();
+    match crate::hle::xg::place_allocations(&console) {
+        Some(placed) => {
+            if !each.is_null() {
+                for (i, one) in placed.each.iter().enumerate() {
+                    // SAFETY: caller passes `count` writable placement entries.
+                    unsafe {
+                        *each.add(i) = AllocationInfo1 {
+                            offset: one.offset,
+                            alignment: one.alignment,
+                            size: one.size,
+                        }
+                    };
+                }
             }
-        };
-    }
-    let host = match host() {
-        Ok(host) => host,
-        Err(_) => return out,
-    };
-    let sanitized: Option<Vec<mh_d3d12_raw::types::D3D12ResourceDesc1>> =
-        if descs.is_null() || count == 0 {
-            None
-        } else {
-            // SAFETY: caller passes `count` readable D3D12_RESOURCE_DESC1s.
-            let slice = unsafe { std::slice::from_raw_parts(descs, count as usize) };
-            Some(
-                slice
-                    .iter()
-                    .map(|d| {
-                        let mut d = *d;
-                        let mut fmt = pc_format(d.format);
-                        d.flags &= 0x3f;
-                        if d.flags & 0x6 == 0x6 {
-                            d.flags &= !0x4;
-                        }
-                        if d.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
-                            && (d.flags
-                                & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-                                != 0
-                        {
-                            fmt = target_format(fmt);
-                        }
-                        d.format = fmt;
-                        if d.layout > 1 {
-                            d.layout = if d.dimension == 1 { 1 } else { 0 };
-                        }
-                        d
-                    })
-                    .collect(),
-            )
-        };
-    let desc_ptr = sanitized.as_ref().map_or(descs, Vec::as_ptr);
-    if trace_mesh_hooks() {
-        let first = sanitized.as_ref().and_then(|v| v.first()).copied();
-        logging::info(format_args!(
-            "stage=trace_resource op=alloc_info2 this=0x{:x} visible={visible_node_mask} count={count} first={:?}",
-            this as usize,
-            first.map(|d| (d.dimension, d.width, d.height, d.format, d.layout, d.flags, d.alignment))
-        ));
-    }
-    // PC method keeps `this` in rcx and the hidden sret pointer in rdx.
-    let original: unsafe extern "system" fn(
-        *mut c_void,
-        *mut AllocationInfo,
-        u32,
-        u32,
-        *const mh_d3d12_raw::types::D3D12ResourceDesc1,
-        *mut AllocationInfo1,
-    ) -> *mut AllocationInfo =
-        unsafe { std::mem::transmute(host.original_vtable[SLOT_GET_RESOURCE_ALLOCATION_INFO2]) };
-    // SAFETY: forwarded to the real device method with sanitized descriptions
-    // and valid caller output buffers.
-    let _ = unsafe {
-        original(
-            this,
-            out,
-            visible_node_mask,
-            count,
-            desc_ptr,
-            each,
-        )
-    };
-    if !out.is_null() && unsafe { (*out).size_in_bytes } == u64::MAX {
-        if let Some(v) = sanitized.as_ref() {
-            if !v.is_empty() && v.iter().any(|d| d.flags != 0) {
-                let stripped: Vec<mh_d3d12_raw::types::D3D12ResourceDesc1> = v
-                    .iter()
-                    .map(|d| {
-                        let mut d = *d;
-                        d.flags = 0;
-                        d
-                    })
-                    .collect();
-                let mut retry = AllocationInfo::default();
-                // SAFETY: same live device and descriptions with PC-compatible
-                // flags on the allocation-info fallback path.
-                let _ = unsafe {
-                    original(
-                        this,
-                        &mut retry,
-                        visible_node_mask,
-                        count,
-                        stripped.as_ptr(),
-                        each,
-                    )
-                };
-                if retry.size_in_bytes != u64::MAX && retry.size_in_bytes != 0 {
-                    // SAFETY: `out` was checked non-null above.
-                    unsafe { *out = retry };
-                    if trace_mesh_hooks() {
-                        logging::info(format_args!(
-                            "stage=alloc_info2_flags_stripped fmt={} size={}",
-                            v[0].format, retry.size_in_bytes
-                        ));
-                    }
+            // SAFETY: `out` was checked non-null.
+            unsafe {
+                *out = AllocationInfo {
+                    size_in_bytes: placed.size,
+                    alignment: placed.alignment,
+                }
+            };
+            if trace_mesh_hooks() {
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                    logging::info(format_args!(
+                        "stage=console_allocation_info op=alloc_info2 count={} size={} alignment=0x{:x}",
+                        console.len(),
+                        placed.size,
+                        placed.alignment
+                    ));
                 }
             }
         }
-    }
-    if trace_mesh_hooks() && !out.is_null() {
-        // SAFETY: original filled out on success.
-        let info = unsafe { *out };
-        logging::info(format_args!(
-            "stage=trace_resource op=alloc_info2_done size={} alignment=0x{:x}",
-            info.size_in_bytes, info.alignment
-        ));
+        None => {
+            log_console_allocation_info_unknown("alloc_info2", &console);
+            if !each.is_null() {
+                for i in 0..console.len() {
+                    // SAFETY: `i < count`, inside the caller's array.
+                    unsafe {
+                        *each.add(i) = AllocationInfo1 {
+                            offset: u64::MAX,
+                            alignment: 0,
+                            size: u64::MAX,
+                        }
+                    };
+                }
+            }
+            // SAFETY: `out` was checked non-null.
+            unsafe {
+                *out = AllocationInfo {
+                    size_in_bytes: u64::MAX,
+                    alignment: 0,
+                }
+            };
+        }
     }
     out
 }
@@ -11072,16 +11180,21 @@ fn release_com_resource(resource: *mut c_void) {
 }
 
 /// Reserves the title-allocator memory for a committed resource, mirroring
-/// the console runtime. Returns `Err(E_OUTOFMEMORY)` if the title allocator
-/// refuses the allocation (the caller releases the host resource).
+/// the console runtime. `desc` is the title's raw console description (the
+/// console footprint sizes the reservation, as on the console). Returns
+/// `Err(E_OUTOFMEMORY)` if the title allocator refuses the allocation (the
+/// caller releases the host resource).
 unsafe fn allocate_title_resource_memory(
     this: *mut c_void,
     heap: *const mh_d3d12_raw::types::D3D12HeapProperties,
     desc: *const mh_d3d12_raw::types::D3D12ResourceDesc,
 ) -> Result<Option<TitleResourceAllocation>, HRESULT> {
-    // SAFETY: `this` is the live hooked host device and `desc` is the caller's
-    // readable resource description.
-    let Some(info) = (unsafe { resource_allocation_info(this, desc) }) else {
+    // SAFETY: `desc` is the caller's readable console description (or null).
+    let Some(raw) = (unsafe { desc.as_ref() }) else {
+        return Ok(None);
+    };
+    // SAFETY: `this` is the live hooked host device.
+    let Some(info) = (unsafe { console_resource_allocation_info(this, raw) }) else {
         return Ok(None);
     };
     let heap_kind = unsafe { heap.as_ref() }.map_or(1, |p| p.typ);
@@ -11110,8 +11223,9 @@ unsafe fn allocate_title_resource_memory(
 
 use crate::hle::xmem::XMemAlloc as CrateXMemAlloc;
 
-/// Slot 25 `GetResourceAllocationInfo`: returns a 16-byte struct via the
-/// hidden sret pointer in `rcx`; logs the request and result.
+/// Slot 25 `GetResourceAllocationInfo`: returns the console footprint of the
+/// described resources placed one after another (`refs/vodka`
+/// `resource::allocation_info`) through the hidden sret pointer in `rcx`.
 unsafe extern "system" fn hook_get_resource_allocation_info(
     out: *mut AllocationInfo,
     this: *mut c_void,
@@ -11119,119 +11233,52 @@ unsafe extern "system" fn hook_get_resource_allocation_info(
     count: u32,
     descs: *const mh_d3d12_raw::types::D3D12ResourceDesc,
 ) {
-    let host = match host() {
-        Ok(host) => host,
-        Err(_) => return,
-    };
-    // The PC COM method keeps `this` in rcx and passes the hidden sret
-    // pointer in rdx; the console layout used by the title has the hidden
-    // out-pointer in rcx and `this` in rdx.
-    let original: unsafe extern "system" fn(
-        *mut c_void,
-        *mut AllocationInfo,
-        u32,
-        u32,
-        *const mh_d3d12_raw::types::D3D12ResourceDesc,
-    ) = unsafe {
-        std::mem::transmute(host.original_vtable[SLOT_GET_RESOURCE_ALLOCATION_INFO])
-    };
-    if trace_mesh_hooks() {
-        let first = if descs.is_null() || count == 0 {
-            None
-        } else {
-            // SAFETY: caller passes `count` readable descriptions.
-            Some(unsafe { *descs })
-        };
-        logging::info(format_args!(
-            "stage=trace_resource op=alloc_info this=0x{:x} orig=0x{:x} visible={visible_node_mask} count={count} desc={:?} descs_ptr=0x{:x}",
-            this as usize,
-            original as usize,
-            first.map(|d| (d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.sample_desc.count, d.sample_desc.quality, d.layout, d.flags, d.alignment)),
-            descs as usize
-        ));
+    let _ = (this, visible_node_mask);
+    if out.is_null() {
+        return;
     }
-    if !out.is_null() {
-        // SAFETY: sret buffer is the caller's writable output.
-        unsafe { *out = AllocationInfo::default() };
-    }
-    // The console description carries console-only resource flags that the
-    // PC runtime rejects (returning a zero allocation). Mask them out before
-    // asking the host for the footprint.
-    let sanitized: Option<Vec<mh_d3d12_raw::types::D3D12ResourceDesc>> =
-        if descs.is_null() || count == 0 {
-            None
-        } else {
-            // SAFETY: caller passes `count` readable descriptions.
-            let slice = unsafe { std::slice::from_raw_parts(descs, count as usize) };
-            Some(
-                slice
-                    .iter()
-                    .map(|d| {
-                        let mut d = *d;
-                        sanitize_resource_desc(&mut d);
-                        d
-                    })
-                    .collect(),
-            )
-        };
-    let desc_ptr = sanitized
-        .as_ref()
-        .map_or(descs, |v| v.as_ptr());
-    // Console `GetResourceAllocationInfo` passes `(visible_node_mask, count)`;
-    // the PC method keeps `this` in rcx, the hidden sret pointer in rdx and
-    // takes `(VisibleMask, NumResourceDescs, pResourceDescs)` after that.
-    // SAFETY: forwarded with the PC ABI (`this` first, sret pointer second,
-    // visible mask / count in the next integer registers) and sanitized
-    // descriptions.
-    unsafe { original(this, out, visible_node_mask, count, desc_ptr) };
-    // Some console descriptions carry PC-incompatible flags for a format
-    // (for example format 86 B5G5R5A1_UNORM with ALLOW_RENDER_TARGET or
-    // ALLOW_UNORDERED_ACCESS): the PC runtime then returns UINT64_MAX while
-    // the debug layer returns a valid allocation. Retry once with the flags
-    // removed so the title does not take its unimplemented console fallback.
-    if !out.is_null() && unsafe { (*out).size_in_bytes } == u64::MAX {
-        if let Some(v) = sanitized.as_ref() {
-            if !v.is_empty() && v.iter().any(|d| d.flags != 0) {
-                let mut stripped: Vec<mh_d3d12_raw::types::D3D12ResourceDesc> = v
-                    .iter()
-                    .map(|d| {
-                        let mut d = *d;
-                        d.flags = 0;
-                        d
-                    })
-                    .collect();
-                let mut retry = AllocationInfo::default();
-                // SAFETY: `this` is the live device; `retry` and stripped
-                // descriptions are writable/readable for the call.
-                unsafe {
-                    original(
-                        this,
-                        &mut retry,
-                        visible_node_mask,
-                        count,
-                        stripped.as_mut_ptr(),
-                    )
-                };
-                if retry.size_in_bytes != u64::MAX && retry.size_in_bytes != 0 {
-                    // SAFETY: `out` was checked non-null above.
-                    unsafe { *out = retry };
-                    if trace_mesh_hooks() {
-                        logging::info(format_args!(
-                            "stage=alloc_info_flags_stripped fmt={} size={}",
-                            v[0].format, retry.size_in_bytes
-                        ));
-                    }
+    let list: Vec<mh_d3d12_raw::types::D3D12ResourceDesc> = if descs.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: caller passes `count` readable console resource descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }.to_vec()
+    };
+    crate::api_stats::bump(&crate::api_stats::ALLOC_INFO);
+    let console: Vec<crate::hle::xg::ResourceDesc> = list
+        .iter()
+        .map(crate::hle::xg::resource_desc_from_raw)
+        .collect();
+    match crate::hle::xg::place_allocations(&console) {
+        Some(placed) => {
+            // SAFETY: `out` was checked non-null.
+            unsafe {
+                *out = AllocationInfo {
+                    size_in_bytes: placed.size,
+                    alignment: placed.alignment,
+                }
+            };
+            if trace_mesh_hooks() {
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                    logging::info(format_args!(
+                        "stage=console_allocation_info op=alloc_info count={} size={} alignment=0x{:x}",
+                        console.len(),
+                        placed.size,
+                        placed.alignment
+                    ));
                 }
             }
         }
-    }
-    if trace_mesh_hooks() && !out.is_null() {
-        // SAFETY: out is writable and was just filled by the original call.
-        let info = unsafe { *out };
-        logging::info(format_args!(
-            "stage=trace_resource op=alloc_info_done size={} alignment=0x{:x}",
-            info.size_in_bytes, info.alignment
-        ));
+        None => {
+            log_console_allocation_info_unknown("alloc_info", &console);
+            // SAFETY: `out` was checked non-null.
+            unsafe {
+                *out = AllocationInfo {
+                    size_in_bytes: u64::MAX,
+                    alignment: 0,
+                }
+            };
+        }
     }
 }
 
@@ -11246,6 +11293,7 @@ unsafe extern "system" fn hook_create_committed_resource(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    crate::api_stats::bump(&crate::api_stats::CREATE_COMMITTED);
     let host = match host() {
         Ok(host) => host,
         Err(_) => return E_FAIL,
@@ -11284,6 +11332,9 @@ unsafe extern "system" fn hook_create_committed_resource(
         Some(d)
     };
     let desc_ptr = sanitized.as_ref().map_or(desc, std::ptr::from_ref);
+    if let Some(d) = sanitized.as_ref() {
+        log_large_texture_target("committed", d);
+    }
     let (mut hr, heap_choice) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         // SAFETY: `original` is the real committed-resource method and all
@@ -11322,7 +11373,8 @@ unsafe extern "system" fn hook_create_committed_resource(
         )
     };
     if hr >= 0 && !out.is_null() {
-        match unsafe { allocate_title_resource_memory(this, heap, desc_ptr) } {
+        // The raw console description sizes the title-allocator reservation.
+        match unsafe { allocate_title_resource_memory(this, heap, desc) } {
             Err(error) => {
                 // SAFETY: original succeeded and returned a live host resource in `out`.
                 release_com_resource(unsafe { *out });
@@ -11484,6 +11536,9 @@ unsafe extern "system" fn hook_create_placed_resource(
         Some(d)
     };
     let desc_ptr = sanitized.as_ref().map_or(desc, std::ptr::from_ref);
+    if let Some(d) = sanitized.as_ref() {
+        log_large_texture_target("placed", d);
+    }
     // Keep the title's placement semantics: a placed resource must stay on
     // its host heap at the requested offset (aliasing and heap VAs depend on
     // it); CPU-visibility rewrites are only applied to committed resources.
@@ -11632,44 +11687,19 @@ pub(crate) fn readable_range(addr: u64, len: usize) -> bool {
     if addr == 0 || len == 0 {
         return false;
     }
-    use windows_sys::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
-    };
-    const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
     let Some(end) = (addr as usize).checked_add(len) else {
         return false;
     };
+    let _ = end;
+    if crate::memory::fast_range_readable(addr as usize, len) {
+        return true;
+    }
+    // Not all pages are accessible yet: commit registered lazy XMem ranges
+    // on demand, then retry the fast residency check.
     if !crate::memory::ensure_lazy_commit_range(addr as usize, len) {
         return false;
     }
-    let mut cursor = addr as usize;
-    while cursor < end {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: VirtualQuery only inspects the process address range.
-        let written = unsafe {
-            VirtualQuery(
-                cursor as *const c_void,
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if written == 0
-            || info.State & MEM_COMMIT == 0
-            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
-            || info.Protect & READABLE == 0
-        {
-            return false;
-        }
-        let base = info.BaseAddress as usize;
-        let Some(region_end) = base.checked_add(info.RegionSize) else {
-            return false;
-        };
-        if region_end <= cursor {
-            return false;
-        }
-        cursor = region_end.min(end);
-    }
-    true
+    crate::memory::fast_range_readable(addr as usize, len)
 }
 
 fn writable_range(addr: u64, len: usize) -> bool {
@@ -12479,6 +12509,11 @@ unsafe extern "system" fn hook_create_shader_resource_view(
     if !resource.is_null() {
         // SAFETY: `resource` is a live `ID3D12Resource*`.
         if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            if !desc.is_null() {
+                // SAFETY: `desc` is a readable 40-byte PC SRV description.
+                let view_words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
+                log_view_resource_shape_mismatch("srv", &res_desc, false, &view_words);
+            }
             let view_fmt = if desc.is_null() {
                 0
             } else {
@@ -12536,6 +12571,7 @@ unsafe extern "system" fn hook_create_shader_resource_view(
             crate::console_heap::is_valid_pc_cpu_handle(pc_dest)
         ));
     }
+    crate::api_stats::bump(&crate::api_stats::CREATE_SRV);
     // SAFETY: `desc` is the caller's view description (or null), and
     // `console_view_desc_missing` only reads it after its null check.
     let desc = if resource.is_null() && unsafe { console_view_desc_missing(desc) } {
@@ -12567,6 +12603,7 @@ unsafe extern "system" fn hook_create_unordered_access_view(
     desc: *const c_void,
     dest: u64,
 ) {
+    crate::api_stats::bump(&crate::api_stats::CREATE_UAV);
     atole_mh::notify_descriptor_mutated();
     let mapped_desc = remap_pc_view_desc(desc);
     let mut desc = mapped_desc
@@ -12588,6 +12625,11 @@ unsafe extern "system" fn hook_create_unordered_access_view(
     if !resource.is_null() {
         // SAFETY: `resource` is a live `ID3D12Resource*`.
         if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
+            if !desc.is_null() {
+                // SAFETY: `desc` is a readable 40-byte PC UAV description.
+                let view_words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) };
+                log_view_resource_shape_mismatch("uav", &res_desc, true, &view_words);
+            }
             let view_fmt = if desc.is_null() {
                 0
             } else {
@@ -12978,6 +13020,7 @@ unsafe extern "system" fn hook_create_committed_resource_x(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    crate::api_stats::bump(&crate::api_stats::CREATE_COMMITTED);
     let host = match host() {
         Ok(host) => host,
         Err(_) => return E_FAIL,
@@ -13003,6 +13046,9 @@ unsafe extern "system" fn hook_create_committed_resource_x(
     let desc_ptr = sanitized
         .as_ref()
         .map_or(desc, |d| d as *const mh_d3d12_raw::types::D3D12ResourceDesc as *const c_void);
+    if let Some(d) = sanitized.as_ref() {
+        log_large_texture_target("committed_x", d);
+    }
     let _ = heap_flags;
     let (mut hr, heap_choice) = if let Some(sanitized) = sanitized.as_ref() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -13037,7 +13083,7 @@ unsafe extern "system" fn hook_create_committed_resource_x(
             allocate_title_resource_memory(
                 this,
                 heap as *const mh_d3d12_raw::types::D3D12HeapProperties,
-                desc_ptr as *const mh_d3d12_raw::types::D3D12ResourceDesc,
+                desc as *const mh_d3d12_raw::types::D3D12ResourceDesc,
             )
         } {
             Err(error) => {

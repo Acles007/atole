@@ -4,7 +4,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -15,7 +15,8 @@ use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, HANDLE};
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualQuery, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
-    MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+    MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -27,7 +28,7 @@ use crate::memory::{
     admit_global_allocation_with_kind, admit_global_reservation_with_kind,
     apply_watchdog_decision, check_global_allocation, check_global_reservation,
     is_lazy_commit_range, register_lazy_commit_range, release_global_reservation,
-    unregister_lazy_commit_ranges, DEFAULT_UMA_LIMIT_MIB, PAGE_4K,
+    unregister_lazy_commit_ranges, PAGE_4K,
 };
 
 /// Console physical page size used by `XMemAllocatePhysicalPages` and friends.
@@ -231,6 +232,7 @@ fn xmem_free(address: *mut c_void, attributes: u64, site: &'static str, counter:
     if allocation.reserved {
         release_global_reservation(allocation.len);
     }
+    detach_views_in_range(allocation.base, allocation.len);
     for charged in unregister_lazy_commit_ranges(allocation.base, allocation.len) {
         release_global_reservation(charged);
     }
@@ -646,8 +648,311 @@ static PHYS_ALLOC_LOG: AtomicU64 = AtomicU64::new(0);
 static PHYS_FREE_LOG: AtomicU64 = AtomicU64::new(0);
 static PHYS_MAP_LOG: AtomicU64 = AtomicU64::new(0);
 static PHYS_SCATTER_LOG: AtomicU64 = AtomicU64::new(0);
+static PHYS_SCATTER_CALLS: AtomicU64 = AtomicU64::new(0);
+static PHYS_SCATTER_PAGES: AtomicU64 = AtomicU64::new(0);
+static PHYS_SCATTER_DEBUG: AtomicU64 = AtomicU64::new(0);
+static PHYS_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+static PHYS_WRITE_PAGES: AtomicU64 = AtomicU64::new(0);
+static PHYS_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Simplified physical-page allocation: returns synthetic page numbers.
+/// One physical page allocated by [`XMemAllocatePhysicalPages`]: the host
+/// views showing it (CPU window, GPU pool) and, while no view is live, the
+/// bytes written through a `PAGE_DESTINATION` DStorage request.
+#[derive(Default)]
+struct PhysicalPage {
+    views: Vec<usize>,
+    backing: Option<Box<[u8]>>,
+    has_content: bool,
+}
+
+#[derive(Default)]
+struct PhysicalState {
+    pages: HashMap<usize, PhysicalPage>,
+    views: BTreeMap<usize, usize>,
+}
+
+fn physical_state() -> &'static Mutex<PhysicalState> {
+    static STATE: OnceLock<Mutex<PhysicalState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(PhysicalState::default()))
+}
+
+fn committed_readable(address: usize, len: usize) -> bool {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries the current process address space; `address` is only a lookup key.
+    let queried = unsafe {
+        VirtualQuery(
+            address as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried == 0 || (info.State & MEM_COMMIT) == 0 {
+        return false;
+    }
+    let protect = info.Protect & 0xff;
+    let readable = matches!(
+        protect,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    readable && len <= info.RegionSize
+}
+
+/// Removes a tracked physical-page view at `address`, preserving the last
+/// view's bytes in the page backing before it goes away.
+fn detach_view_locked(state: &mut PhysicalState, address: usize) {
+    let Some(page_number) = state.views.remove(&address) else {
+        return;
+    };
+    let Some(mut page) = state.pages.remove(&page_number) else {
+        return;
+    };
+    page.views.retain(|&view| view != address);
+    if page.views.is_empty() && page.has_content && committed_readable(address, PAGE) {
+        let backing = page
+            .backing
+            .get_or_insert_with(|| vec![0u8; PAGE].into_boxed_slice());
+        // SAFETY: `address` is a live tracked page view and `committed_readable` verified PAGE readable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(address as *const u8, backing.as_mut_ptr(), PAGE) };
+    }
+    state.pages.insert(page_number, page);
+}
+
+/// Associates `address` with physical `page_number`, copying existing bytes
+/// (from another view or the backing) so all views show the same content.
+fn attach_view_locked(state: &mut PhysicalState, address: usize, page_number: usize) {
+    detach_view_locked(state, address);
+    let Some(mut page) = state.pages.remove(&page_number) else {
+        return;
+    };
+    let source_view = page
+        .views
+        .first()
+        .copied()
+        .filter(|&view| committed_readable(view, PAGE));
+    let backing = page.backing.take();
+    let mut copied = false;
+    if page.has_content && crate::memory::ensure_committed_writable(address, PAGE) {
+        if let Some(source) = source_view {
+            // SAFETY: `source` is readable for PAGE bytes, `address` was committed writable for PAGE bytes, and both are distinct page-aligned views.
+            unsafe { std::ptr::copy_nonoverlapping(source as *const u8, address as *mut u8, PAGE) };
+            copied = true;
+        } else if let Some(bytes) = backing.as_deref() {
+            // SAFETY: `bytes` has PAGE bytes and `address` was committed writable for PAGE bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, PAGE) };
+            copied = true;
+        }
+    }
+    if !copied {
+        page.backing = backing;
+    }
+    page.views.push(address);
+    state.views.insert(address, page_number);
+    state.pages.insert(page_number, page);
+}
+
+/// Detaches every physical-page view inside `base..base+len` (used before a
+/// reservation is released so no write can touch freed memory).
+fn detach_views_in_range(base: usize, len: usize) {
+    if base == 0 || len == 0 {
+        return;
+    }
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let end = base.saturating_add(len);
+    let addresses: Vec<usize> = state
+        .views
+        .range(base..end)
+        .map(|(&address, _)| address)
+        .collect();
+    for address in addresses {
+        detach_view_locked(&mut state, address);
+    }
+}
+
+/// Maps the physical pages currently backing the views at `source_address`
+/// onto `destination_address` for `pages` 64 KiB pages, copying their bytes
+/// through the shared physical-page state (`CopyPageMappingsBatchX`). Returns
+/// how many destination pages were mapped.
+pub(crate) fn map_physical_pages_from_views(
+    source_address: usize,
+    destination_address: usize,
+    pages: usize,
+) -> usize {
+    if source_address == 0 || destination_address == 0 || pages == 0 {
+        return 0;
+    }
+    let mut mapped = 0usize;
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for i in 0..pages {
+        let src = source_address.wrapping_add(i * PAGE);
+        let Some(&page_number) = state.views.get(&src) else {
+            continue;
+        };
+        let dst = destination_address.wrapping_add(i * PAGE);
+        attach_view_locked(&mut state, dst, page_number);
+        mapped += 1;
+    }
+    mapped
+}
+
+/// Removes the physical-page views mapped at `address` for `pages` 64 KiB
+/// pages (`CopyPageMappingsBatchX` unmap ranges). Later DStorage writes to
+/// those physical pages no longer update the unmapped addresses.
+pub(crate) fn unmap_physical_page_views(address: usize, pages: usize) -> usize {
+    if address == 0 || pages == 0 {
+        return 0;
+    }
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut removed = 0usize;
+    for i in 0..pages {
+        let dst = address.wrapping_add(i * PAGE);
+        if state.views.contains_key(&dst) {
+            detach_view_locked(&mut state, dst);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Writes `data` into the given physical 64 KiB pages starting at
+/// `page_offset` bytes into the first page. Every live view of each page is
+/// updated, and pages without a view keep the bytes in their backing.
+pub(crate) fn write_physical_pages(
+    pages: &[usize],
+    page_offset: usize,
+    data: &[u8],
+) -> Result<(), PhysicalWriteError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let offset = page_offset & (PAGE - 1);
+    let total = pages
+        .len()
+        .checked_mul(PAGE)
+        .ok_or(PhysicalWriteError::RangeTooSmall)?;
+    if offset
+        .checked_add(data.len())
+        .is_none_or(|end| end > total)
+    {
+        return Err(PhysicalWriteError::RangeTooSmall);
+    }
+    let mut written = 0usize;
+    let mut index = 0usize;
+    let mut in_page = offset;
+    while written < data.len() {
+        let Some(&page_number) = pages.get(index) else {
+            return Err(PhysicalWriteError::RangeTooSmall);
+        };
+        let take = (PAGE - in_page).min(data.len() - written);
+        write_page_slice(
+            page_number,
+            in_page,
+            &data[written..written + take],
+        )?;
+        written += take;
+        index += 1;
+        in_page = 0;
+    }
+    let calls = PHYS_WRITE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let pages_total = PHYS_WRITE_PAGES.fetch_add(index as u64, Ordering::Relaxed) + index as u64;
+    let bytes_total =
+        PHYS_WRITE_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+    if calls <= 4 || calls.is_multiple_of(64) {
+        logging::info(format_args!(
+            "stage=xmem_page_write_summary calls={calls} pages={pages_total} bytes={bytes_total} last_bytes={}",
+            data.len()
+        ));
+    }
+    Ok(())
+}
+
+fn write_page_slice(
+    page_number: usize,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), PhysicalWriteError> {
+    if page_number == 0 {
+        return Err(PhysicalWriteError::UnknownPage(0));
+    }
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(mut page) = state.pages.remove(&page_number) else {
+        return Err(PhysicalWriteError::UnknownPage(page_number));
+    };
+    let mut result = Ok(());
+    if page.views.is_empty() {
+        let backing = page
+            .backing
+            .get_or_insert_with(|| vec![0u8; PAGE].into_boxed_slice());
+        backing[offset..offset + bytes.len()].copy_from_slice(bytes);
+    } else {
+        for &view in &page.views {
+            if !crate::memory::ensure_committed_writable(view + offset, bytes.len()) {
+                result = Err(PhysicalWriteError::NotWritable(view));
+                break;
+            }
+            // SAFETY: `view + offset` was committed writable for `bytes.len()` bytes and lies within the tracked page.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (view + offset) as *mut u8,
+                    bytes.len(),
+                );
+            }
+        }
+        if result.is_ok() {
+            page.backing = None;
+        }
+    }
+    if result.is_ok() {
+        page.has_content = true;
+    }
+    state.pages.insert(page_number, page);
+    result
+}
+
+pub(crate) fn is_known_physical_page(page_number: usize) -> bool {
+    if page_number == 0 {
+        return false;
+    }
+    let state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.pages.contains_key(&page_number)
+}
+
+/// Failure reason of [`write_physical_pages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhysicalWriteError {
+    RangeTooSmall,
+    UnknownPage(usize),
+    NotWritable(usize),
+}
+
+impl std::fmt::Display for PhysicalWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RangeTooSmall => write!(f, "range exceeds pages or destination_size"),
+            Self::UnknownPage(page) => write!(f, "unknown physical page 0x{page:x}"),
+            Self::NotWritable(address) => {
+                write!(f, "page view 0x{address:x} is not writable")
+            }
+        }
+    }
+}
+
+/// Allocates `count` physical 64 KiB pages and returns their page numbers.
 pub extern "system" fn XMemAllocatePhysicalPages(
     _flags: u64,
     count: *mut usize,
@@ -671,21 +976,41 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if n == 0 || n.checked_mul(PAGE).is_none() {
         return 0;
     }
-    let mut next = NEXT_PAGE.fetch_add(n * FRAMES_PER_PAGE, Ordering::Relaxed);
+    let mut first = NEXT_PAGE.fetch_add(n * FRAMES_PER_PAGE, Ordering::Relaxed);
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for index in 0..n {
+        state.pages.insert(first, PhysicalPage::default());
         // SAFETY: the title provides room for `n` page numbers in `pages`.
-        unsafe { pages.add(index).write(next) };
-        next = next.wrapping_add(FRAMES_PER_PAGE);
+        unsafe { pages.add(index).write(first) };
+        first = first.wrapping_add(FRAMES_PER_PAGE);
     }
     1
 }
 
-/// Releases page numbers from [`XMemAllocatePhysicalPages`] (no host state).
+/// Releases page numbers from [`XMemAllocatePhysicalPages`]; views already
+/// mapped stay readable until the title unmaps them, but are no longer
+/// updated by `PAGE_DESTINATION` writes.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+    crate::api_stats::bump(&crate::api_stats::XMEM_FREE);
     log_physical("XMemFreePhysicalPages", n, pages as usize, &PHYS_FREE_LOG);
     if pages.is_null() {
         return 0;
     }
+    let numbers: Vec<usize> = (0..n)
+        // SAFETY: the title passes `n` page numbers.
+        .map(|i| unsafe { *pages.add(i) })
+        .collect();
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for number in &numbers {
+        state.pages.remove(number);
+    }
+    state
+        .views
+        .retain(|_, number| !numbers.contains(number));
     1
 }
 
@@ -724,6 +1049,38 @@ fn set_lazy_commit_threshold_for_test(bytes: usize) -> LazyCommitThresholdGuard 
     LazyCommitThresholdGuard
 }
 
+/// Records (or clears, with null `pages`) the physical views mapped by
+/// [`XMemMapPhysicalPages`] at `address`.
+fn track_mapping(address: usize, n: usize, pages: *const usize) {
+    let mut state = physical_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for i in 0..n {
+        detach_view_locked(&mut state, address + i * PAGE);
+    }
+    if pages.is_null() || n == 0 {
+        return;
+    }
+    // SAFETY: the caller verified `pages` is non-null and the title passes `n` page numbers.
+    let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    for (i, &page_number) in numbers.iter().enumerate() {
+        if page_number == 0 {
+            continue;
+        }
+        if state.pages.contains_key(&page_number) {
+            attach_view_locked(&mut state, address + i * PAGE, page_number);
+        } else {
+            static UNKNOWN_LOGS: AtomicU64 = AtomicU64::new(0);
+            if UNKNOWN_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                logging::debug(format_args!(
+                    "stage=xmem_map_unknown_page page=0x{page_number:x} addr=0x{:x}",
+                    address + i * PAGE
+                ));
+            }
+        }
+    }
+}
+
 /// Maps physical pages at `address`. Large ranges (>= 1 GiB) are reserved
 /// immediately and each page is committed read-write on demand through the VEH
 /// or an explicit GPU resource commit, so the ~6.2 GiB title block does not
@@ -734,6 +1091,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    crate::api_stats::bump(&crate::api_stats::XMEM_MAP);
     log_physical("XMemMapPhysicalPages", n, address as usize, &PHYS_MAP_LOG);
     if address.is_null() {
         return null_mut();
@@ -749,6 +1107,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     };
     let committed = queried != 0 && (info.State & MEM_COMMIT) != 0;
     if committed || pages.is_null() || is_lazy_commit_range(address as usize) {
+        track_mapping(address as usize, n, pages);
         return address;
     }
     let Some(bytes) = n.max(1).checked_mul(PAGE) else {
@@ -771,6 +1130,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         );
         if !replaced.is_null() {
             let _ = register_allocation(replaced as usize, bytes, false);
+            track_mapping(address as usize, n, pages);
             return address;
         }
         // SAFETY: `requested` is a previously reserved range supplied by the
@@ -778,6 +1138,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         let at = unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT, PAGE_READWRITE) };
         if !at.is_null() {
             let _ = register_allocation(at as usize, bytes, false);
+            track_mapping(address as usize, n, pages);
             return address;
         }
         // SAFETY: fallback reserves and commits the fixed range if it is free.
@@ -785,6 +1146,7 @@ pub extern "system" fn XMemMapPhysicalPages(
             unsafe { VirtualAlloc(requested, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         if !at.is_null() {
             let _ = register_allocation(at as usize, bytes, false);
+            track_mapping(address as usize, n, pages);
             return address;
         }
         return null_mut();
@@ -864,6 +1226,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         return null_mut();
     }
     let _ = register_allocation(reserved_base, bytes, false);
+    track_mapping(address as usize, n, pages);
     address
 }
 
@@ -876,12 +1239,20 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    crate::api_stats::bump(&crate::api_stats::XMEM_SCATTER);
     log_physical(
         "XMemMapPhysicalPagesScatter",
         n,
         addresses as usize,
         &PHYS_SCATTER_LOG,
     );
+    let scatter_ordinal = PHYS_SCATTER_DEBUG.fetch_add(1, Ordering::Relaxed);
+    if scatter_ordinal < 16 {
+        logging::debug(format_args!(
+            "stage=xmem_physical_scatter ord={scatter_ordinal} n={n} addresses=0x{:x} pages=0x{:x}",
+            addresses as usize, pages as usize
+        ));
+    }
     if addresses.is_null() || n == 0 {
         return 0;
     }
@@ -945,6 +1316,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
         i += run;
     }
+    let calls = PHYS_SCATTER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let pages_total = PHYS_SCATTER_PAGES.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+    if calls == 1 || calls.is_multiple_of(256) {
+        logging::info(format_args!(
+            "stage=xmem_scatter_summary calls={calls} pages={pages_total} last_n={n}"
+        ));
+    }
     1
 }
 
@@ -972,8 +1350,17 @@ fn current_process() -> HANDLE {
     unsafe { GetCurrentProcess() }
 }
 
+const GIB: usize = 1 << 30;
+const MIB: usize = 1 << 20;
+/// Series X memory profile (`refs/vodka` `larp-gpu::console::Console::SeriesX`):
+/// 10 GiB of GPU-optimal memory and 3.5 GiB of standard memory.
+const SERIES_X_GPU_OPTIMAL: usize = 10 * GIB;
+const SERIES_X_STANDARD: usize = 7 * GIB / 2;
+static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+static WORKING_SET_LOGS: AtomicU64 = AtomicU64::new(0);
+
 /// Fills the title's budget and the process's commit usage.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
@@ -983,21 +1370,70 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: queries our own process pseudo-handle into a correctly sized structure owned by this frame.
     unsafe { K32GetProcessMemoryInfo(current_process(), &mut counters, counters.cb) };
-    let limit_bytes = (DEFAULT_UMA_LIMIT_MIB as usize).saturating_mul(1024 * 1024);
+    let transferred = TRANSFERRED.load(Ordering::Relaxed);
+    let gpu_optimal = SERIES_X_GPU_OPTIMAL;
+    let standard = SERIES_X_STANDARD;
     let stats = WorkingSet {
-        title_limit: limit_bytes,
+        title_limit: gpu_optimal
+            .saturating_add(standard)
+            .saturating_sub(transferred),
         title_used: counters.PagefileUsage,
-        gpu_optimal_limit: limit_bytes,
+        gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
+    let asked = WORKING_SET_LOGS.fetch_add(1, Ordering::Relaxed);
+    if asked < 8 || asked.is_multiple_of(1024) {
+        logging::debug(format_args!(
+            "stage=xmem_working_set which=0x{which:x} limit_mb={} used_mb={} gpu_optimal_limit_mb={} transferred_mb={}",
+            stats.title_limit >> 20,
+            stats.title_used >> 20,
+            stats.gpu_optimal_limit >> 20,
+            transferred >> 20
+        ));
+    }
     // SAFETY: `out` is checked non-null and the title provides room for the whole WorkingSet.
     unsafe { out.write(stats) };
     1
 }
 
-/// Memory transfers are not supported; zero-sized transfers succeed.
-pub extern "system" fn XMemTransferMemory(_kind: u32, size: usize) -> BOOL {
-    i32::from(size == 0)
+/// Hands title memory (standard, in 2 MiB pages) to the system; other
+/// transfers involve tools memory, which a retail console has none of.
+pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
+    const TITLE_TO_SYSTEM: u32 = 0;
+    if size == 0 {
+        return 1;
+    }
+    let Some(size) = size.checked_next_multiple_of(2 * MIB) else {
+        return 0;
+    };
+    let mut moved = false;
+    if kind == TITLE_TO_SYSTEM {
+        let mut current = TRANSFERRED.load(Ordering::Relaxed);
+        while let Some(next) = current
+            .checked_add(size)
+            .filter(|&t| t <= SERIES_X_STANDARD)
+        {
+            match TRANSFERRED.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    moved = true;
+                    break;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+    if moved {
+        logging::debug(format_args!(
+            "stage=xmem_transfer kind={kind} bytes={size} transferred_mb={}",
+            TRANSFERRED.load(Ordering::Relaxed) >> 20
+        ));
+    }
+    moved.into()
 }
 
 macro_rules! export {
@@ -1193,7 +1629,7 @@ mod tests {
     fn physical_pages_and_working_set_stubs_are_safe() {
         assert_eq!(XMemIsToolsMemAvailable(), 0);
         assert_eq!(XMemTransferMemory(0, 0), 1);
-        assert_eq!(XMemTransferMemory(0, 4096), 0);
+        assert_eq!(XMemTransferMemory(1, 2 * MIB), 0);
 
         let mut count = 2usize;
         let mut pages = [0usize; 2];
@@ -1215,8 +1651,9 @@ mod tests {
         assert_eq!(XMemGetWorkingSetStatistics(0, &mut ws), 1);
         assert_eq!(
             ws.title_limit,
-            (DEFAULT_UMA_LIMIT_MIB as usize) * 1024 * 1024
+            SERIES_X_GPU_OPTIMAL + SERIES_X_STANDARD - TRANSFERRED.load(Ordering::Relaxed)
         );
+        assert_eq!(ws.gpu_optimal_limit, SERIES_X_GPU_OPTIMAL);
         assert!(ws.title_used > 0);
         assert_eq!(XMemGetWorkingSetStatistics(0, std::ptr::null_mut()), 0);
 
@@ -1401,5 +1838,109 @@ mod tests {
         assert_eq!(state.State & MEM_COMMIT, 0);
         XMemFree(ptr, 0);
         assert!(!is_tracked(ptr));
+    }
+
+    #[test]
+    fn physical_page_destination_writes_reach_views_and_backing() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let mut count = 3usize;
+        let mut pages = [0usize; 3];
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
+        let len = 3 * PAGE;
+        let view = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!view.is_null());
+        assert_eq!(
+            XMemMapPhysicalPages(view, 3, pages.as_ptr()),
+            view
+        );
+
+        // A write at the end of page 0 and start of page 1 reaches the view.
+        let mut data = vec![0u8; 64];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+        assert_eq!(
+            write_physical_pages(&pages[..2], PAGE - 32, &data),
+            Ok(())
+        );
+        // SAFETY: `view` is a live mapped 3-page range.
+        let mapped = unsafe {
+            std::slice::from_raw_parts(view.cast::<u8>(), len)
+        };
+        assert_eq!(&mapped[PAGE - 32..PAGE], &data[..32]);
+        assert_eq!(&mapped[PAGE..PAGE + 32], &data[32..]);
+        assert_eq!(mapped[0], 0);
+
+        // A write to the unmapped third page is kept in its backing and
+        // appears when it is mapped at a second address.
+        assert_eq!(
+            write_physical_pages(&pages[2..3], 100, b"page-backing"),
+            Ok(())
+        );
+        let alias = XMemVirtualAlloc(null_mut(), PAGE, MEM_RESERVE, 0, 0);
+        assert!(!alias.is_null());
+        assert_eq!(
+            XMemMapPhysicalPages(alias, 1, pages[2..].as_ptr()),
+            alias
+        );
+        // SAFETY: `alias` is a live mapped single-page range.
+        let alias_bytes = unsafe { std::slice::from_raw_parts(alias.cast::<u8>(), PAGE) };
+        assert_eq!(&alias_bytes[100..112], b"page-backing");
+
+        // A write through one live view reaches the other live view too.
+        assert_eq!(
+            write_physical_pages(&pages[2..3], 100, b"sync-views"),
+            Ok(())
+        );
+        // SAFETY: both ranges are live mapped pages.
+        assert_eq!(
+            &unsafe { std::slice::from_raw_parts(view.cast::<u8>(), len) }
+                [2 * PAGE + 100..2 * PAGE + 110],
+            b"sync-views"
+        );
+        // SAFETY: same live alias page.
+        assert_eq!(
+            &unsafe { std::slice::from_raw_parts(alias.cast::<u8>(), PAGE) }[100..110],
+            b"sync-views"
+        );
+
+        XMemFree(view, 0);
+        XMemFree(alias, 0);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        // Freed pages are unknown to DStorage page destinations.
+        assert_eq!(
+            write_physical_pages(&pages[..1], 0, b"x"),
+            Err(PhysicalWriteError::UnknownPage(pages[0]))
+        );
+    }
+
+    #[test]
+    fn physical_page_write_rejects_bad_ranges() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let mut count = 1usize;
+        let mut page = [0usize; 1];
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, page.as_mut_ptr()),
+            1
+        );
+        assert_eq!(
+            write_physical_pages(&page, PAGE - 4, &[0u8; 8]),
+            Err(PhysicalWriteError::RangeTooSmall)
+        );
+        assert_eq!(
+            write_physical_pages(&page, 0, &[0u8; PAGE + 1]),
+            Err(PhysicalWriteError::RangeTooSmall)
+        );
+        assert_eq!(
+            write_physical_pages(&[0], 0, &[1u8]),
+            Err(PhysicalWriteError::UnknownPage(0))
+        );
+        assert_eq!(write_physical_pages(&page, 0, &[]), Ok(()));
+        // SAFETY: `page` is a live mapped single-page range.
+        assert_eq!(XMemMapPhysicalPages(null_mut(), 1, page.as_ptr()), null_mut());
+        XMemFreePhysicalPages(1, page.as_ptr());
     }
 }
