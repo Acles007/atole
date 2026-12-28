@@ -46,10 +46,12 @@ try {
 
     if ($Mode -eq "bench") {
         $env:ATOLE_CAPTURE = "0"
+        $env:MESH_HYBRID_CAPTURE = "0"
     } elseif ($Mode -eq "visual") {
         $env:ATOLE_CAPTURE = "1"
     } else {
         $env:ATOLE_CAPTURE = "0"
+        $env:MESH_HYBRID_CAPTURE = "0"
     }
 
     Write-Host "[atole] 2/2 Ejecutando atole-cli (Mode=$Mode, ATOLE_CAPTURE=$env:ATOLE_CAPTURE)..." -ForegroundColor Cyan

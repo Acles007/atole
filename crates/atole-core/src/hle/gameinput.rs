@@ -1153,7 +1153,13 @@ fn poll_loop(hub: &'static Hub) {
     let mut script = ScriptRunner::from_env();
     #[cfg(windows)]
     let mut kbd = host_input::KbdMouseState::new();
+    #[cfg(windows)]
+    let script_exclusive = script.is_active()
+        && std::env::var_os("ATOLE_INPUT_SCRIPT_EXCLUSIVE")
+            .is_some_and(|v| v != "0" && !v.is_empty());
+    #[cfg(windows)]
     let mut prev_pad_buttons = 0u32;
+    #[cfg(windows)]
     let mut prev_kbd_buttons = 0u32;
 
     loop {
@@ -1163,10 +1169,9 @@ fn poll_loop(hub: &'static Hub) {
         #[cfg(not(windows))]
         let keys: Vec<KeyState> = Vec::new();
         #[cfg(windows)]
-        let keys: Vec<KeyState>;
-
-        #[cfg(windows)]
-        {
+        let keys: Vec<KeyState> = if script_exclusive {
+            Vec::new()
+        } else {
             if let Some(xp) = host_input::poll_xinput() {
                 let new_btns = xp.buttons & !prev_pad_buttons;
                 if new_btns != 0 {
@@ -1184,8 +1189,8 @@ fn poll_loop(hub: &'static Hub) {
             }
             prev_kbd_buttons = km_pad.buttons;
             merged_pad.merge(km_pad);
-            keys = km_keys;
-        }
+            km_keys
+        };
 
         if script.is_active() {
             if let Some(sp) = script.advance(now, frame) {

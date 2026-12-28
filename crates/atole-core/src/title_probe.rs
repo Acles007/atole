@@ -4,9 +4,10 @@
 //! write-back). Enabled only when `ATOLE_TRACE_TITLE=1`; otherwise nothing is
 //! patched.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -55,6 +56,73 @@ fn alloc_code(code: &[u8]) -> Option<usize> {
         return None;
     }
     finish_code(page as usize, code)
+}
+
+/// Temporary diagnostic: logs `ReleaseSemaphore` calls made by the title so
+/// the loading-screen semaphore waiter can be traced. Full trace mode only.
+static ORIG_RELEASE_SEM: AtomicUsize = AtomicUsize::new(0);
+type ReleaseSemaphoreFn = unsafe extern "system" fn(*mut c_void, i32, *mut i32) -> i32;
+
+extern "system" fn release_semaphore_hook(
+    handle: *mut c_void,
+    release_count: i32,
+    previous_count: *mut i32,
+) -> i32 {
+    let base = MAIN_BASE.load(Ordering::Acquire);
+    let cf8 = if base != 0 {
+        // SAFETY: offset lies inside the mapped title image.
+        unsafe { *(base.wrapping_add(0xA21_0CF8) as *const u64) }
+    } else {
+        0
+    };
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let count = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if handle as usize == cf8 as usize || count < 24 {
+        logging::info(format_args!(
+            "stage=title_sync release_sem handle=0x{:x} count={release_count} prev_out={} cf8=0x{cf8:x}",
+            handle as usize,
+            if previous_count.is_null() {
+                "null".to_owned()
+            } else {
+                format!("{}", previous_count as usize)
+            }
+        ));
+    }
+    let original = ORIG_RELEASE_SEM.load(Ordering::Acquire);
+    if original == 0 {
+        return 0;
+    }
+    // SAFETY: `original` is the IAT-resolved ReleaseSemaphore pointer.
+    let f: ReleaseSemaphoreFn = unsafe { std::mem::transmute(original) };
+    unsafe { f(handle, release_count, previous_count) }
+}
+
+fn install_release_semaphore_probe(base: usize) -> bool {
+    const IAT_RVA: usize = 0x679_3B08;
+    let slot = base.wrapping_add(IAT_RVA) as *mut usize;
+    // SAFETY: the IAT slot lies inside the mapped title image.
+    let original = unsafe { slot.read() };
+    if original == 0 || ORIG_RELEASE_SEM.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    ORIG_RELEASE_SEM.store(original, Ordering::Release);
+    // SAFETY: toggles page protection for the single IAT pointer word.
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(
+            slot.cast(),
+            std::mem::size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            return false;
+        }
+        slot.write(release_semaphore_hook as *const () as usize);
+        let mut ignored = 0u32;
+        VirtualProtect(slot.cast(), std::mem::size_of::<usize>(), old, &mut ignored);
+    }
+    true
 }
 
 fn alloc_code_near(target: usize, code: &[u8]) -> Option<usize> {
@@ -200,8 +268,10 @@ pub(crate) fn log_pager_state(frame: u64) {
         let read_u64 = |rva: usize| -> u64 { *(base.wrapping_add(rva) as *const u64) };
         let read_u32 = |rva: usize| -> u32 { *(base.wrapping_add(rva) as *const u32) };
         let read_u8 = |rva: usize| -> u8 { *(base.wrapping_add(rva) as *const u8) };
+        let (ts_live, ts_retired, ts_pending, ts_live_n, ts_retired_n, ts_pending_n) =
+            crate::d3d12_host::title_shadow_budget_snapshot();
         logging::info(format_args!(
-            "stage=title_pager frame={frame} used={} budget={} starved={} window_a=0x{:x} window_size=0x{:x} window_b=0x{:x} state={} step={} done_flag={} pending_a=0x{:x} pending_b=0x{:x} h_ce0=0x{:x} h_ce8=0x{:x} h_cf0=0x{:x} h_cf8=0x{:x} h_d00=0x{:x} h_d08=0x{:x} d18=0x{:x}",
+            "stage=title_pager frame={frame} used={} budget={} starved={} window_a=0x{:x} window_size=0x{:x} window_b=0x{:x} state={} step={} done_flag={} pending_a=0x{:x} pending_b=0x{:x} h_ce0=0x{:x} h_ce8=0x{:x} h_cf0=0x{:x} h_cf8=0x{:x} h_d00=0x{:x} h_d08=0x{:x} d18=0x{:x} tick_flag={} mgr={} loadcam_en={} loadcam_a=0x{:x} loadcam_b=0x{:x} shadow_live={} shadow_retired={} shadow_pending={} shadow_n={}/{}/{}",
             read_u64(0x98D_26D8),
             read_u64(0x9C3_E060),
             read_u32(0x98D_26D0),
@@ -220,6 +290,17 @@ pub(crate) fn log_pager_state(frame: u64) {
             read_u64(0xA21_0D00),
             read_u64(0xA21_0D08),
             read_u64(0xA21_0D18),
+            read_u8(0x745_3DB8),
+            read_u64(0xA21_0CC0),
+            read_u8(0x745_3CC0),
+            read_u64(0x713_4AB0),
+            read_u64(0x713_4AB8),
+            ts_live,
+            ts_retired,
+            ts_pending,
+            ts_live_n,
+            ts_retired_n,
+            ts_pending_n,
         ));
     }
 }
@@ -361,7 +442,114 @@ extern "system" fn pager_init_handler(window_size: usize, pool_size: usize) -> u
     call_trampoline(&PAGER_INIT_TRAMP, window_size, pool_size, 0, 0)
 }
 
+static ALLOC_RANGE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+fn alloc_range_ring() -> &'static Mutex<VecDeque<(usize, usize)>> {
+    static RING: OnceLock<Mutex<VecDeque<(usize, usize)>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
+}
+
+extern "system" fn alloc_range_handler(obj: usize, tag: usize, _: usize, _: usize) -> usize {
+    {
+        let mut ring = alloc_range_ring()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= 64 {
+            ring.pop_front();
+        }
+        ring.push_back((obj, tag));
+    }
+    call_trampoline(&ALLOC_RANGE_TRAMP, obj, tag, 0, 0)
+}
+
+pub(crate) fn alloc_range_ring_text() -> String {
+    let ring = alloc_range_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ring.iter()
+        .map(|&(obj, tag)| format!("obj=0x{obj:x}/tag=0x{tag:x}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(crate) fn last_alloc_range_object() -> usize {
+    alloc_range_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .back()
+        .map_or(0, |&(obj, _)| obj)
+}
+
 static MAIN_BASE: AtomicUsize = AtomicUsize::new(0);
+
+// --- loading tick wrapper (0x220a0b0) --------------------------------------
+
+static TICK_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+extern "system" fn loading_tick_handler(a: usize, b: usize, c: usize, d: usize) -> usize {
+    let count = TICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 8 || count.is_multiple_of(128) {
+        logging::info(format_args!(
+            "stage=title_probe name=loading_tick count={count} a=0x{a:x} b=0x{b:x} c=0x{c:x} d=0x{d:x}"
+        ));
+    }
+    call_trampoline(&TICK_TRAMP, a, b, c, d)
+}
+
+// --- loading-screen event handlers (0x2206150 / 0x2205fd0) -----------------
+
+static LOAD_EVENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static LOAD_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+extern "system" fn load_event_handler(event: usize) -> usize {
+    let count = LOAD_EVENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 8 || count.is_multiple_of(512) {
+        let (vt, obj, code) = if event != 0 {
+            // SAFETY: the title passes its live event object; the first
+            // three words are its vtable, payload object and code.
+            unsafe {
+                (
+                    *(event as *const usize),
+                    *((event + 8) as *const usize),
+                    *((event + 0x0c) as *const u32),
+                )
+            }
+        } else {
+            (0, 0, 0)
+        };
+        logging::info(format_args!(
+            "stage=title_probe name=load_event count={count} event=0x{event:x} vt=0x{vt:x} obj=0x{obj:x} code={code}"
+        ));
+    }
+    call_trampoline(&LOAD_EVENT_TRAMP, event, 0, 0, 0)
+}
+
+static UI_EVENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static UI_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+extern "system" fn ui_event_handler(event: usize) -> usize {
+    let count = UI_EVENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 8 || count.is_multiple_of(512) {
+        let (vt, obj, code) = if event != 0 {
+            // SAFETY: the title passes its live event object; the first
+            // three words are its vtable, payload object and code.
+            unsafe {
+                (
+                    *(event as *const usize),
+                    *((event + 8) as *const usize),
+                    *((event + 0x0c) as *const u32),
+                )
+            }
+        } else {
+            (0, 0, 0)
+        };
+        logging::info(format_args!(
+            "stage=title_probe name=ui_event count={count} event=0x{event:x} vt=0x{vt:x} obj=0x{obj:x} code={code}"
+        ));
+    }
+    call_trampoline(&UI_EVENT_TRAMP, event, 0, 0, 0)
+}
 
 /// Logs app state-machine transitions as observed through the state global
 /// (`0x98F828C`), polled once per present. The setter is a single RIP-relative
@@ -451,10 +639,25 @@ extern "system" fn step_widget_handler(step: usize) -> usize {
 /// threads run.
 pub fn install(base: usize) {
     let mode = mode();
-    if mode == ProbeMode::Off || base == 0 {
+    let alloc_range_trace = std::env::var_os("ATOLE_TRACE_ALLOC_RANGE")
+        .is_some_and(|v| v != "0" && !v.is_empty());
+    if (mode == ProbeMode::Off && !alloc_range_trace) || base == 0 {
         return;
     }
     MAIN_BASE.store(base, Ordering::Release);
+    if alloc_range_trace {
+        let _ = install_detour(
+            "alloc_range_window",
+            base,
+            0x4FD_26E0,
+            &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            alloc_range_handler as *const () as usize,
+            &ALLOC_RANGE_TRAMP,
+        );
+    }
+    if mode == ProbeMode::Off {
+        return;
+    }
     let _ = install_detour(
         "loading_step_check",
         base,
@@ -490,6 +693,35 @@ pub fn install(base: usize) {
     if mode != ProbeMode::Full {
         return;
     }
+    if install_release_semaphore_probe(base) {
+        logging::info(format_args!("stage=title_probe_installed name=release_semaphore_iat"));
+    } else {
+        logging::warn(format_args!("stage=title_probe_skipped name=release_semaphore_iat"));
+    }
+    let _ = install_detour(
+        "loading_tick",
+        base,
+        0x220_A0B0,
+        &[0x56, 0x48, 0x83, 0xEC, 0x30],
+        loading_tick_handler as *const () as usize,
+        &TICK_TRAMP,
+    );
+    let _ = install_detour(
+        "load_event",
+        base,
+        0x220_6150,
+        &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+        load_event_handler as *const () as usize,
+        &LOAD_EVENT_TRAMP,
+    );
+    let _ = install_detour(
+        "ui_event",
+        base,
+        0x220_5FD0,
+        &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38],
+        ui_event_handler as *const () as usize,
+        &UI_EVENT_TRAMP,
+    );
     let _ = install_detour(
         "loading_step_begin",
         base,

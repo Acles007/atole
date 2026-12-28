@@ -831,11 +831,13 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
         rip,
     } = regs;
     let mut stderr = std::io::stderr();
+    let mut removing_device_debug = false;
     if code == 0x4001_0006 && record.NumberParameters >= 2 {
         let flag = record.ExceptionInformation[0];
         let ptr = record.ExceptionInformation[1] as *const u8;
         let ansi_text = read_debug_string(ptr, false);
         let utf16_text = read_debug_string(ptr, true);
+        removing_device_debug = ansi_text.contains("Removing Device");
         let _ = writeln!(
             stderr,
             "stage=debug_string flag={flag} ansi=\"{}\" utf16=\"{}\"",
@@ -894,7 +896,7 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
             matches!(code, 0xC000_0005 | 0xE06D_7363 | 0x8000_0003),
         );
     }
-    if matches!(code, 0xC000_0005 | 0xE06D_7363 | 0x8000_0003)
+    if (matches!(code, 0xC000_0005 | 0xE06D_7363 | 0x8000_0003) || removing_device_debug)
         && !pointers.context_record.is_null()
     {
         log_exception_unwind(pointers.context_record, base);
@@ -956,6 +958,151 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
                     });
                 }
                 let _ = writeln!(stderr, "stage=av_mem {label}=0x{ptr:x} [{}]", parts.join(" "));
+            }
+        }
+        if rva == 0x4fd_2919 && base != 0 {
+            let _ = writeln!(
+                stderr,
+                "stage=av_xmem_hooks {}",
+                crate::hle::xmem::recent_hook_calls_text()
+            );
+            let _ = writeln!(
+                stderr,
+                "stage=av_alloc_range_ring {}",
+                crate::title_probe::alloc_range_ring_text()
+            );
+            let obj = crate::title_probe::last_alloc_range_object();
+            if obj != 0 && readable(obj, 8) {
+                let mut parts = Vec::new();
+                for i in 0..16usize {
+                    let addr = obj.wrapping_add(i * 8);
+                    if !readable(addr, 8) {
+                        break;
+                    }
+                    // SAFETY: readable confirmed 8 bytes at addr.
+                    let value = unsafe { (addr as *const u64).read_unaligned() };
+                    parts.push(format!("{value:x}"));
+                }
+                let _ = writeln!(
+                    stderr,
+                    "stage=av_alloc_obj obj=0x{obj:x} [{}]",
+                    parts.join(" ")
+                );
+                let w0 = unsafe { (obj as *const u32).read_unaligned() } as usize;
+                let w6 = if readable(obj + 6, 2) {
+                    (unsafe { ((obj + 6) as *const u16).read_unaligned() }) as usize
+                } else {
+                    0
+                };
+                for (label, addr) in [
+                    ("alloc_table1", base.wrapping_add(0x9c3_e1d0 + (w0 & 0xfff) * 0x38)),
+                ] {
+                    let mut vals = Vec::new();
+                    for i in 0..8usize {
+                        let at = addr.wrapping_add(i * 8);
+                        if !readable(at, 8) {
+                            break;
+                        }
+                        // SAFETY: readable confirmed 8 bytes at at.
+                        vals.push(format!("{:x}", unsafe { (at as *const u64).read_unaligned() }));
+                    }
+                    let _ = writeln!(
+                        stderr,
+                        "stage=av_alloc_table {label} idx=0x{:x} addr=0x{addr:x} [{}]",
+                        w0 & 0xfff,
+                        vals.join(" ")
+                    );
+                }
+                let t2_base = base.wrapping_add(0x9c3_e108);
+                let t2_ptr = if readable(t2_base, 8) {
+                    unsafe { (t2_base as *const u64).read_unaligned() as usize }
+                } else {
+                    0
+                };
+                if readable(t2_ptr, 8) {
+                    let elem = t2_ptr.wrapping_add(w6 * 16);
+                    if readable(elem, 16) {
+                        let packed = unsafe { (elem as *const u64).read_unaligned() };
+                        let obj = packed as usize;
+                        let _ = writeln!(
+                            stderr,
+                            "stage=av_alloc_table2 ptr=0x{t2_ptr:x} elem=0x{elem:x} packed=0x{packed:x} obj=0x{obj:x}"
+                        );
+                        if readable(obj, 8) {
+                            let mut vals = Vec::new();
+                            for i in 0..12usize {
+                                let at = obj.wrapping_add(i * 8);
+                                if !readable(at, 8) {
+                                    break;
+                                }
+                                // SAFETY: readable confirmed 8 bytes at at.
+                                vals.push(format!("{:x}", unsafe {
+                                    (at as *const u64).read_unaligned()
+                                }));
+                            }
+                            let _ = writeln!(
+                                stderr,
+                                "stage=av_alloc_table2_obj obj=0x{obj:x} [{}]",
+                                vals.join(" ")
+                            );
+                            let memory_va = if readable(obj + 0x18, 8) {
+                                unsafe { ((obj + 0x18) as *const u64).read_unaligned() }
+                            } else {
+                                0
+                            };
+                            let resource = if readable(obj + 0x20, 8) {
+                                unsafe { ((obj + 0x20) as *const u64).read_unaligned() as usize }
+                            } else {
+                                0
+                            };
+                            let _ = writeln!(
+                                stderr,
+                                "stage=av_alloc_resource obj=0x{obj:x} memory=0x{memory_va:x} res=0x{resource:x} wrapper={}",
+                                crate::d3d12_host::describe_resource_wrapper(resource)
+                            );
+                            if readable(resource, 8) {
+                                let vtable = unsafe { (resource as *const u64).read_unaligned() as usize };
+                                let mut vals = Vec::new();
+                                for i in 0..4usize {
+                                    let at = resource.wrapping_add(i * 8);
+                                    if !readable(at, 8) {
+                                        break;
+                                    }
+                                    vals.push(format!("{:x}", unsafe {
+                                        (at as *const u64).read_unaligned()
+                                    }));
+                                }
+                                let slot11 = if readable(vtable + 11 * 8, 8) {
+                                    unsafe { ((vtable + 11 * 8) as *const u64).read_unaligned() }
+                                } else {
+                                    0
+                                };
+                                let _ = writeln!(
+                                    stderr,
+                                    "stage=av_alloc_resource_mem res=0x{resource:x} vtable=0x{vtable:x} slot11=0x{slot11:x} words=[{}]",
+                                    vals.join(" ")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for (label, offset) in [
+                ("alloc_hooks_0", 0x9e1_dac0usize),
+                ("alloc_hooks_8", 0x9e1_dac8usize),
+                ("alloc_hooks_10", 0x9e1_dad0usize),
+                ("page_table_ptr", 0x71b_fb08usize),
+                ("page_data_ptr", 0x71b_fab0usize),
+            ] {
+                let addr = base.wrapping_add(offset);
+                if readable(addr, 8) {
+                    // SAFETY: readable confirmed 8 bytes at addr.
+                    let value = unsafe { (addr as *const u64).read_unaligned() };
+                    let _ = writeln!(
+                        stderr,
+                        "stage=av_global {label}=0x{value:x} addr=0x{addr:x}"
+                    );
+                }
             }
         }
         dump_other_threads_on_av(&mut stderr, base);

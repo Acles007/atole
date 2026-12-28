@@ -18,10 +18,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-# Pinned to mesh-hybrid-rs v0.10.12 (`5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0`).
+# Pinned to mesh-hybrid-rs v0.10.16 (`016c662`).
 # Use `.cargo/config.toml` (see `.cargo/config.toml.example`) to override this
 # with a local `mesh-hybrid-rs` checkout without copying its sources.
-mh-abi = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
-mh-d3d12-raw = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
-mh-dxil = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
-mh-emu = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.12" }
+mh-abi = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.16" }
+mh-d3d12-raw = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.16" }
+mh-dxil = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.16" }
+mh-emu = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.10.16" }

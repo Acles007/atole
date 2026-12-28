@@ -22,6 +22,8 @@ struct CliArgs {
     warm_cache: bool,
     timeout_secs: u64,
     dump_frame_on_present: Option<String>,
+    capture_log: Option<PathBuf>,
+    shader_dirs: Vec<PathBuf>,
 }
 
 const VALID_RES: &[&str] = &["540p", "720p", "1080p", "native"];
@@ -82,7 +84,15 @@ fn apply_preset(preset: &str, res_override: Option<&str>, fps_override: Option<u
         ("ATOLE_FSR", "0".to_owned()),
         ("ATOLE_FRAME_GENERATION", "0".to_owned()),
         ("ATOLE_FPS_CAP", fps.to_string()),
+        // mesh-hybrid-rs v0.10.16 production defaults (Vega 8 / Tier-0).
+        ("ATOLE_MH_SCRATCH_MB", "96".to_owned()),
         ("MESH_HYBRID_SCRATCH_MB", "96".to_owned()),
+        ("MESH_HYBRID_TOPO_CACHE", "auto".to_owned()),
+        ("MESH_HYBRID_BARRIER_FUSION", "on".to_owned()),
+        ("MESH_HYBRID_MAX_INFLIGHT", "12".to_owned()),
+        ("MESH_HYBRID_CAPTURE", "0".to_owned()),
+        // Scored/timed runs are strictly capture-off unless explicitly set.
+        ("ATOLE_CAPTURE", "0".to_owned()),
     ];
     let mut applied = Vec::new();
     for (key, value) in defaults {
@@ -120,6 +130,8 @@ fn parse_args_from(iter: impl IntoIterator<Item = OsString>) -> Result<CliArgs, 
     let mut warm_cache = false;
     let mut timeout_secs = 20u64;
     let mut dump_frame_on_present = None;
+    let mut capture_log = None;
+    let mut shader_dirs = Vec::new();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
         if text == "warm-cache" || text == "--warm-cache" {
@@ -163,6 +175,32 @@ fn parse_args_from(iter: impl IntoIterator<Item = OsString>) -> Result<CliArgs, 
                 return Err("--cache-dir= requires a path".to_owned());
             }
             cache_dir = Some(PathBuf::from(value));
+        } else if text == "--capture-log" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--capture-log requires a path".to_owned())?;
+            if value.is_empty() {
+                return Err("--capture-log requires a path".to_owned());
+            }
+            capture_log = Some(PathBuf::from(value));
+        } else if let Some(value) = text.strip_prefix("--capture-log=") {
+            if value.is_empty() {
+                return Err("--capture-log= requires a path".to_owned());
+            }
+            capture_log = Some(PathBuf::from(value));
+        } else if text == "--shader-dir" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--shader-dir requires a path".to_owned())?;
+            if value.is_empty() {
+                return Err("--shader-dir requires a path".to_owned());
+            }
+            shader_dirs.push(PathBuf::from(value));
+        } else if let Some(value) = text.strip_prefix("--shader-dir=") {
+            if value.is_empty() {
+                return Err("--shader-dir= requires a path".to_owned());
+            }
+            shader_dirs.push(PathBuf::from(value));
         } else if text == "--dump-frame-on-present" {
             let value = args
                 .next()
@@ -192,13 +230,18 @@ fn parse_args_from(iter: impl IntoIterator<Item = OsString>) -> Result<CliArgs, 
                 "Usage: atole-cli [--smoke] [--preset vega8-playable] [--res <540p|720p|1080p|native>] [--fps-cap <N>] [--game-dir <PATH>] [--dump-frame-on-present <N>]"
             );
             println!("       atole-cli --boot-probe [--timeout-secs <SECS>] [--preset vega8-playable] [--game-dir <PATH>] [--dump-frame-on-present <N>]");
-            println!("       atole-cli warm-cache [--cache-dir <PATH>] [--preset vega8-playable]");
+            println!("       atole-cli warm-cache [--cache-dir <PATH>] [--preset vega8-playable] [--capture-log <DIR>] [--shader-dir <DIR>]");
             println!("       atole-cli --validate-dxil");
             println!("  ATOLE_GAME_DIR may be used instead of --game-dir.");
             println!("  --preset vega8-playable  configures Vega 8 Tier-0/No-DXR playable defaults.");
             println!("  --fps-cap <N>            flat frame pacing cap (0 = uncapped, 30 default in preset).");
             println!("  --res <MODE>             internal resolution hint (540p, 720p, 1080p, native).");
-            println!("  warm-cache               validates v11_cg12 DXIL bundles and atole_shaders.bin.");
+            println!(
+                "  warm-cache               validates {} DXIL bundles and atole_shaders.bin.",
+                atole_core::mesh::DXIL_CODEGEN_REV
+            );
+            println!("  --capture-log <DIR>      offline prewarm captured shaders via mh-emu (no d3d12.dll).");
+            println!("  --shader-dir <DIR>       extra shader sidecar directory for --capture-log.");
             println!("  --boot-probe             runs a bounded, logged, local smoke boot (logs/ only).");
             println!("  --validate-dxil          compiles synthetic HLSL and validates PSOs with D3D12.");
             println!("  --dump-frame-on-present <N>  diagnostic: comma-separated 1-based present");
@@ -222,6 +265,8 @@ fn parse_args_from(iter: impl IntoIterator<Item = OsString>) -> Result<CliArgs, 
         warm_cache,
         timeout_secs,
         dump_frame_on_present,
+        capture_log,
+        shader_dirs,
     })
 }
 
@@ -259,7 +304,11 @@ fn run() -> Result<(), String> {
     let _sdk_exports = (&agility::D3D12SDKVersion, &agility::D3D12SDKPath);
 
     if args.warm_cache {
-        let report = atole_core::warm_cache::warm_cache(args.cache_dir.as_deref())?;
+        let report = atole_core::warm_cache::warm_cache_with_capture(
+            args.cache_dir.as_deref(),
+            args.capture_log.as_deref(),
+            &args.shader_dirs,
+        )?;
         println!("ATOLE warm-cache: {report}");
         return Ok(());
     }
@@ -272,6 +321,17 @@ fn run() -> Result<(), String> {
     let game_dir = resolve_game_dir(args.game_dir.as_deref(), env_game_dir.as_deref());
 
     if args.boot_child {
+        // Headless probe runs: never block on a Windows Error Reporting dialog
+        // when the title faults (the VEH already logged the exception).
+        #[cfg(windows)]
+        unsafe {
+            extern "system" {
+                fn SetErrorMode(mode: u32) -> u32;
+            }
+            const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+            const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        }
         let game_dir = game_dir.ok_or_else(|| {
             "boot probe child requires --game-dir or ATOLE_GAME_DIR".to_owned()
         })?;
@@ -316,6 +376,15 @@ fn run() -> Result<(), String> {
     println!("  test_game_dir_set:           {}", bridge.game_dir.is_some());
     println!("  test_game_dir_present:       {}", bridge.game_dir.is_some());
     println!("  topology_cache_enabled:      {}", bridge.topology_cache_enabled);
+    println!(
+        "  mesh_topo_cache:             {}",
+        cfg.mesh_tuning.topo_cache.label()
+    );
+    println!("  mesh_barrier_fusion:         {}", cfg.mesh_tuning.barrier_fusion);
+    println!("  mesh_max_inflight:           {}", cfg.mesh_tuning.max_inflight);
+    println!("  mesh_scratch_mb:             {}", cfg.mesh_tuning.scratch_mb);
+    println!("  mesh_capture:                {}", cfg.mesh_tuning.capture);
+    println!("  mesh_codegen_rev:            {}", atole_core::mesh::DXIL_CODEGEN_REV);
     println!(
         "  topology_cache_budget_mib:   {}",
         bridge.topology_cache_budget_bytes >> 20
@@ -436,6 +505,22 @@ mod tests {
         assert_eq!(parsed.fps_cap, Some(30));
         assert_eq!(parsed.timeout_secs, 1_200);
         assert_eq!(parsed.cache_dir, Some(PathBuf::from("tmp-cache")));
+        assert!(parsed.capture_log.is_none());
+        assert!(parsed.shader_dirs.is_empty());
+
+        let captured = parse_args_from(
+            [
+                "warm-cache",
+                "--capture-log",
+                "logs",
+                "--shader-dir=extra-shaders",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(captured.capture_log, Some(PathBuf::from("logs")));
+        assert_eq!(captured.shader_dirs, vec![PathBuf::from("extra-shaders")]);
 
         assert!(parse_res_arg("720p").is_ok());
         assert!(parse_res_arg("4k").is_err());

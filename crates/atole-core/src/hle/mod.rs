@@ -11,6 +11,7 @@ pub mod files;
 pub mod gameinput;
 mod host;
 mod kernel;
+pub(crate) mod lifecycle;
 mod registry;
 pub mod runtime;
 mod speech;

@@ -3,9 +3,10 @@
 # `mesh-hybrid-rs` para compilar contra su desarrollo en vivo sin copiar
 # fuentes dentro de `crates/atole-mh`.
 #
-# Nota: si la version local difiere de la fijada en Cargo.lock (p.ej. v0.10.13
-# local frente a v0.10.12 fijada), Cargo ignora el patch en un `cargo build`
-# normal (avisa "patch was not used") y anade `[[patch.unused]]` a Cargo.lock.
+# Nota: si la version local difiere de la fijada en Cargo.lock (p.ej. una
+# revision local distinta de la fijada por tag en `Cargo.toml`), Cargo ignora
+# el patch en un `cargo build` normal (avisa "patch was not used") y anade
+# `[[patch.unused]]` a Cargo.lock.
 # Para activar el override: `cargo update -p mh-abi -p mh-dxil -p mh-d3d12-raw
 # -p mh-emu`. Antes de commitear, restaura el lockfile trackeado
 # (`git checkout -- Cargo.lock` o elimina esas secciones) para dejar solo el pin.

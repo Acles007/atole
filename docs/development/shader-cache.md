@@ -32,6 +32,7 @@ console shader bytes, `stage` code vertex=0/pixel=1/compute=2/mesh=3,
   `skip_shadow_mesh`, `rt_miss`, `soft_rt`, `fsr`, `frame_generation`,
   `wave64_native`;
 - translator version tag `atole-shader-v0.9.2+miss1+wave32cap1`;
+- the pinned mesh-hybrid DXIL codegen revision (`dxil_codegen_rev=v11_cg14` from `atole_mh::DXIL_CODEGEN_REV`), so changing the mesh converter revision invalidates older `atole_shaders.bin` entries automatically;
 - every `larp_shader::SWITCHES` environment value (unset vs set);
 - effective `larp_shader::emit::shader_opt()` mask;
 - host wave-32 retry capability (`host_wave32_supported`), encoded only when true so a
@@ -115,6 +116,23 @@ never stored in the cache, so existing `HSH1` entries remain valid and
 `CS_TraceShadowRays*` variants that now translate are cached on their next
 request; failures are never cached.
 
-Changing any switch, policy, replacement folder or translator version therefore
-invalidates affected keys automatically. Caches from builds before `HSH1`
-payload support fail `HSH1` magic validation and are retranslated safely.
+Changing any switch, policy, replacement folder, translator version or mesh DXIL
+codegen revision therefore invalidates affected keys automatically. Caches from
+builds before `HSH1` payload support fail `HSH1` magic validation and are
+retranslated safely.
+
+### Mesh-hybrid DXIL bundles (`v11_cg14`)
+
+`atole-mh` exposes `mh_abi::DXIL_CODEGEN_REV` (`v11_cg14` for the pinned
+`mesh-hybrid-rs v0.10.16`). Mesh bundles live under
+`<cache_root>/mh_cache/v11_cg14/<layout>` (or `_np` for non-packed layouts) with
+`meta_index.bin`, `pso_cache.bin` v2 and `pipeline_lib.bin` beside the revision
+directory — all outside the repository (`policy::ensure_outside_repo`). Older
+`v11_cg12`/`v11_cg13` directories are ignored and preserved untouched.
+
+`atole-cli warm-cache` validates the `v11_cg14` layout and `atole_shaders.bin`
+without a `d3d12.dll` dependency. `warm-cache --capture-log <DIR> [--shader-dir
+<DIR>]` additionally prepares captured Mesh PSOs offline through `mh-emu`'s
+public `convert_or_load_bundle` API from `<log_dir>/capture.jsonl` and
+`<log_dir>/shaders/*.(ms|ps|as).dxil`, then writes the bundles into the same
+external cache tree for a zero-retranslation warm restart.

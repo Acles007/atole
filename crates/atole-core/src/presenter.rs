@@ -809,7 +809,11 @@ unsafe fn command_list_close(list: *mut c_void) -> bool {
         return false;
     };
     // SAFETY: live graphics command list in the recording state.
-    unsafe { close(list) >= 0 }
+    let hr = unsafe { close(list) };
+    crate::d3d12_host::check_device_removed("present_list_close", || {
+        format!("list=0x{:x} hr=0x{:08x}", list as usize, hr as u32)
+    });
+    hr >= 0
 }
 
 // SAFETY: `list` is a live closed graphics command list and `allocator` a
@@ -914,6 +918,12 @@ unsafe fn queue_execute(queue: *mut c_void, list: *mut c_void) -> bool {
     let lists = [list];
     // SAFETY: live queue and one live command list pointer.
     unsafe { execute(queue, 1, lists.as_ptr()) };
+    crate::d3d12_host::check_device_removed("present_queue_execute", || {
+        format!(
+            "queue=0x{:x} list=0x{:x}",
+            queue as usize, list as usize
+        )
+    });
     true
 }
 
@@ -2354,11 +2364,13 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
             stats.avg_prep_ms
         ));
         crate::api_stats::log_summary(frame);
+        crate::mh_bridge::log_dispatch_mesh_summary(frame);
         crate::title_probe::log_pager_state(frame);
         crate::hle::dstorage::log_progress(frame);
     }
     crate::title_probe::note_state_change(frame);
     if hr < 0 {
+        crate::d3d12_host::log_device_removed_reason(hr);
         if !guard.present_failed_logged {
             guard.present_failed_logged = true;
             crate::logging::warn(format_args!(

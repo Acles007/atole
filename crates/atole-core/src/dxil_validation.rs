@@ -712,7 +712,12 @@ pub(crate) fn quiet_debug_layer(device: *mut c_void) {
 }
 
 /// Drains diagnostic text from a live debug device's `ID3D12InfoQueue`
-/// (used when `ATOLE_D3D12_DEBUG` is set to diagnose host PSO failures).
+/// (used when `ATOLE_D3D12_DEBUG` is set to diagnose host PSO failures and
+/// device removals).
+///
+/// Returns up to the last 96 CORRUPTION/ERROR messages (the invalid call that
+/// removes the device is usually an ERROR) and, when there are none, the last
+/// 32 stored messages for context.
 pub(crate) fn info_queue_messages(device: *mut c_void) -> Vec<String> {
     if device.is_null() {
         return Vec::new();
@@ -745,7 +750,11 @@ pub(crate) fn info_queue_messages(device: *mut c_void) -> Vec<String> {
     unsafe {
         let vtbl = &*(*queue.as_ptr()).vtbl;
         let count = (vtbl.get_num_stored_messages)(queue.as_ptr());
-        for index in 0..count.min(64) {
+        let tail = count.min(65_536);
+        let start = count - tail;
+        let mut errors: Vec<String> = Vec::new();
+        let mut recent: Vec<String> = Vec::new();
+        for index in start..count {
             let mut required: usize = 0;
             let _ = (vtbl.get_message)(queue.as_ptr(), index, ptr::null_mut(), &mut required);
             let bytes = required.max(size_of::<D3D12Message>());
@@ -773,12 +782,31 @@ pub(crate) fn info_queue_messages(device: *mut c_void) -> Vec<String> {
                     .trim_end_matches('\0')
                     .replace(['\r', '\n'], " ")
             };
-            out.push(format!(
+            let line = format!(
                 "severity={} id=0x{:x} message=\"{}\"",
                 message.severity,
                 message.id,
                 text.chars().take(400).collect::<String>()
-            ));
+            );
+            if message.severity <= 1 {
+                if errors.len() >= 96 {
+                    errors.remove(0);
+                }
+                errors.push(line.clone());
+            }
+            if recent.len() >= 32 {
+                recent.remove(0);
+            }
+            recent.push(line);
+        }
+        out.push(format!(
+            "stored_messages={count} scanned={tail} error_messages={}",
+            errors.len()
+        ));
+        if errors.is_empty() {
+            out.extend(recent);
+        } else {
+            out.extend(errors);
         }
         (vtbl.clear_stored_messages)(queue.as_ptr());
     }

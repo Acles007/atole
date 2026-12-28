@@ -38,6 +38,11 @@ pub mod switch;
 pub mod title_probe;
 pub mod warm_cache;
 
+/// Serializes tests that mutate process-global mesh environment variables or
+/// initialize the `mh-emu` global paths.
+#[cfg(test)]
+pub(crate) static TEST_MESH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {
     pub capture_enabled: bool,
@@ -54,6 +59,9 @@ pub struct RuntimeConfig {
     pub fsr: bool,
     /// Frame generation allowed (`ATOLE_FRAME_GENERATION`, default off).
     pub frame_generation: bool,
+    /// Typed mesh-hybrid v0.10.16 tuning (`TOPO_CACHE=auto`,
+    /// `BARRIER_FUSION=on`, `MAX_INFLIGHT=12`, `SCRATCH_MB=96`, `CAPTURE=0`).
+    pub mesh_tuning: atole_mh::tuning::MeshTuning,
 }
 
 impl Default for RuntimeConfig {
@@ -70,6 +78,7 @@ impl Default for RuntimeConfig {
             amd_glass_prepass: false,
             fsr: false,
             frame_generation: false,
+            mesh_tuning: atole_mh::tuning::MeshTuning::default(),
         }
     }
 }
@@ -219,6 +228,7 @@ impl RuntimeConfig {
         ) {
             cfg.frame_generation = is_on_word(&value);
         }
+        cfg.mesh_tuning = atole_mh::tuning::MeshTuning::from_lookup(&mut lookup);
         cfg
     }
 }
@@ -242,6 +252,28 @@ mod tests {
         assert!(!cfg.amd_glass_prepass);
         assert!(!cfg.fsr);
         assert!(!cfg.frame_generation);
+        assert_eq!(cfg.mesh_tuning, atole_mh::tuning::MeshTuning::default());
+        assert_eq!(cfg.mesh_tuning.topo_cache, atole_mh::tuning::TopoCacheMode::Auto);
+        assert!(cfg.mesh_tuning.barrier_fusion);
+        assert_eq!(cfg.mesh_tuning.max_inflight, 12);
+        assert_eq!(cfg.mesh_tuning.scratch_mb, 96);
+        assert!(!cfg.mesh_tuning.capture);
+    }
+
+    #[test]
+    fn from_lookup_parses_typed_mesh_tuning() {
+        let cfg = cfg_from(&[
+            ("MESH_HYBRID_TOPO_CACHE", "off"),
+            ("MESH_HYBRID_BARRIER_FUSION", "0"),
+            ("MESH_HYBRID_MAX_INFLIGHT", "8"),
+            ("ATOLE_MH_SCRATCH_MB", "112"),
+            ("MESH_HYBRID_CAPTURE", "1"),
+        ]);
+        assert_eq!(cfg.mesh_tuning.topo_cache, atole_mh::tuning::TopoCacheMode::Off);
+        assert!(!cfg.mesh_tuning.barrier_fusion);
+        assert_eq!(cfg.mesh_tuning.max_inflight, 8);
+        assert_eq!(cfg.mesh_tuning.scratch_mb, 112);
+        assert!(cfg.mesh_tuning.capture);
     }
 
     fn cfg_from(pairs: &[(&str, &str)]) -> RuntimeConfig {

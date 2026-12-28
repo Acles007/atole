@@ -433,6 +433,12 @@ mod tests {
     #[test]
     fn device_creation_returns_host_device_or_fails_cleanly() {
         let _guard = lock_globals();
+        let _mesh_test_guard = crate::TEST_MESH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _layout_guard = crate::console_list::TEST_NEWER_LAYOUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for iid in [std::ptr::null(), &raw const IID] {
             let mut out = 0x1234usize as *mut c_void;
             let hr = D3D12XboxCreateDevice(
@@ -469,6 +475,9 @@ mod tests {
         } else {
             assert_eq!(hr, E_FAIL);
         }
+        // Non-Device11 test IIDs select the older console layout; restore the
+        // default for the rest of the test binary.
+        crate::console_list::set_newer_layout(true);
     }
 
     #[test]

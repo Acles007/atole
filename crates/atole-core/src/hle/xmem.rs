@@ -4,11 +4,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::core::BOOL;
@@ -301,12 +301,48 @@ fn allocation_hooks() -> [usize; 2] {
     hooks
 }
 
+type RecentHookCall = (u8, usize, u64, u32);
+
+fn recent_hook_calls() -> &'static Mutex<VecDeque<RecentHookCall>> {
+    static RECENT: OnceLock<Mutex<VecDeque<RecentHookCall>>> = OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
+}
+
+fn record_hook_call(kind: u8, value: usize, attributes: u64) {
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut ring = recent_hook_calls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if ring.len() >= 64 {
+        ring.pop_front();
+    }
+    ring.push_back((kind, value, attributes, tid));
+}
+
+pub(crate) fn recent_hook_calls_text() -> String {
+    let ring = recent_hook_calls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ring.iter()
+        .map(|&(kind, value, attributes, tid)| {
+            let op = match kind {
+                1 => "alloc",
+                2 => "free",
+                _ => "other",
+            };
+            format!("{op}:0x{value:x}/0x{attributes:x}/t{tid}")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The title's general allocator: its `__XMemAllocationHooks__` routine when
 /// exported, otherwise our default host allocator. `XMemAllocDefault` never
 /// calls the title hooks.
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     let [hook, _] = allocation_hooks();
     if hook != 0 {
+        record_hook_call(1, size, attributes);
         // SAFETY: the export table stores a routine of this signature.
         let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
         // SAFETY: the title's own allocator routine receives its original
@@ -320,6 +356,7 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
 pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     let [_, hook] = allocation_hooks();
     if hook != 0 {
+        record_hook_call(2, address as usize, attributes);
         // SAFETY: the export table stores a routine of this signature.
         let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
         // SAFETY: the title's own free routine receives the original
@@ -456,10 +493,24 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let base_in = base as usize;
+    if crate::d3d12_host::trace_device_removal_enabled()
+        && (0x7_0000_0000..0xd_0000_0000).contains(&base_in)
+    {
+        static HIGH_CALLS: AtomicU64 = AtomicU64::new(0);
+        if HIGH_CALLS.fetch_add(1, Ordering::Relaxed) < 2048 {
+            logging::info(format_args!(
+                "stage=xmem_high_call base_in=0x{base_in:x} size=0x{size:x} kind=0x{kind:x} flags=0x{flags:x} protect=0x{protect:x}"
+            ));
+        }
+    }
     let requested_64k = kind & PAGES_64K == PAGES_64K;
     let requested_protect = protect & HOST_PROTECTION;
-    let placeholder_kind = kind & MEM_RESERVE_PLACEHOLDER != 0;
     let replace_placeholder = kind & MEM_REPLACE_PLACEHOLDER != 0;
+    // A reserve-only 64 KiB-page request is a placeholder on the console
+    // (VODKA `XMemVirtualAlloc`): physical pages are mapped later with
+    // `XMemMapPhysicalPages`, which replaces parts of the placeholder.
+    let placeholder_kind = kind & MEM_RESERVE_PLACEHOLDER != 0
+        || (requested_64k && kind & MEM_COMMIT == 0);
     let mut alloc_kind = kind
         & (MEM_COMMIT | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER);
     let reserve_only = alloc_kind & MEM_COMMIT == 0;
@@ -475,7 +526,7 @@ pub extern "system" fn XMemVirtualAlloc(
             p => p,
         }
     };
-    if placeholder_kind && reserve_only {
+    if placeholder_kind && !replace_placeholder && reserve_only {
         alloc_kind = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     } else if reserve_only {
         alloc_kind = MEM_RESERVE;
@@ -577,6 +628,18 @@ pub extern "system" fn XMemVirtualAlloc(
     } else {
         unsafe { VirtualAlloc(base as *const c_void, len, alloc_kind, host_protect) }
     };
+    if crate::d3d12_host::trace_device_removal_enabled() {
+        static HIGH_LOG: AtomicU64 = AtomicU64::new(0);
+        let in_window = |addr: usize| (0x7_0000_0000..0xd_0000_0000).contains(&addr);
+        if (in_window(base_in) || in_window(at as usize))
+            && HIGH_LOG.fetch_add(1, Ordering::Relaxed) < 1024
+        {
+            logging::info(format_args!(
+                "stage=xmem_high_alloc base_in=0x{base_in:x} request_len=0x{len:x} size=0x{size:x} kind=0x{kind:x} flags=0x{flags:x} alloc_kind=0x{alloc_kind:x} host_protect=0x{host_protect:x} reserve_only={reserve_only} requested_64k={requested_64k} at=0x{:x}",
+                at as usize
+            ));
+        }
+    }
     if at.is_null() {
         let error = host::get_last_error();
         if reserve_only {
@@ -775,6 +838,105 @@ fn detach_views_in_range(base: usize, len: usize) {
     }
 }
 
+fn page_committed_writable(address: usize) -> bool {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries the current process address space into an owned structure.
+    let queried = unsafe {
+        VirtualQuery(
+            address as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried == 0 || (info.State & MEM_COMMIT) == 0 {
+        return false;
+    }
+    matches!(
+        info.Protect & 0xff,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+/// Makes `[address, address + pages * 64 KiB)` committed read-write so
+/// `CopyPageMappingsBatchX` can map physical-page views into it. The title's
+/// GPU window B is a 64 KiB placeholder reservation, so committed ranges that
+/// are still placeholders must be split/replaced first.
+fn ensure_mapped_destination(address: usize, pages: usize) -> bool {
+    let Some(bytes) = pages.checked_mul(PAGE).filter(|&bytes| bytes > 0) else {
+        return false;
+    };
+    if address == 0 {
+        return false;
+    }
+    let mut all_writable = true;
+    for i in 0..pages {
+        if !page_committed_writable(address.wrapping_add(i * PAGE)) {
+            all_writable = false;
+            break;
+        }
+    }
+    if all_writable {
+        return true;
+    }
+    if !admit_global_allocation_with_kind(bytes, "CopyPageMappingsBatchX", 0) {
+        return false;
+    }
+    // SAFETY: `address` is the title's reserved window range; isolating the
+    // range and replacing it as committed preserves the rest of the placeholder.
+    let freed = unsafe {
+        VirtualFree(
+            address as *mut c_void,
+            bytes,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        )
+    };
+    if freed != 0 {
+        let replaced = host_virtual_alloc2(
+            address as *const c_void,
+            bytes,
+            MEM_COMMIT | MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            None,
+        );
+        if !replaced.is_null() {
+            let _ = register_allocation(replaced as usize, bytes, false);
+            return true;
+        }
+    }
+    // Mixed ranges (or a non-placeholder reservation): commit page by page.
+    for i in 0..pages {
+        let page = address.wrapping_add(i * PAGE);
+        if page_committed_writable(page) {
+            continue;
+        }
+        // SAFETY: `page` lies inside the title's reserved destination range.
+        let _ = unsafe {
+            VirtualFree(
+                page as *mut c_void,
+                PAGE,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        let mut at = host_virtual_alloc2(
+            page as *const c_void,
+            PAGE,
+            MEM_COMMIT | MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            None,
+        );
+        if at.is_null() {
+            // SAFETY: `page` is a previously reserved or free console range;
+            // committing it read-write makes the mapped view writable.
+            at = unsafe { VirtualAlloc(page as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        }
+        if at.is_null() {
+            return false;
+        }
+        let _ = register_allocation(at as usize, PAGE, false);
+    }
+    true
+}
+
 /// Maps the physical pages currently backing the views at `source_address`
 /// onto `destination_address` for `pages` 64 KiB pages, copying their bytes
 /// through the shared physical-page state (`CopyPageMappingsBatchX`). Returns
@@ -785,6 +947,15 @@ pub(crate) fn map_physical_pages_from_views(
     pages: usize,
 ) -> usize {
     if source_address == 0 || destination_address == 0 || pages == 0 {
+        return 0;
+    }
+    if !ensure_mapped_destination(destination_address, pages) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            logging::warn(format_args!(
+                "stage=console_page_mappings_unwritable dest=0x{destination_address:x} pages={pages}"
+            ));
+        }
         return 0;
     }
     let mut mapped = 0usize;
@@ -1096,6 +1267,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     if address.is_null() {
         return null_mut();
     }
+    let Some(bytes) = n.max(1).checked_mul(PAGE) else {
+        return null_mut();
+    };
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: queries the current process address space into an owned sized structure; `address` is only a query key.
     let queried = unsafe {
@@ -1105,14 +1279,92 @@ pub extern "system" fn XMemMapPhysicalPages(
             size_of::<MEMORY_BASIC_INFORMATION>(),
         )
     };
-    let committed = queried != 0 && (info.State & MEM_COMMIT) != 0;
-    if committed || pages.is_null() || is_lazy_commit_range(address as usize) {
-        track_mapping(address as usize, n, pages);
-        return address;
+    let start = address as usize;
+    if crate::d3d12_host::trace_device_removal_enabled()
+        && (0x7_0000_0000..0xd_0000_0000).contains(&start)
+    {
+        static WINDOW_B_LOGS: AtomicU64 = AtomicU64::new(0);
+        if WINDOW_B_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+            logging::info(format_args!(
+                "stage=xmem_map_window_b address=0x{start:x} n={n} pages_null={}",
+                pages.is_null()
+            ));
+        }
     }
-    let Some(bytes) = n.max(1).checked_mul(PAGE) else {
+    let Some(end) = start.checked_add(bytes) else {
         return null_mut();
     };
+    let region_base = info.BaseAddress as usize;
+    let region_end = region_base.saturating_add(info.RegionSize);
+    let first_committed = queried != 0 && (info.State & MEM_COMMIT) != 0;
+    // A query only describes the page's containing region. The mapped range
+    // spans `n` pages, and a previous call may have committed only a prefix
+    // (for example one page of a multi-page request). Require the first
+    // region to cover the whole range before taking the already-committed
+    // fast path; otherwise commit the missing tail in place.
+    let committed = first_committed && region_base <= start && region_end >= end;
+    if committed || pages.is_null() || is_lazy_commit_range(start) {
+        track_mapping(start, n, pages);
+        return address;
+    }
+    if first_committed {
+        // Mixed committed/reserved range: keep the committed prefix intact and
+        // commit only the missing pages so the title can write the whole
+        // mapped block (decompressors write across page boundaries).
+        let mut cur = start;
+        while cur < end {
+            let mut region = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries the current process address space into an owned
+            // sized structure; `cur` is only a query key.
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut region,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if q == 0 {
+                return null_mut();
+            }
+            let base = region.BaseAddress as usize;
+            let Some(region_end) = base.checked_add(region.RegionSize) else {
+                return null_mut();
+            };
+            if region.RegionSize == 0 || region_end <= cur {
+                return null_mut();
+            }
+            if (region.State & MEM_COMMIT) != 0 {
+                cur = region_end.min(end);
+                continue;
+            }
+            let span = region_end.min(end) - cur;
+            if !admit_global_allocation_with_kind(span, "XMemMapPhysicalPages", 0) {
+                return null_mut();
+            }
+            // SAFETY: `cur..cur+span` lies in a live reservation and is not
+            // committed; committing read-write makes the mapped pages writable.
+            let mut at = unsafe {
+                VirtualAlloc(cur as *const c_void, span, MEM_COMMIT, PAGE_READWRITE)
+            };
+            if at.is_null() {
+                // A 64 KiB placeholder must be replaced rather than committed.
+                at = host_virtual_alloc2(
+                    cur as *const c_void,
+                    span,
+                    MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    None,
+                );
+            }
+            if at.is_null() {
+                return null_mut();
+            }
+            let _ = register_allocation(at as usize, span, false);
+            cur += span;
+        }
+        track_mapping(start, n, pages);
+        return address;
+    }
     let requested = address as *const c_void;
     if bytes < lazy_commit_min_bytes() {
         if !admit_global_allocation_with_kind(bytes, "XMemMapPhysicalPages", 0) {
@@ -1760,6 +2012,66 @@ mod tests {
         assert_eq!(crate::memory::lazy_commit_range_count(), 1);
         XMemFree(ptr, 0);
         assert_eq!(crate::memory::lazy_commit_range_count(), 0);
+    }
+
+    #[test]
+    fn map_destination_commits_placeholder_window_pages() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let len = 2 * PAGE;
+        let base = XMemVirtualAlloc(
+            null_mut(),
+            len,
+            MEM_RESERVE | PAGES_2M | PAGES_64K_BIT,
+            0x21,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        assert!(ensure_mapped_destination(base as usize, 2));
+        for page in 0..2 {
+            let at = unsafe { base.cast::<u8>().add(page * PAGE) };
+            assert_eq!(host_query(at.cast()).State & MEM_COMMIT, MEM_COMMIT);
+            assert!(page_committed_writable(at as usize));
+            // SAFETY: the destination was just committed writable.
+            unsafe { at.write_volatile(0x5a) };
+        }
+        XMemFree(base, 0);
+        assert!(!is_tracked(base));
+    }
+
+    #[test]
+    fn map_physical_pages_commits_tail_when_prefix_is_already_committed() {
+        let _guard = crate::hle::test_support::lock_globals();
+        let len = 4 * PAGE;
+        let ptr = XMemVirtualAlloc(null_mut(), len, MEM_RESERVE, 0, 0);
+        assert!(!ptr.is_null());
+        let pages = [
+            3 * FRAMES_PER_PAGE,
+            4 * FRAMES_PER_PAGE,
+            5 * FRAMES_PER_PAGE,
+            6 * FRAMES_PER_PAGE,
+        ];
+        // Commit the first page only, leaving pages 1..3 reserved.
+        assert_eq!(XMemMapPhysicalPages(ptr, 1, pages.as_ptr()), ptr);
+        let first = host_query(ptr);
+        assert_eq!(first.State & MEM_COMMIT, MEM_COMMIT);
+        let second = host_query(unsafe { ptr.cast::<u8>().add(PAGE).cast() });
+        assert_eq!(second.State & MEM_COMMIT, 0);
+        // A four-page request must top up the reserved tail instead of
+        // returning early because the first page's region is committed.
+        assert_eq!(XMemMapPhysicalPages(ptr, 4, pages.as_ptr()), ptr);
+        for page in 0..4 {
+            let state = host_query(unsafe { ptr.cast::<u8>().add(page * PAGE).cast() });
+            assert_eq!(state.State & MEM_COMMIT, MEM_COMMIT, "page {page}");
+        }
+        // SAFETY: all four pages are committed read-write by the mapping above.
+        unsafe { ptr.cast::<u8>().add(3 * PAGE + 0x20).write_volatile(0x5a) };
+        // SAFETY: same live committed range.
+        assert_eq!(
+            unsafe { ptr.cast::<u8>().add(3 * PAGE + 0x20).read_volatile() },
+            0x5a
+        );
+        XMemFree(ptr, 0);
+        assert!(!is_tracked(ptr));
     }
 
     #[test]

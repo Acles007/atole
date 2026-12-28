@@ -559,7 +559,9 @@ pub(crate) fn probe_host_with_device(
         RealDxgi::load().map_err(|err| GpuProbeError::Unavailable(format!("dxgi: {err}")))?;
     let d3d = RealD3D12::load(ptr::null_mut())
         .map_err(|err| GpuProbeError::Unavailable(format!("d3d12: {err}")))?;
-    if std::env::var_os("ATOLE_D3D12_DEBUG").is_some() {
+    let debug_enabled =
+        cfg!(test) || std::env::var_os("ATOLE_D3D12_DEBUG").is_some();
+    if debug_enabled {
         let _ = crate::dxil_validation::enable_debug_layer(&d3d);
     }
     let create_factory1 = dxgi
@@ -608,7 +610,7 @@ pub(crate) fn probe_host_with_device(
         else {
             continue;
         };
-        if std::env::var_os("ATOLE_D3D12_DEBUG").is_some() {
+        if debug_enabled {
             crate::dxil_validation::quiet_debug_layer(device.as_ptr().cast::<std::ffi::c_void>());
         }
         let desc = adapter_desc(&adapter).unwrap_or_default();

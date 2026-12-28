@@ -73,29 +73,29 @@ version = "0.1.0-alpha.1"
 
 [[package]]
 name = "mh-abi"
-version = "0.10.12"
-source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.12#5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0"
+version = "0.10.16"
+source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.16#016c66291c07eed67da0e327cc4f22c9712737be"
 
 [[package]]
 name = "mh-d3d12-raw"
-version = "0.10.12"
-source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.12#5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0"
+version = "0.10.16"
+source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.16#016c66291c07eed67da0e327cc4f22c9712737be"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "mh-dxil"
-version = "0.10.12"
-source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.12#5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0"
+version = "0.10.16"
+source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.16#016c66291c07eed67da0e327cc4f22c9712737be"
 dependencies = [
  "mh-abi",
 ]
 
 [[package]]
 name = "mh-emu"
-version = "0.10.12"
-source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.12#5ed1d7e2cc3a40d577fe2c5edf1b6058d1bc97c0"
+version = "0.10.16"
+source = "git+https://github.com/Acles007/mesh-hybrid-rs?tag=v0.10.16#016c66291c07eed67da0e327cc4f22c9712737be"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",

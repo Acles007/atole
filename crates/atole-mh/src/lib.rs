@@ -13,6 +13,126 @@
 
 pub use mh_emu::{engine, logic, root_sig, standin, stream, topo_cache};
 
+/// Typed production tuning for the pinned engine (`TOPO_CACHE`, barrier fusion,
+/// in-flight cap, compact scratch pool, capture policy).
+pub mod tuning;
+
+/// Per-PSO FAST/FALLBACK eligibility recorded at Mesh PSO creation time.
+///
+/// The engine does not expose per-dispatch variant counters, so the adapter
+/// classifies each Mesh PSO once from its MS DXIL (the same `vs_mode_blocker`
+/// gate used by `v0.10.16`) and the bridge aggregates lightweight telemetry.
+pub mod variant {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn map() -> &'static Mutex<HashMap<usize, bool>> {
+        static M: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+        M.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn record(pso: usize, fast_eligible: bool) {
+        if pso == 0 {
+            return;
+        }
+        if let Ok(mut g) = map().lock() {
+            g.insert(pso, fast_eligible);
+        }
+    }
+
+    pub fn is_fast_eligible(pso: usize) -> Option<bool> {
+        if pso == 0 {
+            return None;
+        }
+        map().lock().ok().and_then(|g| g.get(&pso).copied())
+    }
+
+    pub fn clear() {
+        if let Ok(mut g) = map().lock() {
+            g.clear();
+        }
+    }
+
+    /// Classifies a Mesh PSO from its MS DXIL using the `v0.10.16` FAST gates:
+    /// no AS stage, no `vs_mode_blocker` (wave/quad/barrier/groupshared/per-prim),
+    /// and literal output counts that cannot exceed the declared primitive bound.
+    pub fn classify_ms_fast_eligible(ms_bytes: &[u8], has_as: bool) -> bool {
+        if ms_bytes.is_empty() || has_as {
+            return false;
+        }
+        let Ok(meta) = mh_dxil::extract_ms_meta_from_dxbc(ms_bytes) else {
+            return false;
+        };
+        let Ok(ll) = mh_dxil::ir::disassemble_dxbc_to_ll(ms_bytes) else {
+            return false;
+        };
+        if !matches!(mh_dxil::vs_mode_blocker(&ll), Ok(None)) {
+            return false;
+        }
+        let max_prims = i64::from(meta.shader_max_prims);
+        !mh_dxil::counts_can_exceed_prims(&ll, max_prims, max_prims)
+    }
+}
+
+/// Wraps the engine's Mesh PSO creation to record FAST/FALLBACK eligibility for
+/// telemetry. The stream and all engine semantics are unchanged.
+///
+/// # Safety
+/// Same contract as `mh_emu::engine::handle_create_mesh_pipeline_state`.
+pub unsafe fn handle_create_mesh_pipeline_state(
+    dev2: *mut mh_d3d12_raw::vtables::ID3D12Device2,
+    sv: &stream::StreamView,
+    riid: *const mh_d3d12_raw::GUID,
+    out: *mut *mut core::ffi::c_void,
+    ops: &engine::EmuDeviceOps,
+) -> mh_d3d12_raw::HRESULT {
+    use mh_d3d12_raw::types::{
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+    };
+    // SAFETY: `sv` keeps the caller's stream alive; `shader()` validates the
+    // subobject size before reading the bytecode pointer.
+    let ms_bytes: &[u8] = match unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) } {
+        Some(bc) if !bc.p_shader_bytecode.is_null() && bc.bytecode_length > 0 => unsafe {
+            core::slice::from_raw_parts(bc.p_shader_bytecode as *const u8, bc.bytecode_length)
+        },
+        _ => &[],
+    };
+    let has_as = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) }
+        .is_some_and(|bc| !bc.p_shader_bytecode.is_null() && bc.bytecode_length > 0);
+    let fast_eligible = variant::classify_ms_fast_eligible(ms_bytes, has_as);
+    // SAFETY: Arguments obey the engine contract passed through verbatim.
+    let hr = unsafe {
+        engine::handle_create_mesh_pipeline_state(dev2, sv, riid, out, ops)
+    };
+    if hr >= 0 && !out.is_null() {
+        // SAFETY: `out` is a writable out pointer updated by a successful call.
+        let pso = unsafe { *out };
+        if !pso.is_null() {
+            variant::record(pso as usize, fast_eligible);
+        }
+    }
+    hr
+}
+
+/// Number of pending deferred dispatches on a command list (0 when untracked).
+pub fn pending_dispatch_count(cl: usize) -> usize {
+    if cl == 0 {
+        return 0;
+    }
+    let Some(arc) = track::find_cl_state(cl) else {
+        return 0;
+    };
+    let Ok(s) = arc.lock() else {
+        return 0;
+    };
+    s.pending_dispatches.len()
+}
+
+/// Compact scratch geometry helpers for `v0.10.16` (`MESH_HYBRID_SCRATCH_MB`).
+pub fn fast_slot_count(total_bytes: u64) -> u32 {
+    logic::scratch_pool_fast_slot_count(total_bytes)
+}
+
 /// Runtime caches and pixel-shader barycentrics bridge helpers.
 pub mod cache {
     pub use mh_emu::cache::*;
@@ -87,12 +207,15 @@ pub mod track {
 pub mod scratch {
     pub use mh_emu::scratch::*;
 
-    /// Total fixed scratch allocation for one ring slot (`K_SCRATCH_TOTAL`).
+    /// Total fixed per-batch scratch layout (`K_SCRATCH_TOTAL`) inside the
+    /// compact multi-slot pool (`MESH_HYBRID_SCRATCH_MB`, default 96 MiB).
     pub const TOTAL_BYTES: u64 = mh_dxil::meta::K_SCRATCH_TOTAL as u64;
-    /// Fast slot stride (2 MiB per additional ring slot).
-    pub const SLOT_STRIDE_BYTES: u64 = 2 << 20;
-    /// Hard maximum number of scratch ring slots (engine tries 32 -> 16 -> 8 -> 1).
-    pub const RING_MAX_SLOTS: u32 = 32;
+    /// Compact FAST slot stride (`65 792 B`, `K_DRAW_ARGS_REGION_BYTES + 256`).
+    pub const FAST_SLOT_STRIDE_BYTES: u64 = mh_emu::logic::SCRATCH_FAST_SLOT_STRIDE;
+    /// Hard maximum number of compact FAST bitmap slots (`765` in the arena).
+    pub const FAST_MAX_SLOTS: u32 = mh_emu::logic::SCRATCH_FAST_MAX_SLOTS;
+    /// Deferred Barrier-Fusion batch admission cap (`32`).
+    pub const FUSION_BATCH_CAP: u32 = mh_emu::logic::SCRATCH_FUSION_BATCH_CAP;
     /// Hard ceiling of the lazily grown upload ring (32 blocks x 1 MiB).
     pub const UPLOAD_RING_MAX_BYTES: u64 = 32 << 20;
 }
@@ -101,6 +224,8 @@ pub mod policy;
 
 pub use mh_abi;
 pub use mh_abi::{dxil_cache_dir, dxil_cache_dir_name, DXIL_CODEGEN_REV};
+pub use mh_dxil;
+pub use mh_d3d12_raw;
 pub use mh_emu::{DISPATCH_MESH_SLOT, EMU_CONVERT_ABI, EMU_SCRATCH_SPACE};
 
 pub use cache::{
@@ -113,14 +238,16 @@ pub use engine::{
     debug_indirect_skip_count, debug_inflight_wait_count, debug_max_observed_inflight,
     debug_reset_inflight_stats, debug_reset_scratch_stats, debug_scratch_clamped,
     debug_scratch_fast_slot_count, debug_scratch_fusion_batch_cap, debug_scratch_ranges,
-    debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_plan_stats, debug_upload_slots,
-    flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
-    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
-    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
-    on_cl_reset, on_device_created, on_device_destroyed, prepare_new_compute_root_signature,
+    debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_fence_queries,
+    debug_topo_plan_stats, debug_upload_slots, flush_emu_state_if_active,
+    flush_pending_dispatches, get_device_native16, handle_dispatch_mesh,
+    handle_dispatch_mesh_reason, handle_execute_command_lists, handle_execute_indirect_mesh,
+    is_emu_pso, is_mesh_command_signature, on_cl_destroyed, on_cl_reset, on_device_created,
+    on_device_destroyed, prepare_new_compute_root_signature,
     prepare_new_graphics_root_signature, register_command_signature,
     restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
-    set_barrier_fusion_override, set_device_native16, try_handle_execute_indirect_mesh, EmuClOps,
+    set_barrier_fusion_override, set_device_native16, take_scratch_alloc_diag,
+    try_handle_execute_indirect_mesh, try_handle_execute_indirect_mesh_reason, EmuClOps,
     EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists, ScratchDebugRange,
 };
 pub use logic::{
@@ -137,9 +264,12 @@ pub use root_sig::{
 };
 pub use stream::{AlignedStreamBuf, StreamView};
 pub use topo_cache::{
-    debug_reset_topo_dynamic_stats, debug_topo_dynamic_skips, notify_descriptor_mutated,
-    notify_pso_released, notify_resource_mutated, register_tracked_buffer,
-    set_topo_cache_enabled_override, topo_cache_enabled, unregister_tracked_buffer,
+    debug_reset_topo_analysis_stats, debug_reset_topo_dynamic_stats, debug_topo_active_direct_entries,
+    debug_topo_active_entries, debug_topo_analysis_calls, debug_topo_cl_bypass_skips,
+    debug_topo_dynamic_skips, debug_topo_inv_queue_pushes, debug_topo_ms_pool_len,
+    notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
+    register_tracked_buffer, set_topo_cache_enabled_override, topo_cache_enabled,
+    unregister_tracked_buffer,
 };
 pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 
@@ -153,10 +283,85 @@ mod tests {
             scratch::TOTAL_BYTES,
             mh_dxil::meta::K_SCRATCH_TOTAL as u64
         );
-        assert_eq!(scratch::SLOT_STRIDE_BYTES, 2 << 20);
-        assert_eq!(scratch::RING_MAX_SLOTS, 32);
+        // v0.10.16 compact slot geometry (`SCRATCH_FAST_SLOT_STRIDE=65 792`).
+        assert_eq!(scratch::FAST_SLOT_STRIDE_BYTES, 65_792);
+        assert_eq!(scratch::FAST_MAX_SLOTS, 765);
+        assert_eq!(scratch::FUSION_BATCH_CAP, 32);
         assert_eq!(scratch::UPLOAD_RING_MAX_BYTES, 32 << 20);
         assert_eq!(scratch::MAX_COMMAND_SIGNATURE_ARGS, 64);
+        assert_eq!(fast_slot_count(96 << 20), 749);
+        assert_eq!(fast_slot_count(128 << 20), 765);
+        assert_eq!(DXIL_CODEGEN_REV, "v11_cg14");
+    }
+
+    #[test]
+    fn variant_classifier_rejects_empty_and_absent_ms() {
+        assert!(!variant::classify_ms_fast_eligible(&[], false));
+        assert!(!variant::classify_ms_fast_eligible(&[0u8; 16], false));
+        assert!(!variant::classify_ms_fast_eligible(&[0u8; 16], true));
+        variant::record(0x1234, true);
+        assert_eq!(variant::is_fast_eligible(0x1234), Some(true));
+        assert_eq!(variant::is_fast_eligible(0x9999), None);
+        let cl = 0xBEEF_0001;
+        track::on_cmd_reset(cl, 0);
+        assert_eq!(pending_dispatch_count(cl), 0);
+        assert_eq!(pending_dispatch_count(0), 0);
+        track::on_cmd_destroyed(cl);
+    }
+
+    #[test]
+    fn codegen_revision_and_dxil_cache_dir_are_v11_cg14() {
+        assert_eq!(DXIL_CODEGEN_REV, "v11_cg14");
+        assert_eq!(dxil_cache_dir_name(), "v11_cg14");
+        let dir = dxil_cache_dir(std::path::Path::new("cache-root"));
+        assert_eq!(dir, std::path::Path::new("cache-root").join("v11_cg14"));
+    }
+
+    #[test]
+    fn variant_classifier_follows_v01016_vs_mode_gate_with_dxc() {
+        let Ok(dxc) = mh_d3d12_raw::DxcSession::discover() else {
+            eprintln!("DXC unavailable; skipping variant gate test");
+            return;
+        };
+        let wave_hlsl = r#"
+struct VSOut { float4 pos : SV_Position; };
+[numthreads(4,1,1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, out vertices VSOut v[4], out indices uint3 t[2]) {
+    uint lane = WaveReadLaneFirst(gtid);
+    SetMeshOutputCounts(4, 2);
+    if (gtid < 4u) { VSOut o; o.pos = float4(0, 0, 0.5 + float(lane) * 0.001, 1); v[gtid] = o; }
+    if (gtid < 2u) { t[gtid] = uint3(0, 1, 2); }
+}
+"#;
+        let plain_hlsl = r#"
+struct VSOut { float4 pos : SV_Position; };
+[numthreads(4,1,1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, out vertices VSOut v[4], out indices uint3 t[2]) {
+    SetMeshOutputCounts(4, 2);
+    if (gtid < 4u) { VSOut o; o.pos = float4(0, 0, 0.5, 1); v[gtid] = o; }
+    if (gtid < 2u) { t[gtid] = uint3(0, 1, 2); }
+}
+"#;
+        let Ok(wave_ms) = dxc.compile_hlsl(wave_hlsl, "ms_6_5", "main") else {
+            return;
+        };
+        let Ok(plain_ms) = dxc.compile_hlsl(plain_hlsl, "ms_6_5", "main") else {
+            return;
+        };
+        assert!(
+            !variant::classify_ms_fast_eligible(&wave_ms, false),
+            "wave op MS must be routed to FALLBACK"
+        );
+        assert!(
+            variant::classify_ms_fast_eligible(&plain_ms, false),
+            "plain static MS must be FAST-eligible"
+        );
+        assert!(
+            !variant::classify_ms_fast_eligible(&plain_ms, true),
+            "AS+MS always stays FALLBACK"
+        );
     }
 
     #[test]

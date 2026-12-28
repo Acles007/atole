@@ -279,6 +279,8 @@ const D3D12_SHADER_VISIBILITY_HULL: u32 = 2;
 const D3D12_SHADER_VISIBILITY_DOMAIN: u32 = 3;
 const D3D12_SHADER_VISIBILITY_GEOMETRY: u32 = 4;
 const D3D12_SHADER_VISIBILITY_PIXEL: u32 = 5;
+const D3D12_SHADER_VISIBILITY_AMPLIFICATION: u32 = 6;
+const D3D12_SHADER_VISIBILITY_MESH: u32 = 7;
 
 const D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: u32 = 0;
 const D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: u32 = 1;
@@ -767,7 +769,11 @@ unsafe extern "system" fn mapped_texture_map(
             *mut *mut c_void,
         ) -> HRESULT = unsafe { std::mem::transmute(orig_map) };
         // SAFETY: original Map has the same ABI and arguments.
-        return unsafe { original(this, subresource, read_range, pp_data) };
+        let hr = unsafe { original(this, subresource, read_range, pp_data) };
+        check_device_removed("mapped_texture_map", || {
+            format!("key=0x{key:x} sub={subresource} hr=0x{:08x}", hr as u32)
+        });
+        return hr;
     };
     let _ = orig_map;
     windows_sys::Win32::Foundation::S_OK
@@ -847,6 +853,9 @@ unsafe extern "system" fn mapped_texture_unmap(
                     depth_pitch,
                 )
             };
+            check_device_removed("mapped_texture_unmap_write", || {
+                format!("key=0x{key:x} sub={subresource} row_pitch={row_pitch} depth_pitch={depth_pitch}")
+            });
         }
         return;
     }
@@ -863,6 +872,9 @@ unsafe extern "system" fn mapped_texture_unmap(
             unsafe { std::mem::transmute(orig_unmap) };
         // SAFETY: original Unmap with the caller's arguments.
         unsafe { orig_unmap_fn(this, subresource, written_range) };
+        check_device_removed("mapped_texture_unmap", || {
+            format!("key=0x{key:x} sub={subresource}")
+        });
     }
 }
 
@@ -1087,6 +1099,35 @@ unsafe extern "system" fn title_va_resource_map(
     windows_sys::Win32::Foundation::S_OK
 }
 
+/// Temporary diagnostic: describe how a live `ID3D12Resource*` is wrapped.
+pub(crate) fn describe_resource_wrapper(resource: usize) -> String {
+    if resource == 0 {
+        return "null".to_owned();
+    }
+    if let Ok(map) = mapped_textures().lock() {
+        if let Some(entry) = map.get(&resource) {
+            return format!(
+                "mapped_texture title_va=0x{:x} dim={} w={} h={} fmt={} flags=0x{:x}",
+                entry.title_va,
+                entry.desc.dimension,
+                entry.desc.width,
+                entry.desc.height,
+                entry.desc.format,
+                entry.desc.flags
+            );
+        }
+    }
+    if let Ok(map) = title_va_mapped_resources().lock() {
+        if let Some(state) = map.get(&resource) {
+            return format!(
+                "title_va_mapped address=0x{:x} size={} dim={} linear={}",
+                state.address, state.size, state.dimension, state.linear_texture
+            );
+        }
+    }
+    "unwrapped".to_owned()
+}
+
 // SAFETY: invoked through the patched COM vtable of a live `DEFAULT`
 // `CreateResourceAtAddress` resource. Backing memory is already title-owned.
 unsafe extern "system" fn title_va_resource_unmap(
@@ -1128,10 +1169,58 @@ unsafe extern "system" fn title_va_resource_release(this: *mut c_void) -> u32 {
     result
 }
 
+/// True when `address` lies in either of the title pager's two windows (the
+/// CPU window A and GPU window B at `0x9E1DAC0/0x9E1DAC8/0x9E1DAD0`).
+fn title_va_in_pager_window(address: u64) -> bool {
+    if address == 0 {
+        return false;
+    }
+    let Some(base) = crate::hle::runtime::main_image() else {
+        return false;
+    };
+    // SAFETY: offsets lie inside the mapped title image; reading the window
+    // globals does not dereference `address`.
+    unsafe {
+        let window_a = (base.wrapping_add(0x9E1_DAC0) as *const u64).read_unaligned();
+        let size = (base.wrapping_add(0x9E1_DAC8) as *const u64).read_unaligned();
+        let window_b = (base.wrapping_add(0x9E1_DAD0) as *const u64).read_unaligned();
+        if size == 0 {
+            return false;
+        }
+        [window_a, window_b].into_iter().any(|window| {
+            window != 0
+                && address >= window
+                && address.checked_sub(window).is_some_and(|offset| offset < size)
+        })
+    }
+}
+
+/// PC's `GetGPUVirtualAddress` returns 0 for textures. The title's pager
+/// expects a title VA for its streamed (window B) tiled textures so it can
+/// convert window B back to window A.
+fn wrapped_texture_gpu_va(
+    address: u64,
+    dimension: u32,
+    linear_texture: bool,
+    in_pager_window: bool,
+    orig: u64,
+) -> u64 {
+    if address != 0
+        && dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
+        && (linear_texture || in_pager_window)
+    {
+        address
+    } else {
+        orig
+    }
+}
+
 // SAFETY: invoked through the patched COM vtable of a live `DEFAULT`
-// `CreateResourceAtAddress` resource. Only linear non-buffer textures return
-// their title virtual address (Xbox UMA semantics); tiled textures and buffers
-// forward to the original host `GetGPUVirtualAddress`.
+// `CreateResourceAtAddress` resource. Non-buffer textures return their title
+// virtual address (Xbox UMA semantics) for linear maps and for the pager's
+// streamed tiled textures; other buffers/tiled textures forward to the
+// original host `GetGPUVirtualAddress` (buffers need the host VA recorded in
+// the title-VA backing registry).
 unsafe extern "system" fn title_va_resource_get_gpu_virtual_address(this: *mut c_void) -> u64 {
     if this.is_null() {
         return 0;
@@ -1144,11 +1233,16 @@ unsafe extern "system" fn title_va_resource_get_gpu_virtual_address(this: *mut c
         let Some(state) = map.get(&key) else {
             return 0;
         };
-        if state.linear_texture
-            && state.dimension != mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER
-            && state.address != 0
-        {
-            return state.address as u64;
+        let address = state.address as u64;
+        let result = wrapped_texture_gpu_va(
+            address,
+            state.dimension,
+            state.linear_texture,
+            title_va_in_pager_window(address),
+            state.orig_get_gpu_va as u64,
+        );
+        if result != state.orig_get_gpu_va as u64 {
+            return result;
         }
         state.orig_get_gpu_va
     };
@@ -1164,9 +1258,9 @@ unsafe extern "system" fn title_va_resource_get_gpu_virtual_address(this: *mut c
 }
 
 /// Wraps a `DEFAULT`-heap `CreateResourceAtAddress` resource so `Map`/`Unmap`
-/// (and `GetGPUVirtualAddress` for linear non-buffer textures only) expose its
-/// title virtual address (Xbox UMA semantics) while keeping the GPU resource
-/// in `LOCAL` VRAM.
+/// (and `GetGPUVirtualAddress` for non-buffer textures, linear or tiled) expose
+/// its title virtual address (Xbox UMA semantics) while keeping the GPU
+/// resource in `LOCAL` VRAM.
 ///
 /// # Safety
 /// `resource` must be null or a live `ID3D12Resource*` whose first word is its
@@ -1235,6 +1329,192 @@ unsafe fn wrap_title_va_mapped_resource(
     }
     // SAFETY: replaces the object's vtable pointer with our cached table that
     // preserves every slot except Release/Map/Unmap/GetGPUVirtualAddress.
+    unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
+}
+
+#[derive(Clone, Copy)]
+struct MapProbeState {
+    orig_map: usize,
+    orig_unmap: usize,
+    desc: mh_d3d12_raw::types::D3D12ResourceDesc,
+    source: &'static str,
+}
+
+fn map_probe_states() -> &'static Mutex<HashMap<usize, MapProbeState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, MapProbeState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn map_probe_vtables() -> &'static Mutex<HashMap<usize, usize>> {
+    static TABLES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    TABLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn map_probe_detail(key: usize, state: &MapProbeState) -> String {
+    format!(
+        "source={} key=0x{key:x} dim={} w={} h={} depth={} mips={} fmt={} flags=0x{:x} layout={}",
+        state.source,
+        state.desc.dimension,
+        state.desc.width,
+        state.desc.height,
+        state.desc.depth_or_array_size,
+        state.desc.mip_levels,
+        state.desc.format,
+        state.desc.flags,
+        state.desc.layout
+    )
+}
+
+// SAFETY: invoked through the patched COM vtable of a live resource;
+// `this` is null-checked and the saved original Map slot has the same ABI.
+unsafe extern "system" fn map_probe_map(
+    this: *mut c_void,
+    subresource: u32,
+    read_range: *const c_void,
+    pp_data: *mut *mut c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = this as usize;
+    let state = map_probe_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied();
+    let Some(state) = state else {
+        return E_FAIL;
+    };
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if trace_device_removal_enabled() && LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+        logging::info(format_args!(
+            "stage=resource_map_probe context=pre sub={subresource} pp_null={} {}",
+            pp_data.is_null(),
+            map_probe_detail(key, &state)
+        ));
+    }
+    check_device_removed("resource_map_pre", || {
+        format!("sub={subresource} pp_null={} {}", pp_data.is_null(), map_probe_detail(key, &state))
+    });
+    if state.orig_map == 0 {
+        return E_FAIL;
+    }
+    // SAFETY: `orig_map` is the real resource Map slot saved from this live
+    // resource's incoming vtable (or a previously installed wrapper).
+    let original: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(state.orig_map) };
+    // SAFETY: original Map uses the same COM ABI.
+    let hr = unsafe { original(this, subresource, read_range, pp_data) };
+    check_device_removed("resource_map", || {
+        format!(
+            "sub={subresource} pp_null={} hr=0x{:08x} {}",
+            pp_data.is_null(),
+            hr as u32,
+            map_probe_detail(key, &state)
+        )
+    });
+    hr
+}
+
+// SAFETY: invoked through the patched COM vtable of a live resource;
+// `this` is null-checked and the saved original Unmap slot has the same ABI.
+unsafe extern "system" fn map_probe_unmap(
+    this: *mut c_void,
+    subresource: u32,
+    written_range: *const c_void,
+) {
+    if this.is_null() {
+        return;
+    }
+    let key = this as usize;
+    let state = map_probe_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied();
+    let Some(state) = state else {
+        return;
+    };
+    if state.orig_unmap != 0 {
+        // SAFETY: `orig_unmap` has the same `void Unmap(u32, range)` ABI.
+        let original: unsafe extern "system" fn(*mut c_void, u32, *const c_void) =
+            unsafe { std::mem::transmute(state.orig_unmap) };
+        // SAFETY: original Unmap call with the caller's arguments.
+        unsafe { original(this, subresource, written_range) };
+    }
+    check_device_removed("resource_unmap", || {
+        format!("sub={subresource} {}", map_probe_detail(key, &state))
+    });
+}
+
+/// Diagnostic-only (`ATOLE_TRACE_DEVICE_REMOVAL`): wraps Map/Unmap on a live
+/// resource to identify the resource and call that removes the host device.
+///
+/// # Safety
+/// `resource` must be null or a live `ID3D12Resource*`.
+unsafe fn wrap_map_probe_diag(
+    resource: *mut c_void,
+    desc: Option<&mh_d3d12_raw::types::D3D12ResourceDesc>,
+    source: &'static str,
+) {
+    if resource.is_null() || !trace_device_removal_enabled() {
+        return;
+    }
+    let Some(desc) = desc.copied() else {
+        return;
+    };
+    // SAFETY: `resource` is a live COM resource whose first word is its vtable.
+    let vtbl = unsafe { *(resource as *const *const usize) };
+    if vtbl.is_null() {
+        return;
+    }
+    let key = resource as usize;
+    if map_probe_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+    {
+        return;
+    }
+    // SAFETY: live resource table slots 8/9 are Map/Unmap.
+    let (orig_map, orig_unmap) = unsafe { (*vtbl.add(8), *vtbl.add(9)) };
+    if orig_map == 0 {
+        return;
+    }
+    let table_ptr = {
+        let mut tables = map_probe_vtables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = tables.get(&(vtbl as usize)) {
+            cached
+        } else {
+            let mut table = [0usize; RESOURCE_VTABLE_SLOTS];
+            // SAFETY: Agility 1.620.2 implements ID3D12Resource2 (17 slots).
+            unsafe { ptr::copy_nonoverlapping(vtbl, table.as_mut_ptr(), RESOURCE_VTABLE_SLOTS) };
+            table[8] = map_probe_map as *const () as usize;
+            table[9] = map_probe_unmap as *const () as usize;
+            let leaked = Box::into_raw(Box::new(table)) as *const usize as usize;
+            tables.insert(vtbl as usize, leaked);
+            leaked
+        }
+    };
+    map_probe_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            MapProbeState {
+                orig_map,
+                orig_unmap,
+                desc,
+                source,
+            },
+        );
+    // SAFETY: replace the first word (vtable pointer) with our cached table.
     unsafe { *(resource as *mut *const usize) = table_ptr as *const usize };
 }
 
@@ -2411,6 +2691,11 @@ fn host_flags_digest(
         format!("wave64_native={}", policy.wave64_native),
         format!("translator={TRANSLATOR_VERSION}"),
         format!("shader_opt=0x{shader_opt:x}"),
+        // Binding the cache identity to the pinned mesh-hybrid DXIL codegen
+        // revision invalidates older `atole_shaders.bin` entries whenever the
+        // mesh converter/fallback shader emission changes (v11_cg12/cg13 ->
+        // v11_cg14).
+        format!("dxil_codegen_rev={}", atole_mh::DXIL_CODEGEN_REV),
     ];
     // Hosts whose lanes allow a wave32 retry (min <= 32) can produce a
     // different HostShader for the same console shader than a wave64-only
@@ -2573,12 +2858,15 @@ fn init_host() -> Result<HostState, String> {
 
     let mesh_plan = crate::mesh::uma_memory_plan(atole_mh::topology_cache_budget_bytes());
     logging::info(format_args!(
-        "stage=mesh_memory_plan scratch_ring_slots={} scratch_mib={} upload_ring_max_mib={} topo_cache_mib={} total_mib={}",
-        mesh_plan.scratch_ring_slots,
-        mesh_plan.scratch_bytes >> 20,
+        "stage=mesh_memory_plan scratch_pool_mb={} scratch_mib={} fast_slots={} upload_ring_max_mib={} topo_cache_mib={} total_mib={} legacy_total_mib={} saved_mib={}",
+        mesh_plan.scratch_pool_mb,
+        mesh_plan.scratch_mib,
+        mesh_plan.fast_slots,
         mesh_plan.upload_ring_max_bytes >> 20,
         mesh_plan.topology_cache_bytes >> 20,
         mesh_plan.total_bytes >> 20,
+        mesh_plan.legacy_total_bytes >> 20,
+        mesh_plan.saved_bytes >> 20,
     ));
     let replacements = match Replacements::load_default() {
         Ok(replacements) => {
@@ -3014,10 +3302,24 @@ fn root_flags(is_compute: bool, visibilities: &[u32], mesh_shaders: bool) -> u32
         return flags;
     }
     let has = |v: u32| visibilities.contains(&v);
-    if has(D3D12_SHADER_VISIBILITY_VERTEX) {
-        flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-    } else {
+    let is_mesh = has(D3D12_SHADER_VISIBILITY_MESH) || has(D3D12_SHADER_VISIBILITY_AMPLIFICATION);
+    if is_mesh {
         flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS;
+        if !has(D3D12_SHADER_VISIBILITY_AMPLIFICATION) {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+        }
+    } else {
+        if has(D3D12_SHADER_VISIBILITY_VERTEX) {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        } else {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS;
+        }
+        // Mesh/amplification deny flags require a mesh-shader-capable device
+        // (matching upstream `host.rs::root_flags`).
+        if mesh_shaders {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+        }
     }
     if !has(D3D12_SHADER_VISIBILITY_HULL) {
         flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS;
@@ -3030,12 +3332,6 @@ fn root_flags(is_compute: bool, visibilities: &[u32], mesh_shaders: bool) -> u32
     }
     if !has(D3D12_SHADER_VISIBILITY_PIXEL) {
         flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
-    }
-    // Mesh/amplification deny flags require a mesh-shader-capable device
-    // (matching upstream `host.rs::root_flags`).
-    if mesh_shaders {
-        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
-            | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
     }
     flags
 }
@@ -3818,6 +4114,26 @@ fn create_root_signature_from_plan(
             .unwrap_or_else(|e| e.into_inner())
             .insert(digest, ptr_value);
     }
+    // Host-planned root signatures bypass the title `CreateRootSignature` hook;
+    // register them with `atole-mh` (including `space 999` aux variants) so
+    // Mesh PSOs using them resolve `get_rs_info`/`ensure_rs_variants`.
+    {
+        // SAFETY: `created` is a live root signature on `host.device`, and the
+        // serialized blob slice stays valid until `blob` drops after this block.
+        let reg_blob = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let registered = unsafe {
+            mh_bridge::register_host_root_signature(
+                host.device.as_ptr().cast::<c_void>(),
+                created.as_ptr().cast::<c_void>(),
+                reg_blob,
+            )
+        };
+        if !registered {
+            logging::warn(format_args!(
+                "stage=root_sig_host_register_failed blob_len={len}"
+            ));
+        }
+    }
     let misses = ROOT_SIG_CACHE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
     if misses.is_multiple_of(4096) {
         logging::info(format_args!(
@@ -4494,15 +4810,23 @@ const NULL_UAV_BASE: u32 = NULL_ARRAY_SLOTS;
 const TABLE_LIST_SLOT: u32 = NULL_UAV_BASE + NULL_ARRAY_SLOTS;
 const DYNAMIC_VIEW_BASE: u32 = TABLE_LIST_SLOT + 4;
 const DYNAMIC_SAMPLER_BASE: u32 = NULL_ARRAY_SLOTS;
-const MAX_PLACED_SHADOW_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PLACED_SHADOW_ENTRIES: usize = 4096;
+/// Bounded cache for placed buffer views from title memory. Sized for a full
+/// session on a 32 GiB UMA host: the title creates many small placed buffers
+/// during the first-boot wizard and world transition and the previous 64 MiB
+/// / 4096-entry cap rejected new views (`console_placed_view_shadow_capped`)
+/// after the wizard closed.
+const MAX_PLACED_SHADOW_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PLACED_SHADOW_ENTRIES: usize = 131072;
 const MAX_PLACED_BUFFER_VIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// Bounded cache for CPU-title-memory shadows read by GPU buffers. Kept
 /// separate from `MAX_PLACED_SHADOW_*` so placed buffer views cannot exhaust
-/// the title-memory shadow budget.
-const MAX_TITLE_SHADOW_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TITLE_SHADOW_ENTRIES: usize = 8192;
-const MAX_TITLE_SHADOW_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// the title-memory shadow budget. Sized for the loading screen's ~500 MiB of
+/// unique title buffers (observed 492 MiB / 10,375 entries before the wizard
+/// finished) so the budget is not thrashed while the GPU has work in flight;
+/// the per-entry cap also covers the 90 MiB video-plane/streaming buffer SRVs.
+const MAX_TITLE_SHADOW_BYTES: u64 = 2048 * 1024 * 1024;
+const MAX_TITLE_SHADOW_ENTRIES: usize = 131072;
+const MAX_TITLE_SHADOW_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TITLE_CBV_SHADOW_BYTES: u64 = 64 * 1024;
 /// Root SRV shadow window size and per-bind refresh span. Root SRVs rotate
 /// through a large title backing in small offsets; a short 1 MiB window lets
@@ -4537,7 +4861,7 @@ static SAMPLER_X_CALLS: AtomicU64 = AtomicU64::new(0);
 static SAMPLER_X_BOUND: AtomicU64 = AtomicU64::new(0);
 static SAMPLER_X_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 
-const MAX_PENDING_PLACED_TEXTURE_VIEWS: usize = 256;
+const MAX_PENDING_PLACED_TEXTURE_VIEWS: usize = 1024;
 
 /// Placed texture view whose title virtual-address backing was not registered
 /// when the view was created. Replayed once a covering backing appears.
@@ -4617,9 +4941,11 @@ fn placed_texture_backing_matches(address: u64, title_va: u64, dimension: u32) -
 /// views whose title virtual address never passes through
 /// `CreateResourceAtAddress`. Kept separate from the buffer/root shadow caches
 /// and from `PlacedShadowCache`. Entries are retained for the process lifetime
-/// (descriptors may reference a live resource) with no eviction.
-const MAX_PLACED_TEXTURE_SHADOW_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PLACED_TEXTURE_SHADOW_ENTRIES: usize = 256;
+/// (descriptors may reference a live resource) with no eviction. Raised from
+/// 64 MiB / 256 entries because the world intro exceeded both caps
+/// (`console_placed_texture_view_pending_capped`, 36+ MiB textures).
+const MAX_PLACED_TEXTURE_SHADOW_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PLACED_TEXTURE_SHADOW_ENTRIES: usize = 2048;
 const MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Normalizes the two padding words of the console resource description so
@@ -4807,6 +5133,9 @@ unsafe fn ensure_placed_texture_shadow(
     };
     if hr < 0 || resource.is_null() {
         cancel_placed_texture_shadow_reservation(reserved_bytes);
+        if hr < 0 {
+            log_device_removed_reason(hr);
+        }
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {
             logging::warn(format_args!(
@@ -4816,6 +5145,17 @@ unsafe fn ensure_placed_texture_shadow(
         }
         return None;
     }
+    check_device_removed("placed_texture_shadow_create", || {
+        format!(
+            "address=0x{address:x} bytes={bytes} dim={} fmt={} w={} h={} mips={} slices={}",
+            shape.pc_desc.dimension,
+            shape.pc_desc.format,
+            shape.pc_desc.width,
+            shape.pc_desc.height,
+            shape.mips,
+            shape.slices
+        )
+    });
     let mut tiled = vec![0u8; len];
     // SAFETY: `readable_range(address, len)` validated the title range as
     // committed readable process memory above; `tiled` owns `len` bytes.
@@ -4860,6 +5200,7 @@ unsafe fn ensure_placed_texture_shadow(
             )
         };
         if hr < 0 {
+            log_device_removed_reason(hr);
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
                 logging::warn(format_args!(
@@ -4871,6 +5212,11 @@ unsafe fn ensure_placed_texture_shadow(
             unsafe { abandon_placed_texture_shadow(resource, reserved_bytes) };
             return None;
         }
+        check_device_removed("placed_texture_shadow_write", || {
+            format!(
+                "address=0x{address:x} sub={subresource} subresources={subresources} row_pitch={row_pitch} depth_pitch={depth_pitch} bytes={bytes}"
+            )
+        });
     }
     placed_texture_shadow_cache()
         .lock()
@@ -7267,6 +7613,22 @@ pub(crate) fn has_retired_title_shadows() -> bool {
     !cache.retired.is_empty()
 }
 
+/// Diagnostic snapshot of the title shadow cache budget:
+/// `(live_bytes, retired_bytes, pending_bytes, live, retired, pending)`.
+pub(crate) fn title_shadow_budget_snapshot() -> (u64, u64, u64, usize, usize, usize) {
+    let cache = title_shadow_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (
+        cache.live_bytes,
+        cache.retired_bytes,
+        cache.pending_bytes,
+        cache.map.len(),
+        cache.retired.len(),
+        cache.pending_entries,
+    )
+}
+
 /// Releases every retired title shadow buffer after the caller confirms all
 /// GPU queues are idle.
 pub(crate) unsafe fn harvest_retired_title_shadows() {
@@ -7756,7 +8118,13 @@ unsafe fn create_placed_view_descriptor(
     });
     record_dsv_dimensions(dest_cpu, None);
     let mut aligned = AlignedViewDescWords(*desc_words);
-    if !resource.is_null() {
+    if resource.is_null() {
+        aligned = if unordered {
+            AlignedViewDescWords(NULL_UAV_DESC.0)
+        } else {
+            AlignedViewDescWords(NULL_SRV_DESC.0)
+        };
+    } else {
         // SAFETY: `resource` is a live `ID3D12Resource*`.
         if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
             log_view_resource_shape_mismatch(
@@ -7767,6 +8135,13 @@ unsafe fn create_placed_view_descriptor(
             );
         }
     }
+    check_device_removed(if unordered { "placed_uav_pre" } else { "placed_srv_pre" }, || {
+        format!(
+            "resource_null={} dest=0x{dest_cpu:x} desc={:08x?} after_shape_mismatch_check",
+            resource.is_null(),
+            aligned.0
+        )
+    });
     if unordered && !resource.is_null() {
         // SAFETY: `resource` is a live `ID3D12Resource*`.
         if let Some(res_desc) = unsafe { query_resource_desc(resource) } {
@@ -7836,6 +8211,13 @@ unsafe fn create_placed_view_descriptor(
                 dest_cpu,
             );
         }
+        check_device_removed("placed_uav", || {
+            format!(
+                "resource_null={} dest=0x{dest_cpu:x} desc={:08x?}",
+                resource.is_null(),
+                aligned.0
+            )
+        });
     } else {
         // SAFETY: original_vtable[18] is the real CreateShaderResourceView.
         let create: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) =
@@ -7850,6 +8232,24 @@ unsafe fn create_placed_view_descriptor(
                 dest_cpu,
             );
         }
+        check_device_removed("placed_srv", || {
+            let resource_desc = if resource.is_null() {
+                "null".to_owned()
+            } else {
+                // SAFETY: `resource` is the live resource passed to the view.
+                unsafe { query_resource_desc(resource) }
+                    .map(|d| format!(
+                        "fmt={} dim={} w={} h={} depth={} mips={} flags=0x{:x}",
+                        d.format, d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.flags
+                    ))
+                    .unwrap_or_else(|| "unknown".to_owned())
+            };
+            format!(
+                "resource_null={} dest=0x{dest_cpu:x} desc={:08x?} res=({resource_desc})",
+                resource.is_null(),
+                aligned.0
+            )
+        });
     }
 }
 
@@ -8385,8 +8785,23 @@ fn create_root_signature_for_stages(
     is_compute: bool,
 ) -> Result<ComPtr<ID3D12RootSignature>, String> {
     let mesh_shaders = host.probe.mesh_shader_tier != 0;
-    let plan = build_root_signature_plan(stages, is_compute, mesh_shaders)?;
-    create_root_signature_from_plan(host, &plan)
+    let mut plan = build_root_signature_plan(stages, is_compute, mesh_shaders)?;
+    match create_root_signature_from_plan(host, &plan) {
+        Ok(root) => Ok(root),
+        Err(err) if !host.probe.supports_sm66 => {
+            // Harness without the Agility SDK export loads the OS D3D12
+            // (SM 6.5), which rejects the SM 6.6 dynamic-resource flags.
+            // Retry without them so synthetic tests still validate the plan.
+            const HEAP_FLAGS: u32 = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+            if plan.flags & HEAP_FLAGS == 0 {
+                return Err(err);
+            }
+            plan.flags &= !HEAP_FLAGS;
+            create_root_signature_from_plan(host, &plan).map_err(|retry| format!("{err}; retry: {retry}"))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8452,7 +8867,58 @@ fn log_pso_failure_and_summary(
     log_summary(host);
 }
 
-fn log_device_removed_reason(hr: i32) {
+static TRACE_DEVICE_REMOVAL: OnceLock<bool> = OnceLock::new();
+static REMOVAL_TRACE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn trace_device_removal_enabled() -> bool {
+    *TRACE_DEVICE_REMOVAL.get_or_init(|| {
+        std::env::var_os("ATOLE_TRACE_DEVICE_REMOVAL").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+fn current_device_removed_reason(host: &HostState) -> i32 {
+    let Some(&slot) = host.original_vtable.get(37) else {
+        return 0;
+    };
+    if slot == 0 {
+        return 0;
+    }
+    // SAFETY: slot 37 is ID3D12Device::GetDeviceRemovedReason and
+    // host.device is the live PC device.
+    let get_reason: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(slot) };
+    // SAFETY: `get_reason` is the saved GetDeviceRemovedReason slot and
+    // `host.device` is the live host device.
+    unsafe { get_reason(host.device.as_ptr().cast::<c_void>()) }
+}
+
+/// Opt-in diagnostic (`ATOLE_TRACE_DEVICE_REMOVAL=1`): checks
+/// `GetDeviceRemovedReason` at candidate D3D12 call sites and logs the first
+/// context after which the device reports a removal reason. Zero cost when
+/// unset.
+pub(crate) fn check_device_removed(context: &str, details: impl FnOnce() -> String) {
+    if !trace_device_removal_enabled() || REMOVAL_TRACE_LOGGED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(host) = host() else {
+        return;
+    };
+    let reason = current_device_removed_reason(host);
+    if reason == 0 {
+        return;
+    }
+    if REMOVAL_TRACE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    logging::warn(format_args!(
+        "stage=device_removed_trace context={context} reason=0x{:08x} tid={tid} {}",
+        reason as u32,
+        details()
+    ));
+}
+
+pub(crate) fn log_device_removed_reason(hr: i32) {
     const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
     if hr != DXGI_ERROR_DEVICE_REMOVED {
         return;
@@ -8610,6 +9076,7 @@ fn log_pso_created_and_summary(host: &HostState, kind: &str) {
     logging::info(format_args!(
         "stage=pso_created kind={kind} count={count}"
     ));
+    check_device_removed("pso_created", || format!("kind={kind} count={count}"));
     // The summary is informational; writing it (and locking the runtime
     // counters) for every one of the title's tens of thousands of PSOs
     // serialised the PSO workers on the hot path. Keep it periodic.
@@ -9447,8 +9914,186 @@ fn shader_stage_for_type(typ: u32) -> Option<(&'static str, u32)> {
         4 => Some(("hull", D3D12_SHADER_VISIBILITY_HULL)),
         5 => Some(("geometry", D3D12_SHADER_VISIBILITY_GEOMETRY)),
         6 => Some(("compute", D3D12_SHADER_VISIBILITY_ALL)),
+        // Console stream subobject kinds 23 (AS) / 24 (MS).
+        23 => Some(("amplification", D3D12_SHADER_VISIBILITY_AMPLIFICATION)),
+        24 => Some(("mesh", D3D12_SHADER_VISIBILITY_MESH)),
         _ => None,
     }
+}
+
+/// Translates a console Mesh/Amplification pipeline-state stream (AS=23, MS=24)
+/// into a PC stream with translated DXIL stages (PC AS=24, MS=25), a host root
+/// signature built from the real stages and the original pixel shader (so the
+/// `v0.10.16` FALLBACK VS linkage alignment sees the title's real ISG1), and
+/// routes it through the in-process mesh bridge.
+unsafe fn pipeline_stream_mesh_impl(
+    host: &HostState,
+    this: *mut c_void,
+    items: &[ConsoleStreamItem],
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let mut first_hash_hex = "0000000000000000".to_owned();
+    let mut translated: Vec<TranslatedStage> = Vec::new();
+    let mut item_shader: Vec<Option<usize>> = vec![None; items.len()];
+    for (idx, it) in items.iter().enumerate() {
+        let Some((label, visibility)) = shader_stage_for_type(it.typ) else {
+            continue;
+        };
+        if it.size < 24 {
+            logging::warn(format_args!(
+                "stage=console_mesh_pso_invalid_shader type={} size={}",
+                it.typ, it.size
+            ));
+            return E_INVALIDARG;
+        }
+        let mut bc = ShaderBytecode {
+            p_shader_bytecode: ptr::null(),
+            bytecode_length: 0,
+        };
+        // SAFETY: a shader subobject has `D3D12_SHADER_BYTECODE` at +8 and the
+        // caller stream keeps it alive for the whole call.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                it.ptr.add(8),
+                &mut bc as *mut ShaderBytecode as *mut u8,
+                size_of::<ShaderBytecode>(),
+            );
+        }
+        let Some(input) = make_stage_input(label, visibility, bc) else {
+            continue;
+        };
+        if first_hash_hex == "0000000000000000" {
+            first_hash_hex = input.hash_hex.clone();
+        }
+        match translate_shader_hashed(input.label, input.bytes, &input.hash, host) {
+            Ok(shader) => {
+                if shader.dxil.is_empty() {
+                    log_pso_failure_and_summary(
+                        host,
+                        &input.hash_hex,
+                        input.label,
+                        E_INVALIDARG,
+                        "empty_dxil",
+                    );
+                    return E_INVALIDARG;
+                }
+                let shader_idx = translated.len();
+                translated.push(TranslatedStage {
+                    label: input.label,
+                    visibility: input.visibility,
+                    host: shader,
+                });
+                item_shader[idx] = Some(shader_idx);
+            }
+            Err(reason) => {
+                logging::warn(format_args!(
+                    "stage=console_mesh_shader_untranslated hash={} stage={} reason=\"{}\"",
+                    input.hash_hex,
+                    input.label,
+                    sanitize_reason(&reason)
+                ));
+                log_pso_failure_and_summary(
+                    host,
+                    &input.hash_hex,
+                    input.label,
+                    E_INVALIDARG,
+                    &reason,
+                );
+                return E_INVALIDARG;
+            }
+        }
+    }
+    let Some(ms_idx) = items
+        .iter()
+        .enumerate()
+        .find_map(|(i, it)| (it.typ == 24).then_some(item_shader[i]).flatten())
+    else {
+        logging::warn(format_args!(
+            "stage=console_mesh_pso_missing_ms items={}",
+            items.len()
+        ));
+        return E_INVALIDARG;
+    };
+    let _ = ms_idx;
+    let stages: Vec<(&HostShader, u32)> = translated
+        .iter()
+        .map(|stage| (&stage.host, stage.visibility))
+        .collect();
+    let root = match create_root_signature_for_stages(host, &stages, false) {
+        Ok(root) => root,
+        Err(reason) => {
+            logging::warn(format_args!(
+                "stage=root_sig_failed hash={first_hash_hex} stage=mesh reason=\"{}\"",
+                sanitize_reason(&reason)
+            ));
+            log_pso_failure_and_summary(
+                host,
+                &first_hash_hex,
+                "mesh",
+                E_INVALIDARG,
+                "root_signature_failed",
+            );
+            return E_INVALIDARG;
+        }
+    };
+    let root_ptr = root.as_ptr() as usize as u64;
+    let mut words: Vec<u64> = Vec::new();
+    let mut wrote_root = false;
+    for (idx, it) in items.iter().enumerate() {
+        // SAFETY: `parse_console_stream` validated `it.ptr..it.ptr+it.size`.
+        let raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) };
+        if let Some(shader_idx) = item_shader[idx] {
+            let shader = &translated[shader_idx].host;
+            let pc_type = match it.typ {
+                23 => 24u32, // AS
+                24 => 25u32, // MS
+                other => other,
+            };
+            let mut sub = [0u8; 24];
+            sub[0..4].copy_from_slice(&pc_type.to_le_bytes());
+            let p = shader.dxil.as_ptr() as usize as u64;
+            let n = shader.dxil.len() as u64;
+            sub[8..16].copy_from_slice(&p.to_le_bytes());
+            sub[16..24].copy_from_slice(&n.to_le_bytes());
+            append_stream_words(&mut words, &sub);
+        } else if it.typ == 0 && it.size >= 16 {
+            let mut sub = raw.to_vec();
+            sub[8..16].copy_from_slice(&root_ptr.to_le_bytes());
+            append_stream_words(&mut words, &sub);
+            wrote_root = true;
+        } else if it.typ == 14 {
+            let mut sub = raw.to_vec();
+            if rewrite_console_topology_subobject(&mut sub) {
+                append_stream_words(&mut words, &sub);
+            } else {
+                append_stream_words(&mut words, raw);
+            }
+        } else if it.typ == 15 || it.typ == 16 {
+            let mut sub = raw.to_vec();
+            if rewrite_console_format_subobject(&mut sub) {
+                append_stream_words(&mut words, &sub);
+            } else {
+                append_stream_words(&mut words, raw);
+            }
+        } else {
+            append_stream_words(&mut words, raw);
+        }
+    }
+    if !wrote_root {
+        let mut sub = [0u8; 16];
+        sub[0..4].copy_from_slice(&0u32.to_le_bytes());
+        sub[8..16].copy_from_slice(&root_ptr.to_le_bytes());
+        append_stream_words(&mut words, &sub);
+    }
+    let pc_desc = D3D12PipelineStateStreamDesc {
+        size_in_bytes: words.len() * 8,
+        p_pipeline_state_subobject_stream: words.as_mut_ptr().cast(),
+    };
+    // SAFETY: `words` and the translated DXIL/root signature buffers stay alive
+    // across the synchronous bridge call; the bridge routes the MS stream to
+    // `atole-mh` and never calls a native mesh PSO creation.
+    unsafe { mh_bridge::handle_create_pipeline_state(this, &pc_desc, riid, out) }
 }
 
 /// Console device slot 86 `CreatePipelineState` stream: translates console
@@ -9479,29 +10124,9 @@ unsafe fn pipeline_stream_impl(
         }
     };
     if items.iter().any(|it| it.typ == 23 || it.typ == 24) {
-        // Console AS/MS stream: shift to PC AS=24 / MS=25 and let the in-process
-        // mesh bridge own conversion and emulated pipeline state creation.
-        let mut words: Vec<u64> = Vec::new();
-        for it in &items {
-            // SAFETY: `it.ptr..it.ptr+it.size` is inside the caller's stream.
-            let mut raw = unsafe { std::slice::from_raw_parts(it.ptr, it.size) }.to_vec();
-            if it.typ == 23 || it.typ == 24 {
-                let pc_type = if it.typ == 23 { 24u32 } else { 25u32 };
-                raw[0..4].copy_from_slice(&pc_type.to_le_bytes());
-            } else if it.typ == 14 {
-                let _ = rewrite_console_topology_subobject(&mut raw);
-            } else if it.typ == 15 || it.typ == 16 {
-                let _ = rewrite_console_format_subobject(&mut raw);
-            }
-            append_stream_words(&mut words, &raw);
-        }
-        let remapped = D3D12PipelineStateStreamDesc {
-            size_in_bytes: words.len() * 8,
-            p_pipeline_state_subobject_stream: words.as_mut_ptr().cast(),
-        };
-        // SAFETY: `remapped` points at aligned words live for this call; the
-        // bridge parses PC subobjects and routes MS to atole-mh.
-        return unsafe { mh_bridge::handle_create_pipeline_state(this, &remapped, riid, out) };
+        // Console AS/MS stream: translate stages, build/register the host root
+        // signature and shift to PC AS=24 / MS=25 before the mesh bridge.
+        return unsafe { pipeline_stream_mesh_impl(host, this, &items, riid, out) };
     }
 
     let mut shaders: Vec<HostShader> = Vec::new();
@@ -10880,6 +11505,16 @@ unsafe extern "system" fn hook_console_create_at_address(
         unsafe {
             replay_pending_placed_texture_views(host, this, address, final_desc.dimension);
         }
+        check_device_removed("create_at_address", || {
+            format!(
+                "address=0x{address:x} dim={} width={} height={} mips={} fmt={} heap={used_kind}",
+                final_desc.dimension,
+                final_desc.width,
+                final_desc.height,
+                final_desc.mip_levels,
+                final_desc.format
+            )
+        });
         if trace_mesh_hooks() {
             logging::info(format_args!(
                 "stage=console_create_at_address_ok address=0x{address:x} width={} height={} mips={} fmt={} dim={} flags=0x{console_flags:x} layout={layout} out=0x{:x} gpu_va=0x{:x} heap={}",
@@ -11430,6 +12065,20 @@ unsafe extern "system" fn hook_create_committed_resource(
             if out.is_null() { 0 } else { (unsafe { *out }) as usize }
         ));
     }
+    if hr < 0 {
+        log_device_removed_reason(hr);
+    } else {
+        if !out.is_null() {
+            // SAFETY: original succeeded and filled `out` with a live resource.
+            unsafe { wrap_map_probe_diag(*out, sanitized.as_ref(), "committed") };
+        }
+        check_device_removed("create_committed", || {
+            format!(
+                "out=0x{:x}",
+                if out.is_null() { 0 } else { (unsafe { *out }) as usize }
+            )
+        });
+    }
     hr
 }
 
@@ -11572,6 +12221,10 @@ unsafe extern "system" fn hook_create_placed_resource(
             hr as u32,
             if out.is_null() { 0 } else { (unsafe { *out }) as usize }
         ));
+    }
+    if hr >= 0 && !out.is_null() {
+        // SAFETY: original succeeded and filled `out` with a live resource.
+        unsafe { wrap_map_probe_diag(*out, sanitized.as_ref(), "placed") };
     }
     hr
 }
@@ -12169,6 +12822,32 @@ unsafe fn translate_handle_array(starts: *const u64, count: u32) -> Option<Vec<u
     Some(out)
 }
 
+const PC_CBV_MAX_BYTES: u32 = 64 * 1024;
+const PC_CBV_ALIGNMENT: u64 = 256;
+
+/// PC constant-buffer views clamp to 64 KiB and round the declared size up to
+/// whole 256-byte units (VODKA `constant_bytes`).
+fn pc_cbv_size(size: u32) -> u32 {
+    if size == 0 {
+        0
+    } else {
+        size.min(PC_CBV_MAX_BYTES)
+            .next_multiple_of(PC_CBV_ALIGNMENT as u32)
+    }
+}
+
+/// A PC constant-buffer view is valid only when both location and size are
+/// non-zero and the GPU address is 256-byte aligned. Anything else becomes a
+/// legal null view instead of removing the device in
+/// `CreateConstantBufferView`.
+fn pc_cbv_view(location: u64, size: u32) -> Option<(u64, u32)> {
+    if size == 0 || location == 0 || !location.is_multiple_of(PC_CBV_ALIGNMENT) {
+        None
+    } else {
+        Some((location, size))
+    }
+}
+
 unsafe extern "system" fn hook_create_constant_buffer_view(
     this: *mut c_void,
     desc: *const c_void,
@@ -12188,20 +12867,15 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
         local = unsafe { *(desc as *const [u32; 4]) };
     }
     let raw_location = u64::from(local[0]) | (u64::from(local[1]) << 32);
-    let mut size = local[2];
-    let aligned_size = if size == 0 {
-        0
-    } else {
-        (size + 255) & !255
-    };
-    if aligned_size != size {
+    let raw_size = local[2];
+    let size = pc_cbv_size(raw_size);
+    if size != raw_size {
         static CBV_SIZE_LOGS: AtomicU64 = AtomicU64::new(0);
         if CBV_SIZE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
             logging::info(format_args!(
-                "stage=cbv_size_adjusted from={size} to={aligned_size}"
+                "stage=cbv_size_adjusted from={raw_size} to={size}"
             ));
         }
-        size = aligned_size;
     }
     let translated_location = crate::mh_bridge::translate_title_va(raw_location);
     let direct_location = translated_location.filter(|location| location % 256 == 0);
@@ -12225,9 +12899,25 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     } else {
         raw_location
     };
-    local[0] = location as u32;
-    local[1] = (location >> 32) as u32;
-    local[2] = size;
+    let resolved = pc_cbv_view(location, size);
+    let nulled = resolved.is_none();
+    let mut local = if nulled { [0u32; 4] } else { local };
+    if let Some((aligned_location, aligned_size)) = resolved {
+        local[0] = aligned_location as u32;
+        local[1] = (aligned_location >> 32) as u32;
+        local[2] = aligned_size;
+    } else if trace_device_removal_enabled() {
+        static NULLED_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if NULLED_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            logging::warn(format_args!(
+                "stage=cbv_nulled raw_location=0x{raw_location:x} location=0x{location:x} raw_size={raw_size} size={size} dest=0x{:x} translated={} direct={} shadowed={}",
+                translate_descriptor(dest),
+                translated_location.is_some(),
+                direct_location.is_some(),
+                shadowed_location.is_some()
+            ));
+        }
+    }
     if trace_mesh_hooks() {
         let title_words = if dest != 0 && !crate::console_heap::translate_cpu_handle(dest).eq(&dest) {
             dump_title_words(dest, 8)
@@ -12246,15 +12936,80 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
     }
     // SAFETY: forwarded with a translated destination descriptor handle and
     // a 256-byte-aligned CBV size/address.
-    unsafe { original(this, local.as_ptr().cast(), translate_descriptor(dest)) };
-    let record_va = if shadowed_location.is_some()
-        || (raw_location != 0
-            && (location != raw_location || translated_location == Some(raw_location)))
+    let dest_pc = translate_descriptor(dest);
+    if trace_device_removal_enabled() && raw_location % 256 != 0 && location % 256 != 0 {
+        static UNALIGNED_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if UNALIGNED_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+            let mut info =
+                windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: VirtualQuery only inspects the process address space.
+            let queried = unsafe {
+                windows_sys::Win32::System::Memory::VirtualQuery(
+                    raw_location as *const c_void,
+                    &mut info,
+                    size_of::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            logging::warn(format_args!(
+                "stage=cbv_unaligned raw_location=0x{raw_location:x} location=0x{location:x} size={size} dest=0x{dest_pc:x} translated={} direct={} shadowed={} readable={} vq_ok={} vq_state=0x{:x} vq_protect=0x{:x} vq_base=0x{:x} vq_region=0x{:x} backing_remaining={:?} translate_title={:?}",
+                translated_location.is_some(),
+                direct_location.is_some(),
+                shadowed_location.is_some(),
+                readable_range(raw_location, size as usize),
+                queried != 0,
+                info.State,
+                info.Protect,
+                info.BaseAddress as usize,
+                info.RegionSize,
+                crate::mh_bridge::title_va_backing_remaining(raw_location),
+                crate::mh_bridge::translate_title_va(raw_location)
+            ));
+        }
+    }
+    check_device_removed("cbv_view_pre", || {
+        format!(
+            "raw_location=0x{raw_location:x} location=0x{location:x} size={size} dest=0x{dest_pc:x} translated={} direct={} shadowed={}",
+            translated_location.is_some(),
+            direct_location.is_some(),
+            shadowed_location.is_some()
+        )
+    });
+    unsafe { original(this, local.as_ptr().cast(), dest_pc) };
+    let removal_reason = if trace_device_removal_enabled() {
+        current_device_removed_reason(host)
+    } else {
+        0
+    };
+    if removal_reason != 0 {
+        static CBV_REMOVED_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if CBV_REMOVED_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            logging::warn(format_args!(
+                "stage=cbv_view_removed reason=0x{:08x} raw_location=0x{raw_location:x} location=0x{location:x} size={size} dest=0x{dest_pc:x} translated={} direct={} shadowed={}",
+                removal_reason as u32,
+                translated_location.is_some(),
+                direct_location.is_some(),
+                shadowed_location.is_some()
+            ));
+        }
+    }
+    check_device_removed("cbv_view", || {
+        format!(
+            "raw_location=0x{raw_location:x} location=0x{location:x} size={size} dest=0x{dest_pc:x} translated={} direct={} shadowed={}",
+            translated_location.is_some(),
+            direct_location.is_some(),
+            shadowed_location.is_some()
+        )
+    });
+    let record_va = if !nulled
+        && (shadowed_location.is_some()
+            || (raw_location != 0
+                && (location != raw_location || translated_location == Some(raw_location))))
     {
         location
     } else {
         0
     };
+    let record_size = if nulled { 0 } else { size };
     register_descriptor_record(
         dest,
         translate_descriptor(dest),
@@ -12262,7 +13017,7 @@ unsafe extern "system" fn hook_create_constant_buffer_view(
             kind: RECORD_KIND_CBV,
             src_pc_cpu: translate_descriptor(dest),
             aux_va: record_va,
-            aux_size: size,
+            aux_size: record_size,
         },
     );
     if trace_mesh_hooks() {
@@ -12416,21 +13171,6 @@ fn forget_dsv_dimensions_range(base: u64, count: u32, step: u64) {
     map.retain(|&handle, _| handle < base || handle >= end);
 }
 
-/// True when the console caller passed a null/zero view description with a
-/// null resource (PC treats that as an illegal descriptor call).
-// SAFETY: `desc` is null or the caller's readable console view description;
-// the first four dwords are read unaligned only after the null check.
-unsafe fn console_view_desc_missing(desc: *const c_void) -> bool {
-    if desc.is_null() {
-        return true;
-    }
-    // SAFETY: the title passes a readable view description; the first 4
-    // dwords are enough to identify an all-zero description for every view
-    // kind.
-    let words = unsafe { std::ptr::read_unaligned(desc as *const [u32; 4]) };
-    words.iter().all(|&word| word == 0)
-}
-
 /// Host buffer VA and byte size for a buffer view's record (0 when the view
 /// is not a non-empty buffer view or the resource has no GPU VA).
 // SAFETY: `desc` may be null or a readable 40-byte view description; `resource`
@@ -12572,18 +13312,84 @@ unsafe extern "system" fn hook_create_shader_resource_view(
         ));
     }
     crate::api_stats::bump(&crate::api_stats::CREATE_SRV);
-    // SAFETY: `desc` is the caller's view description (or null), and
-    // `console_view_desc_missing` only reads it after its null check.
-    let desc = if resource.is_null() && unsafe { console_view_desc_missing(desc) } {
+    // PC D3D12 still validates the view description even when the resource is
+    // NULL (the console passes stale/console-only words here), which removes
+    // the device. A NULL resource always becomes our benign null-view
+    // description, matching the console's "no view" semantics.
+    let desc = if resource.is_null() {
         (&raw const NULL_SRV_DESC).cast::<c_void>()
     } else {
         desc
     };
     let (aux_va, aux_size) = unsafe { buffer_view_record_aux(resource, desc, false) };
+    let dest_pc = translate_descriptor(dest);
+    let track_removal = trace_device_removal_enabled();
+    let final_words = if !track_removal || desc.is_null() {
+        None
+    } else {
+        // SAFETY: `desc` is a readable 40-byte PC SRV description.
+        Some(unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) })
+    };
+    let final_res_desc = if !track_removal || resource.is_null() {
+        None
+    } else {
+        // SAFETY: `resource` is a live ID3D12Resource*.
+        unsafe { query_resource_desc(resource) }
+    };
+    let pre_reason = if track_removal {
+        current_device_removed_reason(host)
+    } else {
+        0
+    };
     // SAFETY: forwarded with a translated destination descriptor handle and
     // a non-null PC description (benign null-view desc when the caller passed
     // NULL).
-    unsafe { original(this, resource, desc, translate_descriptor(dest)) };
+    unsafe { original(this, resource, desc, dest_pc) };
+    let removal_reason = if track_removal {
+        current_device_removed_reason(host)
+    } else {
+        0
+    };
+    if pre_reason == 0 && removal_reason != 0 {
+        static SRV_REMOVED_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if SRV_REMOVED_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            let res = final_res_desc.map_or_else(
+                || "null".to_owned(),
+                |d| {
+                    format!(
+                        "fmt={} dim={} w={} h={} depth={} mips={} flags=0x{:x} layout={}",
+                        d.format,
+                        d.dimension,
+                        d.width,
+                        d.height,
+                        d.depth_or_array_size,
+                        d.mip_levels,
+                        d.flags,
+                        d.layout
+                    )
+                },
+            );
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            logging::warn(format_args!(
+                "stage=srv_view_removed reason=0x{:08x} tid={tid} resource=0x{:x} dest=0x{dest_pc:x} words={final_words:08x?} res=({res}) desc_null={}",
+                removal_reason as u32, resource as usize, desc.is_null()
+            ));
+        }
+    }
+    check_device_removed("srv_view", || {
+        let words = if desc.is_null() {
+            [0u32; 10]
+        } else {
+            // SAFETY: the engine passes a readable 40-byte PC view description.
+            unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) }
+        };
+        format!(
+            "resource_null={} resource=0x{:x} dest=0x{:x} desc={words:08x?}",
+            resource.is_null(),
+            resource as usize,
+            translate_descriptor(dest)
+        )
+    });
     register_descriptor_record(
         dest,
         translate_descriptor(dest),
@@ -12693,9 +13499,7 @@ unsafe extern "system" fn hook_create_unordered_access_view(
             crate::console_heap::is_valid_pc_cpu_handle(pc_dest)
         ));
     }
-    // SAFETY: `desc` is the caller's view description (or null), and
-    // `console_view_desc_missing` only reads it after its null check.
-    let desc = if resource.is_null() && unsafe { console_view_desc_missing(desc) } {
+    let desc = if resource.is_null() {
         (&raw const NULL_UAV_DESC).cast::<c_void>()
     } else {
         desc
@@ -12704,6 +13508,21 @@ unsafe extern "system" fn hook_create_unordered_access_view(
     // SAFETY: forwarded with a translated destination descriptor handle and a
     // non-null PC description (null-view desc when the caller passed NULL).
     unsafe { original(this, resource, counter, desc, translate_descriptor(dest)) };
+    check_device_removed("uav_view", || {
+        let words = if desc.is_null() {
+            [0u32; 10]
+        } else {
+            // SAFETY: the engine passes a readable 40-byte PC view description.
+            unsafe { std::ptr::read_unaligned(desc as *const [u32; 10]) }
+        };
+        format!(
+            "resource_null={} resource=0x{:x} counter=0x{:x} dest=0x{:x} desc={words:08x?}",
+            resource.is_null(),
+            resource as usize,
+            counter as usize,
+            translate_descriptor(dest)
+        )
+    });
     register_descriptor_record(
         dest,
         translate_descriptor(dest),
@@ -12746,9 +13565,7 @@ unsafe extern "system" fn hook_create_render_target_view(
             translate_descriptor(dest)
         ));
     }
-    // SAFETY: `desc` is the caller's view description (or null), and
-    // `console_view_desc_missing` only reads it after its null check.
-    let desc = if resource.is_null() && unsafe { console_view_desc_missing(desc) } {
+    let desc = if resource.is_null() {
         (&raw const NULL_RTV_DESC).cast::<c_void>()
     } else {
         desc
@@ -12756,6 +13573,20 @@ unsafe extern "system" fn hook_create_render_target_view(
     // SAFETY: forwarded with a translated destination descriptor handle and a
     // non-null PC description.
     unsafe { original(this, resource, desc, translate_descriptor(dest)) };
+    check_device_removed("rtv_view", || {
+        let words = if desc.is_null() {
+            [0u32; 6]
+        } else {
+            // SAFETY: the engine passes a readable 24-byte PC view description.
+            unsafe { std::ptr::read_unaligned(desc as *const [u32; 6]) }
+        };
+        format!(
+            "resource_null={} resource=0x{:x} dest=0x{:x} desc={words:08x?}",
+            resource.is_null(),
+            resource as usize,
+            translate_descriptor(dest)
+        )
+    });
 }
 
 unsafe extern "system" fn hook_create_depth_stencil_view(
@@ -12793,9 +13624,7 @@ unsafe extern "system" fn hook_create_depth_stencil_view(
             translated_dest
         ));
     }
-    // SAFETY: `desc` is the caller's view description (or null), and
-    // `console_view_desc_missing` only reads it after its null check.
-    let desc = if resource.is_null() && unsafe { console_view_desc_missing(desc) } {
+    let desc = if resource.is_null() {
         (&raw const NULL_DSV_DESC).cast::<c_void>()
     } else {
         desc
@@ -12803,6 +13632,19 @@ unsafe extern "system" fn hook_create_depth_stencil_view(
     // SAFETY: forwarded with a translated destination descriptor handle and a
     // non-null PC description.
     unsafe { original(this, resource, desc, translated_dest) };
+    check_device_removed("dsv_view", || {
+        let words = if desc.is_null() {
+            [0u32; 6]
+        } else {
+            // SAFETY: the engine passes a readable 24-byte PC view description.
+            unsafe { std::ptr::read_unaligned(desc as *const [u32; 6]) }
+        };
+        format!(
+            "resource_null={} resource=0x{:x} dest=0x{translated_dest:x} desc={words:08x?}",
+            resource.is_null(),
+            resource as usize
+        )
+    });
     record_dsv_dimensions(translated_dest, dims);
 }
 
@@ -13140,6 +13982,20 @@ unsafe extern "system" fn hook_create_committed_resource_x(
             if out.is_null() { 0 } else { (unsafe { *out }) as usize }
         ));
     }
+    if hr < 0 {
+        log_device_removed_reason(hr);
+    } else {
+        if !out.is_null() {
+            // SAFETY: original succeeded and filled `out` with a live resource.
+            unsafe { wrap_map_probe_diag(*out, sanitized.as_ref(), "committed_x") };
+        }
+        check_device_removed("create_committed_x", || {
+            format!(
+                "out=0x{:x}",
+                if out.is_null() { 0 } else { (unsafe { *out }) as usize }
+            )
+        });
+    }
     hr
 }
 
@@ -13302,12 +14158,12 @@ unsafe extern "system" fn hook_create_fence(
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(host.original_vtable[SLOT_CREATE_FENCE]) };
-    if crate::presenter::in_swapchain_device_call() {
-        // DXGI during swap-chain creation expects a real PC ID3D12Fence, not
-        // our console wrapper; the signature is identical.
-        logging::info(format_args!("stage=dxgi_device_forward slot=36"));
-        // SAFETY: args come from the caller's CreateFence call and are
-        // forwarded to the real device slot on this DXGI thread.
+    if crate::presenter::in_swapchain_device_call()
+        || crate::mh_bridge::engine_fence_creation_active()
+    {
+        // DXGI during swap-chain creation and the in-process mesh engine both
+        // expect a real PC ID3D12Fence, not our console wrapper; the signature
+        // is identical.
         return unsafe { original(this, initial_value, flags, iid, out) };
     }
     // SAFETY: args come from the caller's CreateFence call and are forwarded
@@ -14022,6 +14878,9 @@ mod tests {
 
     #[test]
     fn host_device_and_root_signature_creation_are_tolerant() {
+        let _mesh_test_guard = crate::TEST_MESH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let host = match host() {
             Ok(host) => host,
             Err(err) => {
@@ -14083,6 +14942,13 @@ mod tests {
     /// Tolerant: skips cleanly if no D3D12 device is available in the harness.
     #[test]
     fn real_device_mesh_bridge_hooks_wrap_console_objects() {
+        let _mesh_test_guard = crate::TEST_MESH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _layout_guard = crate::console_list::TEST_NEWER_LAYOUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::console_list::set_newer_layout(true);
         let host = match host() {
             Ok(host) => host,
             Err(err) => {
@@ -14793,7 +15659,8 @@ mod tests {
         let mut backing = vec![0u8; 256];
         let backing_addr = backing.as_mut_ptr() as u64;
 
-        // 1. Tiled texture (`linear_texture = false`) forwards to orig_get_gpu_va.
+        // 1. Tiled texture outside the pager windows keeps the host
+        // GetGPUVirtualAddress (0 on PC for textures).
         let mut tiled_tex = MockResource {
             vtbl: vtbl.as_ptr(),
         };
@@ -14813,7 +15680,9 @@ mod tests {
                 std::mem::transmute(*tiled_tex.vtbl.add(11));
             get_va_fn(tiled_tex_ptr)
         };
-        assert_eq!(tiled_va, 0xDEAD_BEEF_0000);
+        if !title_va_in_pager_window(backing_addr) {
+            assert_eq!(tiled_va, 0xDEAD_BEEF_0000);
+        }
         unsafe {
             let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
                 std::mem::transmute(*tiled_tex.vtbl.add(2));
@@ -15936,8 +16805,9 @@ mod tests {
             cache.reserve_or_hit((1, 1), 1),
             ShadowReserve::Hit(entry) if entry.ptr == 1
         ));
+        let new_key = MAX_TITLE_SHADOW_ENTRIES as u64 + 10;
         assert_eq!(
-            test_reserve_commit(&mut cache, (10_000, 1), 1, 99),
+            test_reserve_commit(&mut cache, (new_key, 1), 1, 99),
             Ok(false)
         );
         assert_eq!(cache.map.len(), MAX_TITLE_SHADOW_ENTRIES - 1);
@@ -15951,7 +16821,7 @@ mod tests {
         let retired = cache.take_retired();
         assert_eq!(retired.len(), 1);
         assert_eq!(
-            test_reserve_commit(&mut cache, (10_000, 1), 1, 99),
+            test_reserve_commit(&mut cache, (new_key, 1), 1, 99),
             Ok(true)
         );
         assert_eq!(cache.map.len(), MAX_TITLE_SHADOW_ENTRIES);
@@ -15985,8 +16855,10 @@ mod tests {
         let words = [0u32; 14];
         let key = |address: u64| (address, words);
         let half = MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES;
+        let slots = MAX_PLACED_TEXTURE_SHADOW_BYTES / MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES;
+        assert!(slots >= 2);
         assert_eq!(
-            2 * MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES,
+            slots * MAX_PLACED_TEXTURE_SHADOW_ENTRY_BYTES,
             MAX_PLACED_TEXTURE_SHADOW_BYTES
         );
         let mut cache = PlacedTextureShadowCache::default();
@@ -16012,23 +16884,25 @@ mod tests {
             PlacedTextureShadowReserve::Hit(ptr) if ptr == 0x100
         ));
         assert_eq!(cache.total_bytes, half);
-        assert!(matches!(
-            cache.reserve(key(2), half),
-            PlacedTextureShadowReserve::Reserved
-        ));
-        cache.commit(key(2), 0x200);
+        for slot in 2..=slots {
+            assert!(matches!(
+                cache.reserve(key(slot), half),
+                PlacedTextureShadowReserve::Reserved
+            ));
+            cache.commit(key(slot), 0x100 + slot as usize);
+        }
         assert_eq!(cache.total_bytes, MAX_PLACED_TEXTURE_SHADOW_BYTES);
         assert!(matches!(
-            cache.reserve(key(3), 1),
+            cache.reserve(key(slots + 1), 1),
             PlacedTextureShadowReserve::Capped
         ));
         assert_eq!(cache.total_bytes, MAX_PLACED_TEXTURE_SHADOW_BYTES);
-        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.map.len(), slots as usize);
         // Cancelling a failed reservation frees the budget again.
         cache.cancel(half);
-        assert_eq!(cache.total_bytes, half);
+        assert_eq!(cache.total_bytes, MAX_PLACED_TEXTURE_SHADOW_BYTES - half);
         assert!(matches!(
-            cache.reserve(key(3), 1),
+            cache.reserve(key(slots + 1), 1),
             PlacedTextureShadowReserve::Reserved
         ));
         cache.cancel(1);
@@ -16306,4 +17180,50 @@ mod tests {
         assert_eq!(mapped_small.0[1], 4);
         assert!(remap_pc_small_view_desc(ptr::null()).is_none());
     }
+
+    #[test]
+    fn pc_cbv_size_clamps_and_rounds_like_vodka() {
+        assert_eq!(pc_cbv_size(0), 0);
+        assert_eq!(pc_cbv_size(1), 256);
+        assert_eq!(pc_cbv_size(256), 256);
+        assert_eq!(pc_cbv_size(257), 512);
+        assert_eq!(pc_cbv_size(64 * 1024), 64 * 1024);
+        assert_eq!(pc_cbv_size(64 * 1024 + 1), 64 * 1024);
+        assert_eq!(pc_cbv_size(u32::MAX), 64 * 1024);
+    }
+
+    #[test]
+    fn pc_cbv_view_rejects_unaligned_or_empty_views() {
+        assert_eq!(pc_cbv_view(0x1_0000_0000, 256), Some((0x1_0000_0000, 256)));
+        assert_eq!(pc_cbv_view(0x1_0000_0000 + 0x70, 256), None);
+        assert_eq!(pc_cbv_view(0, 256), None);
+        assert_eq!(pc_cbv_view(0x1_0000_0000, 0), None);
+    }
+
+    #[test]
+    fn wrapped_texture_gpu_va_returns_title_va_only_for_mapped_textures() {
+        const TEX: u32 = RESOURCE_DIMENSION_TEXTURE2D;
+        const BUF: u32 = mh_d3d12_raw::types::D3D12_RESOURCE_DIMENSION_BUFFER;
+        assert_eq!(
+            wrapped_texture_gpu_va(0xB6CC_00000, TEX, true, false, 0),
+            0xB6CC_00000
+        );
+        assert_eq!(
+            wrapped_texture_gpu_va(0xB6CC_00000, TEX, false, true, 0),
+            0xB6CC_00000
+        );
+        assert_eq!(
+            wrapped_texture_gpu_va(0x1_0000_0000, TEX, false, false, 0xDEAD),
+            0xDEAD
+        );
+        assert_eq!(
+            wrapped_texture_gpu_va(0xB6CC_00000, BUF, true, true, 0xBEEF),
+            0xBEEF
+        );
+        assert_eq!(wrapped_texture_gpu_va(0, TEX, true, true, 0xDEAD), 0xDEAD);
+    }
 }
+
+#[cfg(test)]
+#[path = "d3d12_host_mesh_tests.rs"]
+mod mesh_gpu_tests;

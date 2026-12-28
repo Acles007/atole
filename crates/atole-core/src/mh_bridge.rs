@@ -1,7 +1,7 @@
 //! In-process bridge between `atole-core` D3D12 host hooks and `atole-mh`.
 //!
 //! Host hooks installed on the real PC `ID3D12Device` / command-list COM
-//! objects forward into the in-process `atole-mh` v0.10.9 emulation engine
+//! objects forward into the in-process `atole-mh` v0.10.16 emulation engine
 //! without an external `d3d12.dll` proxy. Every original (unhooked) device
 //! method is captured once in [`DeviceSlots`] so bridge callbacks never
 //! re-enter a patched vtable slot.
@@ -151,6 +151,40 @@ fn list_devices() -> &'static RwLock<HashMap<usize, usize>> {
     LISTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+thread_local! {
+    /// Depth of in-process calls into the `mh-emu` engine. The engine creates
+    /// its internal submission/TopologyCache fences through the device vtable
+    /// slot 36 and expects real PC `ID3D12Fence*` objects; the device hook
+    /// returns raw PC fences while this counter is non-zero.
+    static ENGINE_CALL_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct EngineCallGuard;
+
+impl EngineCallGuard {
+    fn enter() -> Self {
+        ENGINE_CALL_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for EngineCallGuard {
+    fn drop(&mut self) {
+        ENGINE_CALL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn with_engine<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = EngineCallGuard::enter();
+    f()
+}
+
+/// True while the current thread is inside an `mh-emu` engine call (its
+/// internal `CreateFence` calls must receive real PC fence objects).
+pub(crate) fn engine_fence_creation_active() -> bool {
+    ENGINE_CALL_DEPTH.with(|depth| depth.get() > 0)
+}
+
 fn slots_for(dev: *mut c_void) -> Option<DeviceSlots> {
     if dev.is_null() {
         return None;
@@ -281,10 +315,11 @@ pub unsafe fn register_device(dev: *mut c_void, slots: DeviceSlots) {
     if let Ok(mut g) = devices().write() {
         g.insert(dev as usize, RegisteredDevice { slots, ops });
     }
+    LAST_DEVICE.store(dev as usize, Ordering::Release);
     // SAFETY: Caller guarantees `dev` is a live `ID3D12Device*`.
-    unsafe { atole_mh::on_device_created(dev as *mut ID3D12Device) };
+    with_engine(|| unsafe { atole_mh::on_device_created(dev as *mut ID3D12Device) });
     let native16 = probe_native16(dev, &slots);
-    atole_mh::set_device_native16(dev as *mut ID3D12Device, native16);
+    with_engine(|| atole_mh::set_device_native16(dev as *mut ID3D12Device, native16));
     logging::info(format_args!(
         "stage=mesh_bridge_device_register dev=0x{:x} native16={} create_root_sig=0x{:x} create_cmd_sig=0x{:x} create_pso_stream=0x{:x} create_committed=0x{:x} check_features=0x{:x}",
         dev as usize,
@@ -313,7 +348,8 @@ pub unsafe fn unregister_device(dev: *mut c_void) {
     if let Ok(mut l) = list_devices().write() {
         l.retain(|_, &mut v| v != key);
     }
-    atole_mh::on_device_destroyed(dev);
+    let _ = LAST_DEVICE.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+    with_engine(|| atole_mh::on_device_destroyed(dev));
 }
 
 /// Returns the [`EmuDeviceOps`] callbacks for a registered device. Unregistered
@@ -554,7 +590,9 @@ pub unsafe fn handle_create_root_signature(
         host_retry = true;
     }
 
-    let Some(rw) = atole_mh::build_root_signature_variants(slice, false) else {
+    let Some(info) = (unsafe {
+        register_root_signature_impl(dev, orig, rs_host, node_mask, slice)
+    }) else {
         logging::info(format_args!(
             "stage=mesh_root_sig registered=0 node_mask={} hr=0x{:08x} cause=no_variants host_retry={}",
             node_mask,
@@ -563,41 +601,133 @@ pub unsafe fn handle_create_root_signature(
         ));
         return hr;
     };
-    let plan = aux_variant_plan(&rw);
-    let mut gfx_aux: *mut c_void = ptr::null_mut();
-    let mut compute_aux: *mut c_void = ptr::null_mut();
-    if plan.gfx {
-        // SAFETY: `orig` is the unhooked original and the rw blobs are alive.
-        gfx_aux = unsafe { create_aux_root_signature(orig, dev, node_mask, &rw.gfx_blob) };
-        if plan.compute {
-            // SAFETY: Same as above for the compute variant blob.
-            compute_aux = unsafe { create_aux_root_signature(orig, dev, node_mask, &rw.compute_blob) };
-        }
-    }
-    // SAFETY: `rs_host` is a live root signature returned by the original or
-    // retry; `slice` is the original game blob; aux pointers own one reference
-    // each (or are null) and ownership transfers to the registry.
-    unsafe {
-        atole_mh::register_root_signature_ext(
-            rs_host as *mut ID3D12RootSignature,
-            node_mask,
-            slice,
-            &rw,
-            gfx_aux as *mut ID3D12RootSignature,
-            compute_aux as *mut ID3D12RootSignature,
-        );
-    }
     ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed);
     logging::info(format_args!(
-        "stage=mesh_root_sig registered=1 node_mask={} params={} gfx_aux={} compute_aux={} host_retry={} hr=0x{:08x}",
+        "stage=mesh_root_sig registered=1 node_mask={} params={} gfx_aux={} compute_aux={} host_retry={} source=title hr=0x{:08x}",
         node_mask,
-        rw.num_params,
-        u8::from(!gfx_aux.is_null()),
-        u8::from(!compute_aux.is_null()),
+        info.num_params,
+        u8::from(info.gfx_aux),
+        u8::from(info.compute_aux),
         u8::from(host_retry),
         hr as u32
     ));
     hr
+}
+
+/// Builds the auxiliary `space 999` variants and registers `host_rs` with
+/// `atole-mh`. Mirrors `mh-proxy`: even when no rewrite is possible, the
+/// original root signature is registered with variants disabled so emulated
+/// Mesh PSOs still resolve `get_rs_info`.
+///
+/// # Safety
+/// `dev` must be a live device, `orig` the unhooked `CreateRootSignature`
+/// slot, `host_rs` a live root signature, and `blob` readable for its length.
+unsafe fn register_root_signature_impl(
+    dev: *mut c_void,
+    orig: FnCreateRootSignatureRaw,
+    host_rs: *mut c_void,
+    node_mask: u32,
+    blob: &[u8],
+) -> Option<RegisteredRootSigInfo> {
+    if host_rs.is_null() || blob.len() < 16 {
+        return None;
+    }
+    let rw = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        atole_mh::build_root_signature_variants(blob, false)
+    }))
+    .ok()
+    .flatten();
+    let plan = rw.as_ref().map(aux_variant_plan).unwrap_or_default();
+    let default_rw = atole_mh::RootSigRewrite::default();
+    let rw_used = if plan.gfx {
+        rw.as_ref().unwrap_or(&default_rw)
+    } else {
+        &default_rw
+    };
+    let mut gfx_aux: *mut c_void = ptr::null_mut();
+    let mut compute_aux: *mut c_void = ptr::null_mut();
+    if plan.gfx {
+        // SAFETY: `orig` is the unhooked original and the rewrite blobs are
+        // alive across the synchronous auxiliary creations.
+        gfx_aux = unsafe { create_aux_root_signature(orig, dev, node_mask, &rw_used.gfx_blob) };
+        if plan.compute {
+            // SAFETY: same as above for the compute variant blob.
+            compute_aux =
+                unsafe { create_aux_root_signature(orig, dev, node_mask, &rw_used.compute_blob) };
+        }
+    }
+    let mut transferred = false;
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `host_rs` is a live root signature; `blob` is the original
+        // game blob; aux pointers own one reference each (or are null) and
+        // ownership transfers to the registry.
+        unsafe {
+            atole_mh::register_root_signature_ext(
+                host_rs as *mut ID3D12RootSignature,
+                node_mask,
+                blob,
+                rw_used,
+                gfx_aux as *mut ID3D12RootSignature,
+                compute_aux as *mut ID3D12RootSignature,
+            );
+        }
+        transferred = true;
+    }));
+    if !transferred {
+        // SAFETY: Each non-null pointer is an owning root-signature reference
+        // created above and not yet transferred.
+        unsafe {
+            release_raw(gfx_aux);
+            release_raw(compute_aux);
+        }
+        return None;
+    }
+    Some(RegisteredRootSigInfo {
+        num_params: rw.as_ref().map_or(0, |r| r.num_params),
+        gfx_aux: !gfx_aux.is_null(),
+        compute_aux: !compute_aux.is_null(),
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct RegisteredRootSigInfo {
+    num_params: u32,
+    gfx_aux: bool,
+    compute_aux: bool,
+}
+
+/// Registers a host root signature created by `atole-core` (`d3d12_host`
+/// serialized stage plan) with `atole-mh`, including the `space 999` GFX and
+/// compute auxiliary variants, without altering the title-facing console
+/// contract.
+///
+/// # Safety
+/// `dev` must be a registered live device and `host_rs` a live
+/// `ID3D12RootSignature*` for it.
+pub unsafe fn register_host_root_signature(
+    dev: *mut c_void,
+    host_rs: *mut c_void,
+    blob: &[u8],
+) -> bool {
+    let Some(slots) = slots_for(dev) else {
+        return false;
+    };
+    let Some(orig) = (unsafe { fn_from_addr::<FnCreateRootSignatureRaw>(slots.create_root_signature) })
+    else {
+        return false;
+    };
+    // SAFETY: Caller guarantees `dev`/`host_rs` are live and `blob` readable.
+    let Some(info) = (unsafe { register_root_signature_impl(dev, orig, host_rs, 0, blob) }) else {
+        return false;
+    };
+    ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed);
+    logging::info(format_args!(
+        "stage=mesh_root_sig registered=1 node_mask=0 params={} gfx_aux={} compute_aux={} host_retry=false source=host_plan",
+        info.num_params,
+        u8::from(info.gfx_aux),
+        u8::from(info.compute_aux)
+    ));
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -968,7 +1098,7 @@ pub unsafe fn handle_create_pipeline_state(
         let ops = device_ops_for(dev);
         // SAFETY: `dev` is a live device, `sv` keeps the caller stream alive,
         // and `ops` holds unhooked originals for the registered device.
-        let hr = unsafe {
+        let hr = with_engine(|| unsafe {
             atole_mh::handle_create_mesh_pipeline_state(
                 dev as *mut ID3D12Device2,
                 &sv,
@@ -976,7 +1106,7 @@ pub unsafe fn handle_create_pipeline_state(
                 out,
                 &ops,
             )
-        };
+        });
         if hr >= 0 {
             MESH_PSO_CREATED.fetch_add(1, Ordering::Relaxed);
             logging::info(format_args!(
@@ -1086,24 +1216,37 @@ pub unsafe fn on_cl_destroyed(pc_list: *mut c_void) {
 /// # Safety
 /// `pc_list` must be a live PC `ID3D12GraphicsCommandList*`.
 pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32) -> bool {
+    DISPATCH_MESH_TOTAL.fetch_add(1, Ordering::Relaxed);
     if pc_list.is_null() {
         DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        EMULATED_FALSE.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let ops = make_cl_ops(pc_list);
+    let pso = atole_mh::track::tracked_pso(pc_list as usize);
+    let pending_before = atole_mh::pending_dispatch_count(pc_list as usize);
     // SAFETY: `pc_list` is a live command list and `ops` holds its unhooked
     // originals for the duration of the synchronous emulation call.
-    let emulated = unsafe {
-        atole_mh::handle_dispatch_mesh(
+    let (emulated, reason) = with_engine(|| unsafe {
+        atole_mh::handle_dispatch_mesh_reason(
             pc_list as *mut ID3D12GraphicsCommandList6,
             x,
             y,
             z,
             &ops,
         )
-    };
+    });
+    let pending_after = atole_mh::pending_dispatch_count(pc_list as usize);
     if emulated {
         let n = DISPATCH_EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
+        if atole_mh::variant::is_fast_eligible(pso) == Some(true) {
+            FAST_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if pending_before > 0 && pending_after == 0 {
+            FUSED_BATCHES.fetch_add(1, Ordering::Relaxed);
+        }
         if n <= 10 || n.is_multiple_of(1024) {
             logging::info(format_args!(
                 "stage=mesh_dispatch_emulated count={n} x={x} y={y} z={z}"
@@ -1111,9 +1254,13 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
         }
     } else {
         let n = DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        EMULATED_FALSE.fetch_add(1, Ordering::Relaxed);
+        if reason == "scratch_alloc_failed" {
+            SCRATCH_ALLOC_FAILED.fetch_add(1, Ordering::Relaxed);
+        }
         if n <= 10 || n.is_multiple_of(1024) {
             logging::warn(format_args!(
-                "stage=mesh_dispatch_skipped count={n} x={x} y={y} z={z}"
+                "stage=mesh_dispatch_skipped count={n} x={x} y={y} z={z} reason={reason}"
             ));
         }
     }
@@ -1123,12 +1270,20 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
 /// Runs the emulated `ExecuteIndirect` under a panic boundary. A mesh
 /// signature must never degrade to `NotMesh` (which would forward to native
 /// `ExecuteIndirect`), so any panic on a mesh signature becomes `Failed`.
+#[cfg(test)]
 fn resolve_indirect_outcome(
     is_mesh: bool,
     run: impl FnOnce() -> ExecuteIndirectOutcome,
 ) -> ExecuteIndirectOutcome {
+    resolve_indirect_outcome_reason(is_mesh, || (run(), "none")).0
+}
+
+fn resolve_indirect_outcome_reason(
+    is_mesh: bool,
+    run: impl FnOnce() -> (ExecuteIndirectOutcome, &'static str),
+) -> (ExecuteIndirectOutcome, &'static str) {
     match std::panic::catch_unwind(AssertUnwindSafe(run)) {
-        Ok(outcome) => outcome,
+        Ok(pair) => pair,
         Err(_) => {
             let outcome = if is_mesh {
                 ExecuteIndirectOutcome::Failed
@@ -1139,7 +1294,7 @@ fn resolve_indirect_outcome(
                 "stage=mesh_indirect_panic is_mesh={} outcome={:?}",
                 is_mesh, outcome
             ));
-            outcome
+            (outcome, "panic")
         }
     }
 }
@@ -1159,11 +1314,24 @@ pub unsafe fn handle_execute_indirect(
     count_off: u64,
 ) -> ExecuteIndirectOutcome {
     let is_mesh = atole_mh::is_mesh_command_signature(sig);
-    let outcome = resolve_indirect_outcome(is_mesh, || {
+    if is_mesh {
+        INDIRECT_MESH_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+    let pso = if pc_list.is_null() {
+        0
+    } else {
+        atole_mh::track::tracked_pso(pc_list as usize)
+    };
+    let pending_before = if pc_list.is_null() {
+        0
+    } else {
+        atole_mh::pending_dispatch_count(pc_list as usize)
+    };
+    let (outcome, reason) = resolve_indirect_outcome_reason(is_mesh, || {
         // SAFETY: Caller guarantees all COM pointers are valid per contract;
         // the closure resolves the command list's unhooked ops lazily.
-        unsafe {
-            atole_mh::try_handle_execute_indirect_mesh(
+        with_engine(|| unsafe {
+            atole_mh::try_handle_execute_indirect_mesh_reason(
                 pc_list as *mut ID3D12GraphicsCommandList,
                 sig,
                 max_count,
@@ -1173,14 +1341,31 @@ pub unsafe fn handle_execute_indirect(
                 count_off,
                 || make_cl_ops(pc_list),
             )
-        }
+        })
     });
+    let pending_after = if pc_list.is_null() {
+        0
+    } else {
+        atole_mh::pending_dispatch_count(pc_list as usize)
+    };
     match outcome {
         ExecuteIndirectOutcome::Emulated => {
             INDIRECT_EMULATED.fetch_add(1, Ordering::Relaxed);
+            if atole_mh::variant::is_fast_eligible(pso) == Some(true) {
+                FAST_COUNT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            if pending_before > 0 && pending_after == 0 {
+                FUSED_BATCHES.fetch_add(1, Ordering::Relaxed);
+            }
         }
         ExecuteIndirectOutcome::Failed => {
             INDIRECT_FAILED.fetch_add(1, Ordering::Relaxed);
+            EMULATED_FALSE.fetch_add(1, Ordering::Relaxed);
+            if reason == "scratch_alloc_failed" {
+                SCRATCH_ALLOC_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         ExecuteIndirectOutcome::NotMesh => {
             INDIRECT_NOT_MESH.fetch_add(1, Ordering::Relaxed);
@@ -1253,6 +1438,12 @@ unsafe fn run_execute_command_lists_guarded(
             unsafe { orig(queue, num_lists, lists) };
         }
     }
+    crate::d3d12_host::check_device_removed("execute_command_lists", || {
+        format!(
+            "queue=0x{:x} num_lists={num_lists} orig_called={orig_called}",
+            queue as usize
+        )
+    });
 }
 
 /// Queue `ExecuteCommandLists` wrapper: forwards through
@@ -1271,12 +1462,14 @@ pub unsafe fn handle_execute_command_lists(
     // SAFETY: Caller guarantees queue/list pointers and the D3D12 contract.
     unsafe {
         run_execute_command_lists_guarded(queue, num_lists, lists, orig, |trampoline| {
-            atole_mh::handle_execute_command_lists(
-                queue as *mut ID3D12CommandQueue,
-                num_lists,
-                lists as *const *mut ID3D12CommandList,
-                trampoline,
-            );
+            with_engine(|| {
+                atole_mh::handle_execute_command_lists(
+                    queue as *mut ID3D12CommandQueue,
+                    num_lists,
+                    lists as *const *mut ID3D12CommandList,
+                    trampoline,
+                );
+            });
         });
     }
 }
@@ -1711,11 +1904,15 @@ pub fn flush_pending_if_any(pc_list: *mut c_void) {
     if pc_list.is_null() || !atole_mh::track::any_pending_dispatches() {
         return;
     }
+    let pending = atole_mh::pending_dispatch_count(pc_list as usize);
     let ops = make_cl_ops(pc_list);
     // SAFETY: `pc_list` is a live command list and `ops` holds unhooked
     // originals for the synchronous flush.
-    unsafe {
+    with_engine(|| unsafe {
         atole_mh::flush_pending_dispatches(pc_list as *mut ID3D12GraphicsCommandList, &ops);
+    });
+    if pending > 1 {
+        FUSED_BATCHES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1727,9 +1924,9 @@ pub fn flush_emu_state_if_active(pc_list: *mut c_void) {
     let ops = make_cl_ops(pc_list);
     // SAFETY: `pc_list` is a live command list and `ops` holds unhooked
     // originals for the synchronous restore.
-    unsafe {
+    with_engine(|| unsafe {
         atole_mh::flush_emu_state_if_active(pc_list as *mut ID3D12GraphicsCommandList, &ops);
-    }
+    });
 }
 
 /// Restores the selected host stage(s) (`graphics`, `compute`) when emulation
@@ -1742,14 +1939,14 @@ pub fn restore_host_state_if_active(pc_list: *mut c_void, graphics: bool, comput
     let cl = pc_list as *mut ID3D12GraphicsCommandList;
     // SAFETY: `pc_list` is a live command list and `ops` holds unhooked
     // originals; each helper only restores its own stage when dirty.
-    unsafe {
+    with_engine(|| unsafe {
         if compute {
             atole_mh::restore_host_compute_state_if_dirty(cl, &ops);
         }
         if graphics {
             atole_mh::restore_host_graphics_state_if_dirty(cl, &ops);
         }
-    }
+    });
 }
 
 /// Restores the host compute state when emulation left compute dirty.
@@ -1831,6 +2028,18 @@ pub struct MeshBridgeStats {
     /// Successfully created `DISPATCH_MESH` command signatures registered
     /// with `atole-mh` (stand-in or native).
     pub command_signatures_registered: u64,
+    /// Structured `mesh-hybrid-rs v0.10.16` session telemetry.
+    pub dispatch_mesh_total: u64,
+    pub indirect_mesh_total: u64,
+    pub fast_count: u64,
+    pub fallback_count: u64,
+    pub emulated_false: u64,
+    pub scratch_alloc_failed: u64,
+    pub driver_pso_failure: u64,
+    pub topo_cache_hits: u64,
+    pub topo_cache_misses: u64,
+    pub fused_batches: u64,
+    pub codegen_rev: &'static str,
 }
 
 static MESH_PSO_CREATED: AtomicU64 = AtomicU64::new(0);
@@ -1842,9 +2051,24 @@ static INDIRECT_FAILED: AtomicU64 = AtomicU64::new(0);
 static INDIRECT_NOT_MESH: AtomicU64 = AtomicU64::new(0);
 static ROOT_SIGS_REGISTERED: AtomicU64 = AtomicU64::new(0);
 static COMMAND_SIGNATURES_REGISTERED: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_MESH_TOTAL: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_MESH_TOTAL: AtomicU64 = AtomicU64::new(0);
+static FAST_COUNT: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+static EMULATED_FALSE: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_ALLOC_FAILED: AtomicU64 = AtomicU64::new(0);
+static FUSED_BATCHES: AtomicU64 = AtomicU64::new(0);
+static LAST_DEVICE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Snapshot of the bridge diagnostics counters.
 pub fn stats() -> MeshBridgeStats {
+    let dev = LAST_DEVICE.load(Ordering::Relaxed) as *mut c_void;
+    let (topo_hits, topo_misses) = if dev.is_null() {
+        (0, 0)
+    } else {
+        atole_mh::debug_topo_cache_stats(dev)
+    };
     MeshBridgeStats {
         mesh_pso_created: MESH_PSO_CREATED.load(Ordering::Relaxed),
         mesh_pso_failed: MESH_PSO_FAILED.load(Ordering::Relaxed),
@@ -1855,7 +2079,39 @@ pub fn stats() -> MeshBridgeStats {
         indirect_not_mesh: INDIRECT_NOT_MESH.load(Ordering::Relaxed),
         root_sigs_registered: ROOT_SIGS_REGISTERED.load(Ordering::Relaxed),
         command_signatures_registered: COMMAND_SIGNATURES_REGISTERED.load(Ordering::Relaxed),
+        dispatch_mesh_total: DISPATCH_MESH_TOTAL.load(Ordering::Relaxed),
+        indirect_mesh_total: INDIRECT_MESH_TOTAL.load(Ordering::Relaxed),
+        fast_count: FAST_COUNT.load(Ordering::Relaxed),
+        fallback_count: FALLBACK_COUNT.load(Ordering::Relaxed),
+        emulated_false: EMULATED_FALSE.load(Ordering::Relaxed),
+        scratch_alloc_failed: SCRATCH_ALLOC_FAILED.load(Ordering::Relaxed),
+        // Mesh PSO creation failures are the in-process `driver_pso_failure`
+        // signal (the engine reports stage details separately under capture).
+        driver_pso_failure: MESH_PSO_FAILED.load(Ordering::Relaxed),
+        topo_cache_hits: topo_hits,
+        topo_cache_misses: topo_misses,
+        fused_batches: FUSED_BATCHES.load(Ordering::Relaxed),
+        codegen_rev: atole_mh::DXIL_CODEGEN_REV,
     }
+}
+
+/// Logs the structured `dispatch_mesh_summary` line at the session cadence.
+pub fn log_dispatch_mesh_summary(frame: u64) {
+    let s = stats();
+    logging::info(format_args!(
+        "stage=dispatch_mesh_summary frame={frame} dispatch_mesh_total={} indirect_mesh_total={} fast_count={} fallback_count={} emulated_false={} scratch_alloc_failed={} driver_pso_failure={} topo_cache_hits={} topo_cache_misses={} fused_batches={} codegen_rev={}",
+        s.dispatch_mesh_total,
+        s.indirect_mesh_total,
+        s.fast_count,
+        s.fallback_count,
+        s.emulated_false,
+        s.scratch_alloc_failed,
+        s.driver_pso_failure,
+        s.topo_cache_hits,
+        s.topo_cache_misses,
+        s.fused_batches,
+        s.codegen_rev,
+    ));
 }
 
 #[cfg(test)]
