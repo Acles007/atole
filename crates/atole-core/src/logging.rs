@@ -34,7 +34,15 @@ impl Level {
 struct Sink {
     file: Option<std::fs::File>,
     stderr: bool,
+    lines_since_flush: u32,
 }
+
+/// Flush the log file every this many lines instead of per line. Calling
+/// `File::flush` on Windows issues `FlushFileBuffers`; doing that for every
+/// line while the title streams gigabytes through the pagefile serialized all
+/// logging threads behind synchronous disk flushes and froze the frame loop
+/// for tens of seconds.
+const FLUSH_EVERY_LINES: u32 = 256;
 
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
 
@@ -43,6 +51,7 @@ fn sink() -> &'static Mutex<Sink> {
         Mutex::new(Sink {
             file: None,
             stderr: true,
+            lines_since_flush: 0,
         })
     })
 }
@@ -101,11 +110,20 @@ pub fn log(level: Level, target: &str, args: fmt::Arguments<'_>) {
         args
     );
     let mut guard = sink().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(file) = guard.file.as_mut() {
+    let Sink {
+        file,
+        stderr,
+        lines_since_flush,
+    } = &mut *guard;
+    if let Some(file) = file.as_mut() {
         let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
+        *lines_since_flush = lines_since_flush.saturating_add(1);
+        if *lines_since_flush >= FLUSH_EVERY_LINES {
+            let _ = file.flush();
+            *lines_since_flush = 0;
+        }
     }
-    if guard.stderr {
+    if *stderr {
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
 }
@@ -126,14 +144,23 @@ pub fn debug(args: fmt::Arguments<'_>) {
 /// Writes one raw line verbatim (already formatted by the caller).
 pub fn raw_line(line: &str) {
     let mut guard = sink().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(file) = guard.file.as_mut() {
+    let Sink {
+        file,
+        stderr,
+        lines_since_flush,
+    } = &mut *guard;
+    if let Some(file) = file.as_mut() {
         let _ = file.write_all(line.as_bytes());
         if !line.ends_with('\n') {
             let _ = file.write_all(b"\n");
         }
-        let _ = file.flush();
+        *lines_since_flush = lines_since_flush.saturating_add(1);
+        if *lines_since_flush >= FLUSH_EVERY_LINES {
+            let _ = file.flush();
+            *lines_since_flush = 0;
+        }
     }
-    if guard.stderr {
+    if *stderr {
         let _ = writeln!(std::io::stderr(), "{line}");
     }
 }
@@ -143,6 +170,7 @@ pub fn flush() {
     let mut guard = sink().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(file) = guard.file.as_mut() {
         let _ = file.flush();
+        guard.lines_since_flush = 0;
     }
 }
 

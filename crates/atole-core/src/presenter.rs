@@ -827,7 +827,11 @@ unsafe fn command_list_reset(list: *mut c_void, allocator: *mut c_void) -> bool 
     };
     // SAFETY: live closed command list and live reset allocator; no initial
     // pipeline state.
-    unsafe { reset(list, allocator, ptr::null_mut()) >= 0 }
+    let hr = unsafe { reset(list, allocator, ptr::null_mut()) };
+    crate::d3d12_host::check_device_removed("present_list_reset", || {
+        format!("list=0x{:x} hr=0x{:08x}", list as usize, hr as u32)
+    });
+    hr >= 0
 }
 
 // SAFETY: `list` is a live graphics command list and `dst`/`src` are live
@@ -845,6 +849,9 @@ unsafe fn command_list_copy_resource(
     };
     // SAFETY: live command list and live resources with matching dimensions.
     unsafe { copy(list, dst, src) };
+    crate::d3d12_host::check_device_removed("present_copy_resource", || {
+        format!("list=0x{:x}", list as usize)
+    });
     true
 }
 
@@ -865,6 +872,9 @@ unsafe fn command_list_copy_texture_region(
     // SAFETY: live command list, readable copy locations, whole-subresource
     // copy (null source box).
     unsafe { copy(list, dst, 0, 0, 0, src, ptr::null()) };
+    crate::d3d12_host::check_device_removed("present_copy_texture_region", || {
+        format!("list=0x{:x}", list as usize)
+    });
     true
 }
 
@@ -897,6 +907,12 @@ unsafe fn command_list_transition(
     };
     // SAFETY: live command list and one readable transition barrier.
     unsafe { barrier(list, 1, &transition) };
+    crate::d3d12_host::check_device_removed("present_transition", || {
+        format!(
+            "list=0x{:x} before=0x{before:x} after=0x{after:x}",
+            list as usize
+        )
+    });
     true
 }
 
@@ -932,7 +948,14 @@ unsafe fn queue_signal(queue: *mut c_void, fence: *mut c_void, value: u64) -> Op
     // SAFETY: `queue` is a live ID3D12CommandQueue; slot 14 is Signal.
     let signal: FnQueueSignal = unsafe { vtable_fn(queue, SLOT_QUEUE_SIGNAL) }?;
     // SAFETY: live queue and fence.
-    Some(unsafe { signal(queue, fence, value) })
+    let hr = unsafe { signal(queue, fence, value) };
+    crate::d3d12_host::check_device_removed("present_queue_signal", || {
+        format!(
+            "queue=0x{:x} value={value} hr=0x{:08x}",
+            queue as usize, hr as u32
+        )
+    });
+    Some(hr)
 }
 
 // SAFETY: null/zero values short-circuit; otherwise `fence` is a live
@@ -959,6 +982,15 @@ unsafe fn fence_wait(fence: *mut c_void, value: u64, timeout: Duration) -> bool 
         }
         std::thread::sleep(Duration::from_micros(200));
     }
+}
+
+/// Accumulates the microseconds spent blocked on a GPU fence/queue wait for
+/// the `gpu_wait_ms` frame telemetry field.
+fn timed_gpu_wait<T>(acc: &mut u64, wait: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = wait();
+    *acc = acc.saturating_add(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1809,9 +1841,11 @@ unsafe fn dump_readback_to_file(
 }
 
 fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_void) -> HRESULT {
+    crate::hle::events::note_present_activity();
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
     guard.present_calls = guard.present_calls.wrapping_add(1);
     let frame = guard.present_calls;
+    let mut gpu_wait_us = 0u64;
 
     if !guard.dump_initialized {
         guard.dump_initialized = true;
@@ -2003,7 +2037,9 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
         // A previous Present submitted the copy list but could not signal its
         // fence. Do not recycle the allocator/list or release the source until
         // every GPU queue is confirmed idle; retry on the next Present.
-        if !crate::console_queue::wait_all_queues_idle() {
+        if !timed_gpu_wait(&mut gpu_wait_us, || {
+            crate::console_queue::wait_all_queues_idle()
+        }) {
             static DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
             log_once_warn(
                 &DRAIN_PENDING,
@@ -2029,13 +2065,18 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     if presenter.width != width || presenter.height != height || presenter.format != format {
         if presenter.fence_pending != 0 {
             // SAFETY: fence is a live PC fence from the presenter.
-            let idle =
-                unsafe { fence_wait(presenter.fence, presenter.fence_pending, WAIT_TIMEOUT) };
+            let idle = unsafe {
+                timed_gpu_wait(&mut gpu_wait_us, || {
+                    fence_wait(presenter.fence, presenter.fence_pending, WAIT_TIMEOUT)
+                })
+            };
             if !idle {
                 crate::logging::warn(format_args!("stage=present_fence_timeout frame={frame}"));
             }
         }
-        crate::console_queue::wait_all_queues_idle();
+        timed_gpu_wait(&mut gpu_wait_us, || {
+            crate::console_queue::wait_all_queues_idle()
+        });
         // SAFETY: presenter owns a live swap chain and no back-buffer
         // references are held across presents.
         let resized = unsafe {
@@ -2101,7 +2142,11 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
 
     if presenter.fence_pending != 0 {
         // SAFETY: fence is a live PC fence from the presenter.
-        let idle = unsafe { fence_wait(presenter.fence, presenter.fence_pending, WAIT_TIMEOUT) };
+        let idle = unsafe {
+            timed_gpu_wait(&mut gpu_wait_us, || {
+                fence_wait(presenter.fence, presenter.fence_pending, WAIT_TIMEOUT)
+            })
+        };
         if !idle {
             // Never recycle the allocator/command list or overwrite the swap
             // chain while the GPU may still reference them: skip this Present
@@ -2323,7 +2368,11 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     if let Some(plan) = dump_plan.as_ref() {
         if presenter.fence_pending == signal_value {
             // SAFETY: live fence from the presenter.
-            let done = unsafe { fence_wait(presenter.fence, signal_value, WAIT_TIMEOUT) };
+            let done = unsafe {
+                timed_gpu_wait(&mut gpu_wait_us, || {
+                    fence_wait(presenter.fence, signal_value, WAIT_TIMEOUT)
+                })
+            };
             if done {
                 // SAFETY: readback buffer is live and the GPU copy into it
                 // has completed.
@@ -2345,7 +2394,8 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     // SAFETY: live swap chain.
     let hr = unsafe { swapchain_present(presenter.swap_chain, sync_interval, present_flags) };
     let prep_us = present_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
-    let stats = crate::frame_clock::on_present(prep_us);
+    let gpu_wait_us = gpu_wait_us.min(u32::MAX as u64) as u32;
+    let stats = crate::frame_clock::on_present(prep_us, gpu_wait_us);
     if frame == 1 || frame.is_multiple_of(30) {
         crate::logging::info(format_args!(
             "stage=present count={frame} sync_interval={sync_interval} flags=0x{:x} hr=0x{:08x}",
@@ -2354,14 +2404,15 @@ fn present_inner(pc_queue: *mut c_void, planes: u32, plane_parameters: *const c_
     }
     if frame == 1 || frame.is_multiple_of(120) {
         crate::logging::info(format_args!(
-            "stage=frame_stats frame={frame} fps_cap={} avg_fps={:.2} low1_fps={:.2} med_ms={:.2} p95_ms={:.2} p99_ms={:.2} prep_ms={:.2}",
+            "stage=frame_stats frame={frame} fps_cap={} avg_fps={:.2} low1_fps={:.2} med_ms={:.2} p95_ms={:.2} p99_ms={:.2} prep_ms={:.2} gpu_wait_ms={:.2}",
             crate::frame_clock::fps_cap(),
             stats.avg_fps,
             stats.one_percent_low_fps,
             stats.median_ms,
             stats.p95_ms,
             stats.p99_ms,
-            stats.avg_prep_ms
+            stats.avg_prep_ms,
+            stats.avg_gpu_wait_ms
         ));
         crate::api_stats::log_summary(frame);
         crate::mh_bridge::log_dispatch_mesh_summary(frame);

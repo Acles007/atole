@@ -385,13 +385,79 @@ pub(crate) fn pc_format(format: u32) -> u32 {
     }
 }
 
-/// Typeless DXGI formats (no element interpretation for a shader view).
-fn is_typeless_format(format: u32) -> bool {
-    matches!(
-        format,
-        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90
-            | 92 | 94 | 97
-    )
+/// DXGI format family (typeless head of the format's cast family), mirroring
+/// VODKA `resource::family`: a view of a typed resource in another family is
+/// an invalid call on the PC host and removes the device.
+pub(crate) fn format_family(format: u32) -> u32 {
+    const FAMILIES: [(u32, u32); 22] = [
+        (1, 4),
+        (5, 8),
+        (9, 14),
+        (15, 18),
+        (19, 22),
+        (23, 25),
+        (27, 32),
+        (33, 38),
+        (39, 43),
+        (44, 47),
+        (48, 52),
+        (53, 59),
+        (60, 65),
+        (70, 72),
+        (73, 75),
+        (76, 78),
+        (79, 81),
+        (82, 84),
+        (90, 91),
+        (92, 93),
+        (94, 96),
+        (97, 99),
+    ];
+    match format {
+        87 => 90,
+        88 => 92,
+        f => FAMILIES
+            .iter()
+            .find(|&&(first, last)| (first..=last).contains(&f))
+            .map_or(f, |&(first, _)| first),
+    }
+}
+
+/// Typed depth/stencil formats and their typeless family head, mirroring
+/// VODKA `resource::DEPTH_FORMATS`. PC only allows shader views of typeless
+/// depth resources, so host copies are made typeless.
+pub(crate) const DEPTH_TYPELESS: [(u32, u32); 4] = [
+    (20, 19),
+    (40, 39),
+    (45, 44),
+    (55, 53),
+];
+
+/// The typeless family head of a typed depth/stencil format, if it is one.
+pub(crate) fn depth_typeless(format: u32) -> Option<u32> {
+    DEPTH_TYPELESS
+        .iter()
+        .find(|&&(typed, _)| typed == format)
+        .map(|&(_, typeless)| typeless)
+}
+
+/// sRGB formats and their linear twins, mirroring VODKA `resource::SRGB`. PC
+/// has no sRGB unordered access views.
+pub(crate) const SRGB_FORMATS: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
+
+/// The linear twin of an sRGB format, if it is one.
+pub(crate) fn srgb_linear(format: u32) -> Option<u32> {
+    SRGB_FORMATS
+        .iter()
+        .find(|&&(srgb, _)| srgb == format)
+        .map(|&(_, linear)| linear)
+}
+
+/// Typeless DXGI formats (no element interpretation for a shader view). A
+/// format is the typeless head of its family and shares the family with the
+/// next format number (e.g. 82 BC5_TYPELESS but not 83 BC5_UNORM).
+pub(crate) fn is_typeless_format(format: u32) -> bool {
+    format_family(format) == format && format_family(format.saturating_add(1)) == format
 }
 
 /// Parsed description and tiling of a placed texture view backed by title

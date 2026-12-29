@@ -126,6 +126,88 @@ struct X64Registers {
 static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_END: AtomicUsize = AtomicUsize::new(0);
 static EXCEPTION_LOGGER: OnceLock<()> = OnceLock::new();
+static PRESENT_STALL_PROBE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PRESENT_LAST_MS: AtomicUsize = AtomicUsize::new(0);
+
+/// Records a Present tick for the optional present-stall probe
+/// (`ATOLE_DUMP_PRESENT_STALL_SECS`). Single relaxed load + store when the
+/// probe is disabled.
+pub(crate) fn note_present_activity() {
+    if !PRESENT_STALL_PROBE.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64() as usize
+    };
+    PRESENT_LAST_MS.store(now, Ordering::Relaxed);
+}
+
+/// Opt-in diagnostic (`ATOLE_DUMP_PRESENT_STALL_SECS=<seconds>`): dumps every
+/// other thread's stack while the render thread has not presented for at least
+/// the configured interval (once every 5 s, bounded to 8 dumps per stall).
+fn maybe_spawn_present_stall_probe() {
+    let Some(raw) = std::env::var("ATOLE_DUMP_PRESENT_STALL_SECS").ok() else {
+        return;
+    };
+    let threshold = raw.trim().parse::<u64>().unwrap_or(8).clamp(2, 120);
+    let pause_watchdog = std::env::var_os("ATOLE_PAUSE_TITLE_WATCHDOG_ON_STALL")
+        .is_some_and(|v| v != "0" && !v.is_empty());
+    PRESENT_STALL_PROBE.store(true, Ordering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name("atole-present-stall-probe".to_owned())
+        .spawn(move || {
+            let threshold_ms = (threshold * 1000) as usize;
+            let mut dumped_for_stall = 0u32;
+            let mut last_dump_ms = 0usize;
+            let mut watchdog_pause: Option<crate::d3d12_host::TitleHangDetectorPauseGuard> = None;
+            let mut stall_started_ms = 0usize;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                let last = PRESENT_LAST_MS.load(Ordering::Relaxed);
+                if last == 0 {
+                    continue;
+                }
+                let now = unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetTickCount64() as usize
+                };
+                let gap_ms = now.saturating_sub(last);
+                if gap_ms < threshold_ms {
+                    if let Some(_guard) = watchdog_pause.take() {
+                        let paused_ms = now.saturating_sub(stall_started_ms);
+                        logging::info(format_args!(
+                            "stage=present_stall_resumed gap_ms={gap_ms} paused_ms={paused_ms}"
+                        ));
+                    }
+                    dumped_for_stall = 0;
+                    last_dump_ms = 0;
+                    continue;
+                }
+                if pause_watchdog && watchdog_pause.is_none() {
+                    watchdog_pause = Some(crate::d3d12_host::TitleHangDetectorPauseGuard::enter());
+                    stall_started_ms = last;
+                    logging::info(format_args!(
+                        "stage=present_stall_watchdog_paused gap_ms={gap_ms}"
+                    ));
+                }
+                if dumped_for_stall >= 8 {
+                    continue;
+                }
+                if last_dump_ms != 0 && now.saturating_sub(last_dump_ms) < 5_000 {
+                    continue;
+                }
+                dumped_for_stall += 1;
+                last_dump_ms = now;
+                let base = MAIN_IMAGE_BASE.load(Ordering::Acquire);
+                let mut stderr = std::io::stderr();
+                let _ = writeln!(
+                    stderr,
+                    "stage=present_stall_dump gap_ms={gap_ms} count={dumped_for_stall}"
+                );
+                dump_other_threads_snapshot(&mut stderr, base);
+            }
+        });
+}
 
 fn image_rva(value: usize, base: usize) -> usize {
     if value >= base.saturating_add(0x1000) {
@@ -537,7 +619,7 @@ fn maybe_spawn_timed_thread_probe() {
         .split(',')
         .filter_map(|part| part.trim().parse::<u64>().ok())
         .filter(|&secs| secs > 0)
-        .map(|secs| secs.clamp(1, 600))
+        .map(|secs| secs.clamp(1, 1800))
         .collect();
     if times.is_empty() {
         return;
@@ -592,14 +674,7 @@ fn dump_other_threads_snapshot(stderr: &mut std::io::Stderr, main_image_base: us
     ) else {
         return;
     };
-    let (Some(lookup_addr), Some(unwind_addr)) = (
-        resolve_ntdll_fn(c"RtlLookupFunctionEntry".as_ptr().cast()),
-        resolve_ntdll_fn(c"RtlVirtualUnwind".as_ptr().cast()),
-    ) else {
-        return;
-    };
-
-    // SAFETY: all resolved with documented Win32/ntdll signatures.
+    // SAFETY: all resolved with documented Win32 signatures.
     let create_snap: CreateSnapshotFn = unsafe { std::mem::transmute(create_snap_addr) };
     let thread_first: Thread32Fn = unsafe { std::mem::transmute(first_addr) };
     let thread_next: Thread32Fn = unsafe { std::mem::transmute(next_addr) };
@@ -608,8 +683,6 @@ fn dump_other_threads_snapshot(stderr: &mut std::io::Stderr, main_image_base: us
     let resume_thread: SuspendResumeFn = unsafe { std::mem::transmute(resume_addr) };
     let get_ctx: GetThreadContextFn = unsafe { std::mem::transmute(get_ctx_addr) };
     let close_handle: CloseHandleFn = unsafe { std::mem::transmute(close_addr) };
-    let lookup: RtlLookupFunctionEntryFn = unsafe { std::mem::transmute(lookup_addr) };
-    let virtual_unwind: RtlVirtualUnwindFn = unsafe { std::mem::transmute(unwind_addr) };
 
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     const THREAD_SUSPEND_RESUME_AND_GET_CONTEXT: u32 = 0x000A;
@@ -683,62 +756,71 @@ fn dump_other_threads_snapshot(stderr: &mut std::io::Stderr, main_image_base: us
         if !ok {
             continue;
         }
+        // Read the captured registers while the context is a plain array; a
+        // stack scan is used instead of `RtlVirtualUnwind` so a thread caught
+        // mid-exit or in a kernel transition can never fault the probe itself.
+        // SAFETY: offsets are within `ContextCopy` and aligned to 8 bytes.
+        let (control_pc, rsp) = unsafe {
+            (
+                *(ctx.0.as_ptr().add(CTX_RIP) as *const usize),
+                *(ctx.0.as_ptr().add(CTX_RSP) as *const usize),
+            )
+        };
         let mut frames = Vec::new();
-        // SAFETY: offset is within `ContextCopy` and aligned to 8 bytes.
-        let mut control_pc = unsafe { *(ctx.0.as_ptr().add(CTX_RIP) as *const usize) };
-        let mut frame = 0usize;
-        while frame < 12 && control_pc != 0 {
+        if control_pc != 0 {
             let tag = stack_module_tag(control_pc);
             let rva = image_rva(control_pc, main_image_base);
             frames.push(if tag.is_empty() {
-                format!("rva=0x{rva:x}")
+                format!("rip_rva=0x{rva:x}")
             } else {
-                tag
+                format!("rip={tag}")
             });
-            frame += 1;
-            let mut image_base = 0usize;
-            // SAFETY: lookup only consults loaded module table when history_table is NULL.
-            let func = unsafe { lookup(control_pc, &mut image_base, std::ptr::null_mut()) };
-            if func.is_null() {
-                // SAFETY: offset is within `ContextCopy` and aligned to 8 bytes.
-                let rsp = unsafe { *(ctx.0.as_ptr().add(CTX_RSP) as *const usize) };
-                if rsp == 0 || !readable(rsp, 8) {
-                    break;
-                }
-                // SAFETY: readable verified 8 bytes at rsp.
-                let ret = unsafe { (rsp as *const usize).read_unaligned() };
-                // SAFETY: offsets are within `ContextCopy` and aligned to 8 bytes.
-                unsafe {
-                    *(ctx.0.as_mut_ptr().add(CTX_RIP) as *mut usize) = ret;
-                    *(ctx.0.as_mut_ptr().add(CTX_RSP) as *mut usize) = rsp + 8;
-                }
-                control_pc = ret;
-                continue;
-            }
-            let mut handler_data: *mut c_void = std::ptr::null_mut();
-            let mut establisher_frame: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `func` was returned by lookup for `control_pc`.
-            unsafe {
-                virtual_unwind(
-                    0,
-                    image_base,
-                    control_pc,
-                    func,
-                    ctx.0.as_mut_ptr().cast(),
-                    &mut handler_data,
-                    &mut establisher_frame,
-                    std::ptr::null_mut(),
-                );
-            }
-            // SAFETY: offset is within `ContextCopy` and aligned to 8 bytes.
-            let next_pc = unsafe { *(ctx.0.as_ptr().add(CTX_RIP) as *const usize) };
-            if next_pc == control_pc {
+        }
+        for idx in 0..48usize {
+            let Some(slot) = rsp.checked_add(idx * size_of::<u64>()) else {
+                break;
+            };
+            if !readable(slot, size_of::<u64>()) {
                 break;
             }
-            control_pc = next_pc;
+            // SAFETY: `readable` verified the 8-byte slot is committed and readable.
+            let value = unsafe { (slot as *const u64).read_unaligned() } as usize;
+            if value < 0x10000 || !executable_address(value) {
+                continue;
+            }
+            let tag = stack_module_tag(value);
+            if tag.is_empty() {
+                continue;
+            }
+            frames.push(tag);
+            if frames.len() >= 16 {
+                break;
+            }
         }
         let _ = writeln!(stderr, "stage=av_thread tid={tid} frames=[{}]", frames.join(" -> "));
     }
+}
+
+/// True when `addr` lies in committed executable memory of this process.
+fn executable_address(addr: usize) -> bool {
+    const EXECUTE_PROTECT_BITS: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: VirtualQuery only inspects the current process address range.
+    let written = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 || info.State & MEM_COMMIT == 0 {
+        return false;
+    }
+    let protect = info.Protect;
+    if protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+        return false;
+    }
+    protect & EXECUTE_PROTECT_BITS != 0
 }
 
 fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
@@ -843,6 +925,9 @@ fn handle_exception(exception_info: *mut VectoredExceptionPointers) -> i32 {
             "stage=debug_string flag={flag} ansi=\"{}\" utf16=\"{}\"",
             ansi_text, utf16_text
         );
+    }
+    if matches!(code, 0x0000_087a | 0x0000_087d) {
+        crate::d3d12_host::dump_debug_layer_messages("debug_layer_break");
     }
     if code == 0xC000_0005
         && rva == 0x4db_dde0
@@ -1162,6 +1247,7 @@ pub fn install_exception_logger(main_image_base: usize) {
         }
         maybe_spawn_timed_thread_probe();
     });
+    maybe_spawn_present_stall_probe();
 }
 
 #[cfg(test)]

@@ -518,24 +518,37 @@ pub(crate) fn admit_global_reservation_with_kind(
 /// total memory and causes false trims/aborts. Combining both pools and taking
 /// 88% yields a safe ceiling aligned with the real hardware budget while
 /// scaling down cleanly on smaller machines.
-pub fn compute_uma_watchdog_limit_mib(usable_ram_mb: u64, dxgi_local_budget_mb: u64) -> u64 {
+pub fn compute_uma_watchdog_limit_mib(
+    usable_ram_mb: u64,
+    dxgi_local_budget_mb: u64,
+    pagefile_mb: u64,
+) -> u64 {
     if usable_ram_mb == 0 {
         return DEFAULT_UMA_LIMIT_MIB;
     }
     let total_mb = usable_ram_mb.saturating_add(dxgi_local_budget_mb);
     let scaled = total_mb.saturating_mul(88) / 100;
+    // UMA titles (plus the emulation caches) legitimately commit beyond the
+    // combined usable-RAM + DXGI-LOCAL budget and rely on the required pagefile
+    // for the overflow (see AGENTS.md: ~32 GB commits on the 32 GB UMA host).
+    // Credit up to a quarter of the combined pool from half of the configured
+    // pagefile, keeping the ceiling bounded and below the OS commit limit.
+    let pagefile_credit = (pagefile_mb / 2).min(total_mb / 4);
+    let limit = scaled.saturating_add(pagefile_credit);
     if total_mb >= 4_096 {
-        scaled.max(4_096)
+        limit.max(4_096)
     } else {
-        scaled.max(1)
+        limit.max(1)
     }
 }
 
 /// Configures the process-wide UMA watchdog using the OS-reported usable RAM
 /// plus the DXGI `LOCAL` VRAM budget. Returns the applied limit in MiB.
 pub fn configure_global_watchdog_for_uma(dxgi_local_budget_mb: u64) -> u64 {
-    let usable_ram_mb = pagefile_info().ok().map(|p| p.physical_total_mb).unwrap_or(0);
-    let limit_mb = compute_uma_watchdog_limit_mib(usable_ram_mb, dxgi_local_budget_mb);
+    let info = pagefile_info().ok();
+    let usable_ram_mb = info.map(|p| p.physical_total_mb).unwrap_or(0);
+    let pagefile_mb = info.map(|p| p.pagefile_total_mb).unwrap_or(0);
+    let limit_mb = compute_uma_watchdog_limit_mib(usable_ram_mb, dxgi_local_budget_mb, pagefile_mb);
     let mut watchdog = global_watchdog()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1982,19 +1995,34 @@ mod tests {
     #[test]
     fn uma_watchdog_limit_accounts_for_dedicated_local_vram() {
         // 32 GiB APU with 8 GiB carved out (~23.9 GiB usable RAM + ~7.5 GiB LOCAL budget).
-        assert_eq!(compute_uma_watchdog_limit_mib(24_473, 7_680), 28_294);
+        assert_eq!(
+            compute_uma_watchdog_limit_mib(24_473, 7_680, 0),
+            28_294
+        );
+        // The 24 GiB pagefile credits half of the combined pool (bounded by 1/4
+        // of usable RAM + LOCAL) so UMA titles can commit ~32 GiB plus cache.
+        assert_eq!(
+            compute_uma_watchdog_limit_mib(24_473, 7_680, 24_576),
+            36_332
+        );
         // 32 GiB RAM with 512 MiB UMA carve-out.
-        assert_eq!(compute_uma_watchdog_limit_mib(32_256, 512), 28_835);
+        assert_eq!(
+            compute_uma_watchdog_limit_mib(32_256, 512, 16_384),
+            37_027
+        );
         // 16 GiB RAM with 4 GiB LOCAL budget.
-        assert_eq!(compute_uma_watchdog_limit_mib(16_384, 4_096), 18_022);
+        assert_eq!(
+            compute_uma_watchdog_limit_mib(16_384, 4_096, 4_096),
+            20_070
+        );
         // Zero usable RAM falls back to DEFAULT_UMA_LIMIT_MIB.
         assert_eq!(
-            compute_uma_watchdog_limit_mib(0, 8_192),
+            compute_uma_watchdog_limit_mib(0, 8_192, 24_576),
             DEFAULT_UMA_LIMIT_MIB
         );
         // Small machine scales safely below 4 GiB when total < 4 GiB.
-        assert_eq!(compute_uma_watchdog_limit_mib(2_048, 0), 1_802);
-        assert_eq!(compute_uma_watchdog_limit_mib(1, 0), 1);
+        assert_eq!(compute_uma_watchdog_limit_mib(2_048, 0, 0), 1_802);
+        assert_eq!(compute_uma_watchdog_limit_mib(1, 0, 0), 1);
     }
 
     #[test]

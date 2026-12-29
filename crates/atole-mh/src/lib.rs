@@ -31,6 +31,11 @@ pub mod variant {
         M.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn game_rs_map() -> &'static Mutex<HashMap<usize, usize>> {
+        static M: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        M.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
     pub fn record(pso: usize, fast_eligible: bool) {
         if pso == 0 {
             return;
@@ -47,8 +52,29 @@ pub mod variant {
         map().lock().ok().and_then(|g| g.get(&pso).copied())
     }
 
+    /// Records the title root signature pointer from the PSO stream so
+    /// dispatches can report whether the command list matches it.
+    pub fn record_game_rs(pso: usize, game_rs: usize) {
+        if pso == 0 {
+            return;
+        }
+        if let Ok(mut g) = game_rs_map().lock() {
+            g.insert(pso, game_rs);
+        }
+    }
+
+    pub fn game_rs(pso: usize) -> Option<usize> {
+        if pso == 0 {
+            return None;
+        }
+        game_rs_map().lock().ok().and_then(|g| g.get(&pso).copied())
+    }
+
     pub fn clear() {
         if let Ok(mut g) = map().lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = game_rs_map().lock() {
             g.clear();
         }
     }
@@ -100,6 +126,9 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     let has_as = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) }
         .is_some_and(|bc| !bc.p_shader_bytecode.is_null() && bc.bytecode_length > 0);
     let fast_eligible = variant::classify_ms_fast_eligible(ms_bytes, has_as);
+    // SAFETY: `sv` keeps the caller's stream alive; the root signature
+    // subobject pointer identifies the title root signature used by the PSO.
+    let game_rs = unsafe { sv.root_signature() } as usize;
     // SAFETY: Arguments obey the engine contract passed through verbatim.
     let hr = unsafe {
         engine::handle_create_mesh_pipeline_state(dev2, sv, riid, out, ops)
@@ -109,6 +138,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         let pso = unsafe { *out };
         if !pso.is_null() {
             variant::record(pso as usize, fast_eligible);
+            variant::record_game_rs(pso as usize, game_rs);
         }
     }
     hr
@@ -177,6 +207,69 @@ pub mod track {
             return 0;
         };
         s.pso
+    }
+
+    /// Currently tracked title root signature for the requested stage
+    /// (`graphics` = true for `SetGraphicsRootSignature`; `0` when unset).
+    pub fn tracked_root_signature(cl: usize, graphics: bool) -> usize {
+        if cl == 0 {
+            return 0;
+        }
+        let Some(arc) = find_cl_state(cl) else {
+            return 0;
+        };
+        let Ok(s) = arc.lock() else {
+            return 0;
+        };
+        if graphics {
+            s.gfx.rs
+        } else {
+            s.cmp.rs
+        }
+    }
+
+    /// Diagnostic rendering of the tracked root state (parameter kinds and
+    /// values), used only by env-gated removal tracing.
+    pub fn describe_root_state(cl: usize, graphics: bool) -> String {
+        let Some(arc) = find_cl_state(cl) else {
+            return "no_cl_state".to_owned();
+        };
+        let Ok(s) = arc.lock() else {
+            return "lock_failed".to_owned();
+        };
+        let bs = if graphics { &s.gfx } else { &s.cmp };
+        let mut parts = Vec::new();
+        for (i, arg) in bs.args.iter().enumerate() {
+            match arg {
+                RootArg::None => {}
+                RootArg::Table(h) => parts.push(format!("{i}:table(0x{h:x})")),
+                RootArg::Consts(v) => parts.push(format!("{i}:consts[{}]({:08x?})", v.len(), v)),
+                RootArg::Cbv(va) => parts.push(format!("{i}:cbv(0x{va:x})")),
+                RootArg::Srv(va) => parts.push(format!("{i}:srv(0x{va:x})")),
+                RootArg::Uav(va) => parts.push(format!("{i}:uav(0x{va:x})")),
+            }
+        }
+        format!("rs=0x{:x} args=[{}]", bs.rs, parts.join(" "))
+    }
+
+    /// Syncs the tracked root signature to `rs` after a PSO rebind translated
+    /// the title signature to a different host-plan signature. Root arguments
+    /// are reset only when the tracked signature actually changes.
+    pub fn retarget_root_signature(cl: usize, graphics: bool, rs: usize) {
+        if cl == 0 {
+            return;
+        }
+        let Some(arc) = find_cl_state(cl) else {
+            return;
+        };
+        let Ok(mut s) = arc.lock() else {
+            return;
+        };
+        let bs = if graphics { &mut s.gfx } else { &mut s.cmp };
+        if bs.rs != rs {
+            bs.reset(rs);
+            s.bump();
+        }
     }
 
     /// True when emulation owns the requested stage (`graphics`/`compute` dirty)

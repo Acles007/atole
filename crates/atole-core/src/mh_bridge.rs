@@ -601,16 +601,18 @@ pub unsafe fn handle_create_root_signature(
         ));
         return hr;
     };
-    ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed);
-    logging::info(format_args!(
-        "stage=mesh_root_sig registered=1 node_mask={} params={} gfx_aux={} compute_aux={} host_retry={} source=title hr=0x{:08x}",
-        node_mask,
-        info.num_params,
-        u8::from(info.gfx_aux),
-        u8::from(info.compute_aux),
-        u8::from(host_retry),
-        hr as u32
-    ));
+    let registered = ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed) + 1;
+    if registered <= 8 || registered.is_multiple_of(256) {
+        logging::info(format_args!(
+            "stage=mesh_root_sig registered=1 node_mask={} params={} gfx_aux={} compute_aux={} host_retry={} source=title hr=0x{:08x} count={registered}",
+            node_mask,
+            info.num_params,
+            u8::from(info.gfx_aux),
+            u8::from(info.compute_aux),
+            u8::from(host_retry),
+            hr as u32
+        ));
+    }
     hr
 }
 
@@ -720,13 +722,15 @@ pub unsafe fn register_host_root_signature(
     let Some(info) = (unsafe { register_root_signature_impl(dev, orig, host_rs, 0, blob) }) else {
         return false;
     };
-    ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed);
-    logging::info(format_args!(
-        "stage=mesh_root_sig registered=1 node_mask=0 params={} gfx_aux={} compute_aux={} host_retry=false source=host_plan",
-        info.num_params,
-        u8::from(info.gfx_aux),
-        u8::from(info.compute_aux)
-    ));
+    let registered = ROOT_SIGS_REGISTERED.fetch_add(1, Ordering::Relaxed) + 1;
+    if registered <= 8 || registered.is_multiple_of(256) {
+        logging::info(format_args!(
+            "stage=mesh_root_sig registered=1 node_mask=0 params={} gfx_aux={} compute_aux={} host_retry=false source=host_plan count={registered}",
+            info.num_params,
+            u8::from(info.gfx_aux),
+            u8::from(info.compute_aux)
+        ));
+    }
     true
 }
 
@@ -1108,13 +1112,15 @@ pub unsafe fn handle_create_pipeline_state(
             )
         });
         if hr >= 0 {
-            MESH_PSO_CREATED.fetch_add(1, Ordering::Relaxed);
-            logging::info(format_args!(
-                "stage=mesh_pso_created hr=0x{:08x} cause={} subobjects={}",
-                hr as u32,
-                hr_cause(hr),
-                sv.describe_subobjects()
-            ));
+            let created = MESH_PSO_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
+            if created <= 4 || created.is_multiple_of(1024) {
+                logging::info(format_args!(
+                    "stage=mesh_pso_created hr=0x{:08x} cause={} subobjects={} count={created}",
+                    hr as u32,
+                    hr_cause(hr),
+                    sv.describe_subobjects()
+                ));
+            }
         } else {
             MESH_PSO_FAILED.fetch_add(1, Ordering::Relaxed);
             logging::warn(format_args!(
@@ -1238,6 +1244,7 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
     });
     let pending_after = atole_mh::pending_dispatch_count(pc_list as usize);
     if emulated {
+        crate::console_list::enable_root_call_detail();
         let n = DISPATCH_EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
         if atole_mh::variant::is_fast_eligible(pso) == Some(true) {
             FAST_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1251,6 +1258,14 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
             logging::info(format_args!(
                 "stage=mesh_dispatch_emulated count={n} x={x} y={y} z={z}"
             ));
+            if crate::d3d12_host::trace_device_removal_enabled() && n <= 10 {
+                logging::warn(format_args!(
+                    "stage=mesh_dispatch_state count={n} pso=0x{pso:x} fast_eligible={:?} cl_gfx={} cl_cmp={}",
+                    atole_mh::variant::is_fast_eligible(pso),
+                    atole_mh::track::describe_root_state(pc_list as usize, true),
+                    atole_mh::track::describe_root_state(pc_list as usize, false),
+                ));
+            }
         }
     } else {
         let n = DISPATCH_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1259,8 +1274,15 @@ pub unsafe fn handle_dispatch_mesh(pc_list: *mut c_void, x: u32, y: u32, z: u32)
             SCRATCH_ALLOC_FAILED.fetch_add(1, Ordering::Relaxed);
         }
         if n <= 10 || n.is_multiple_of(1024) {
+            let game_rs = atole_mh::variant::game_rs(pso).unwrap_or(0);
+            let cl_gfx_rs = atole_mh::track::tracked_root_signature(pc_list as usize, true);
+            let cl_cmp_rs = atole_mh::track::tracked_root_signature(pc_list as usize, false);
+            let rs_registered = game_rs != 0 && atole_mh::root_sig::get_rs_info(game_rs).is_some();
             logging::warn(format_args!(
-                "stage=mesh_dispatch_skipped count={n} x={x} y={y} z={z} reason={reason}"
+                "stage=mesh_dispatch_skipped count={n} x={x} y={y} z={z} reason={reason} pso=0x{pso:x} emu_pso={} game_rs=0x{game_rs:x} cl_gfx_rs=0x{cl_gfx_rs:x} cl_cmp_rs=0x{cl_cmp_rs:x} rs_registered={} fast_eligible={:?}",
+                atole_mh::engine::is_emu_pso(pso as *mut c_void),
+                u8::from(rs_registered),
+                atole_mh::variant::is_fast_eligible(pso),
             ));
         }
     }

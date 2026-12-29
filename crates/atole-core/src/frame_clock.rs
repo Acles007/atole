@@ -199,7 +199,7 @@ impl FrameClock {
 
     /// Waits to pace the current frame if an FPS cap is active, then records
     /// the frame-time delta into the global [`FrameStats`] ring.
-    pub fn pace_and_record(&mut self, prep_us: u32) -> FrameStatsSnapshot {
+    pub fn pace_and_record(&mut self, prep_us: u32, gpu_wait_us: u32) -> FrameStatsSnapshot {
         if let Some(interval) = target_interval() {
             let now = Instant::now();
             let target = match self.next_deadline {
@@ -233,7 +233,7 @@ impl FrameClock {
         let frame = CURRENT_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         let mut stats = global_stats().lock().unwrap_or_else(|e| e.into_inner());
         if dt_us > 0 {
-            stats.push(dt_us, prep_us);
+            stats.push(dt_us, prep_us, gpu_wait_us);
         }
         stats.snapshot(frame)
     }
@@ -249,11 +249,13 @@ pub struct FrameStatsSnapshot {
     pub p95_ms: f64,
     pub p99_ms: f64,
     pub avg_prep_ms: f64,
+    pub avg_gpu_wait_ms: f64,
 }
 
 struct FrameStatsRing {
     frame_us: Box<[u32; SAMPLE_RING_CAP]>,
     prep_us: Box<[u32; SAMPLE_RING_CAP]>,
+    gpu_wait_us: Box<[u32; SAMPLE_RING_CAP]>,
     cursor: usize,
     len: usize,
     total_frames: u64,
@@ -271,6 +273,10 @@ impl FrameStatsRing {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),
+            gpu_wait_us: vec![0u32; SAMPLE_RING_CAP]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             cursor: 0,
             len: 0,
             total_frames: 0,
@@ -278,9 +284,10 @@ impl FrameStatsRing {
         }
     }
 
-    fn push(&mut self, dt_us: u32, prep_us: u32) {
+    fn push(&mut self, dt_us: u32, prep_us: u32, gpu_wait_us: u32) {
         self.frame_us[self.cursor] = dt_us;
         self.prep_us[self.cursor] = prep_us;
+        self.gpu_wait_us[self.cursor] = gpu_wait_us;
         self.cursor = (self.cursor + 1) % SAMPLE_RING_CAP;
         if self.len < SAMPLE_RING_CAP {
             self.len += 1;
@@ -323,6 +330,11 @@ impl FrameStatsRing {
         };
         let prep_sum: u64 = self.prep_us[..self.len].iter().map(|&v| u64::from(v)).sum();
         let avg_prep_ms = (prep_sum as f64 / self.len as f64) / 1000.0;
+        let gpu_wait_sum: u64 = self.gpu_wait_us[..self.len]
+            .iter()
+            .map(|&v| u64::from(v))
+            .sum();
+        let avg_gpu_wait_ms = (gpu_wait_sum as f64 / self.len as f64) / 1000.0;
         FrameStatsSnapshot {
             frame,
             samples: self.len,
@@ -332,6 +344,7 @@ impl FrameStatsRing {
             p95_ms,
             p99_ms,
             avg_prep_ms,
+            avg_gpu_wait_ms,
         }
     }
 }
@@ -348,9 +361,9 @@ fn global_clock() -> &'static Mutex<FrameClock> {
 
 /// Paces the current `Present` call according to `ATOLE_FPS_CAP` and updates
 /// the rolling frame-time statistics.
-pub fn on_present(prep_us: u32) -> FrameStatsSnapshot {
+pub fn on_present(prep_us: u32, gpu_wait_us: u32) -> FrameStatsSnapshot {
     let mut clock = global_clock().lock().unwrap_or_else(|e| e.into_inner());
-    clock.pace_and_record(prep_us)
+    clock.pace_and_record(prep_us, gpu_wait_us)
 }
 
 /// Reads the latest frame-time statistics without advancing the clock.
@@ -382,7 +395,7 @@ mod tests {
 
         let mut ring = FrameStatsRing::new();
         for i in 1..=100u32 {
-            ring.push(i * 1000, 500);
+            ring.push(i * 1000, 500, 250);
         }
         let s = ring.snapshot(100);
         assert_eq!(s.samples, 100);
@@ -390,6 +403,7 @@ mod tests {
         assert!(s.p95_ms >= 95.0 && s.p95_ms <= 96.0);
         assert!(s.p99_ms >= 99.0);
         assert!((s.avg_prep_ms - 0.5).abs() < 0.01);
+        assert!((s.avg_gpu_wait_ms - 0.25).abs() < 0.01);
         assert!(s.one_percent_low_fps > 0.0 && s.one_percent_low_fps < s.avg_fps);
     }
 
@@ -399,7 +413,7 @@ mod tests {
         set_fps_cap(60);
         let t0 = Instant::now();
         for _ in 0..4 {
-            clock.pace_and_record(100);
+            clock.pace_and_record(100, 0);
         }
         let elapsed = t0.elapsed();
         set_fps_cap(0);

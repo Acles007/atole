@@ -487,6 +487,9 @@ unsafe extern "system" fn present(
         let object = unsafe { &*(this as *const ConsoleQueue) };
         crate::presenter::present(object.pc_queue, planes, plane_parameters)
     }));
+    crate::d3d12_host::check_device_removed("queue_present", || {
+        format!("planes={planes}")
+    });
     result.unwrap_or_else(|_| {
         logging::error(format_args!("stage=console_queue_panic method=present"));
         S_OK
@@ -620,6 +623,9 @@ unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u
         let pc_fence = unsafe { crate::console_fence::resolve_pc_fence(fence) };
         // SAFETY: forwarding the console call to the real PC queue.
         let hr = unsafe { pc_signal(pc_queue, pc_fence, value) };
+        crate::d3d12_host::check_device_removed("queue_signal", || {
+            format!("value={value} hr=0x{:08x}", hr as u32)
+        });
         if hr >= 0 {
             // SAFETY: updates the title-visible fence mirror when the GPU
             // finishes `value` so `mwaitx` loops wake promptly.
@@ -658,7 +664,11 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
             unsafe { std::mem::transmute(entry) };
         let pc_fence = unsafe { crate::console_fence::resolve_pc_fence(fence) };
         // SAFETY: forwarding the console call to the real PC queue.
-        unsafe { pc_wait(pc_queue, pc_fence, value) }
+        let hr = unsafe { pc_wait(pc_queue, pc_fence, value) };
+        crate::d3d12_host::check_device_removed("queue_wait", || {
+            format!("value={value} hr=0x{:08x}", hr as u32)
+        });
+        hr
     }));
     result.unwrap_or_else(|_| {
         log_panic("wait");

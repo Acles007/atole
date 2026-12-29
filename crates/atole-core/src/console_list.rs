@@ -31,7 +31,7 @@ use mh_d3d12_raw::guids::{
     IID_ID3D12_GRAPHICS_COMMAND_LIST7, IID_ID3D12_OBJECT, IID_ID3D12_PAGEABLE, IID_IUNKNOWN,
 };
 use mh_d3d12_raw::types::{
-    D3D12BarrierGroup, D3D12CpuDescriptorHandle, D3D12GpuDescriptorHandle,
+    D3D12BarrierGroup, D3D12CpuDescriptorHandle,
     D3D12IndexBufferView, D3D12Rect, D3D12ResourceBarrier, D3D12ResourceBarrierUnion,
     D3D12ResourceUavBarrier, D3D12VertexBufferView,
     D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
@@ -282,7 +282,7 @@ fn catch_ffi<R>(slot: usize, default: R, f: impl FnOnce() -> R) -> R {
     if trace_on() && slot != 2 {
         crate::logging::info(format_args!("stage=trace_cl slot={slot}"));
     }
-    match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+    let result = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(value) => value,
         Err(_) => {
             if log_slot_once(slot) {
@@ -292,6 +292,42 @@ fn catch_ffi<R>(slot: usize, default: R, f: impl FnOnce() -> R) -> R {
             }
             default
         }
+    };
+    crate::d3d12_host::check_device_removed("console_list", || {
+        format!("slot={slot} method={}", console_slot_name(slot))
+    });
+    result
+}
+
+/// Diagnostic label for a console command-list vtable slot (used only when
+/// `ATOLE_TRACE_DEVICE_REMOVAL` is enabled).
+fn console_slot_name(slot: usize) -> &'static str {
+    match slot {
+        9 => "close",
+        12 => "draw_instanced",
+        13 => "draw_indexed_instanced",
+        16 => "copy_texture_region",
+        20 => "ia_set_primitive_topology",
+        25 => "set_pipeline_state",
+        26 => "resource_barrier",
+        32 => "set_descriptor_heaps",
+        34 => "set_graphics_root_signature",
+        36 => "set_graphics_root_descriptor_table",
+        38 => "set_graphics_root_32bit_constant",
+        40 => "set_graphics_root_32bit_constants",
+        42 => "set_graphics_root_cbv",
+        44 => "set_graphics_root_srv",
+        46 => "set_graphics_root_uav",
+        47 => "ia_set_index_buffer",
+        48 => "ia_set_vertex_buffers",
+        50 => "om_set_render_targets",
+        51 => "clear_depth_stencil_view",
+        52 => "clear_render_target_view",
+        59 | 61 => "execute_indirect",
+        83 | 85 => "copy_texture_region_x",
+        98 | 100 => "dispatch_mesh_x",
+        127 | 129 => "dispatch_mesh",
+        _ => "other",
     }
 }
 
@@ -323,6 +359,27 @@ static SHADOW_MESH_SKIPS: AtomicU64 = AtomicU64::new(0);
 static DRAW_INSTANCED_CALLS: AtomicU64 = AtomicU64::new(0);
 static DRAW_INDEXED_CALLS: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_MESH_CALLS: AtomicU64 = AtomicU64::new(0);
+static ROOT_DETAIL_ENABLED: AtomicBool = AtomicBool::new(false);
+static ROOT_DETAIL_EVENTS: AtomicU64 = AtomicU64::new(0);
+static ROOT_VA_UNMAPPED_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Starts bounded per-call root-state tracing (diagnostic, only when
+/// `ATOLE_TRACE_DEVICE_REMOVAL` is enabled). Called when the first emulated
+/// mesh PSO is bound or dispatched.
+pub(crate) fn enable_root_call_detail() {
+    if crate::d3d12_host::trace_device_removal_enabled() {
+        ROOT_DETAIL_ENABLED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn root_detail_trace() -> bool {
+    if !ROOT_DETAIL_ENABLED.load(Ordering::Relaxed)
+        || !crate::d3d12_host::trace_device_removal_enabled()
+    {
+        return false;
+    }
+    ROOT_DETAIL_EVENTS.fetch_add(1, Ordering::Relaxed) < 512
+}
 static EXECUTE_INDIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
 static MESH_INDIRECT_EMULATED: AtomicU64 = AtomicU64::new(0);
 static MESH_INDIRECT_FAILED: AtomicU64 = AtomicU64::new(0);
@@ -1020,9 +1077,16 @@ unsafe fn reset_core(
             clear_shadow_mesh_state(state);
             clear_list_uploads(state);
         }
+        let binding_pso = if !real_pipeline.is_null() {
+            real_pipeline
+        } else if !pipeline.is_null() && atole_mh::is_emu_pso(pipeline) {
+            pipeline
+        } else {
+            ptr::null_mut()
+        };
         crate::d3d12_host::forget_list_root_context(pc);
-        if !real_pipeline.is_null() {
-            crate::d3d12_host::note_list_pso(pc, real_pipeline);
+        if !binding_pso.is_null() {
+            crate::d3d12_host::note_list_pso(pc, binding_pso);
         }
         crate::mh_bridge::on_cl_reset(pc, pipeline as usize);
     }
@@ -1080,12 +1144,21 @@ unsafe extern "system" fn list_clear_state(this: *mut ConsoleList, pso: *mut c_v
         } else {
             pso
         };
+        let binding_pso = if !pso.is_null() && atole_mh::is_emu_pso(pso) {
+            pso
+        } else {
+            real_pso
+        };
         let _ = pc_call!(
             pc,
             11,
             unsafe extern "system" fn(*mut c_void, *mut c_void),
             real_pso
         );
+        crate::d3d12_host::forget_list_root_context(pc);
+        if !binding_pso.is_null() {
+            crate::d3d12_host::note_list_pso(pc, binding_pso);
+        }
         crate::mh_bridge::on_cl_clear_state(pc, pso as usize);
     });
 }
@@ -1126,11 +1199,53 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
             crate::mh_bridge::restore_host_state_if_active(pc, true, true);
         }
         atole_mh::track::on_cmd_set_pso(pc as usize, pso as usize);
+        if crate::d3d12_host::trace_device_removal_enabled() {
+            static PSO_LOG: AtomicU64 = AtomicU64::new(0);
+            if PSO_LOG.fetch_add(1, Ordering::Relaxed) < 48 {
+                let (trs, brs, hrs) = crate::d3d12_host::list_root_state(pc, true);
+                crate::logging::warn(format_args!(
+                    "stage=console_set_pso pso=0x{:x} emu={is_emu} title_rs_before=0x{trs:x} binding_host_root_before=0x{brs:x} host_rs_bound=0x{hrs:x}",
+                    pso as usize
+                ));
+            }
+        }
         if is_emu {
-            // An emulated mesh PSO is not bound on the PC list; clear any
-            // native root-binding mapping so later root calls are not
-            // redirected to the previous translated PSO's host signature.
-            crate::d3d12_host::note_list_pso(pc, std::ptr::null_mut());
+            // An emulated mesh PSO is not bound on the PC list, but its
+            // translated stages still map the title root signature/root
+            // parameters onto the synthesized host root signature carried by
+            // the mesh PSO stream; activate that binding so root calls track
+            // and bind in host-plan space. While emulation owns the stage the
+            // host list may be in the middle of a deferred emulated batch, so
+            // only tracked state is updated and host list writes are skipped.
+            enable_root_call_detail();
+            crate::d3d12_host::note_list_pso(pc, pso);
+            if let Some((graphics, host_root)) = crate::d3d12_host::rebind_root_after_pso(pc) {
+                let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
+                let active = if graphics { g_active } else { c_active };
+                atole_mh::track::retarget_root_signature(pc as usize, graphics, host_root);
+                if !active {
+                    let slot = if graphics { 30 } else { 29 };
+                    let _ = pc_call!(
+                        pc,
+                        slot,
+                        unsafe extern "system" fn(*mut c_void, *mut c_void),
+                        host_root as *mut c_void
+                    );
+                    crate::d3d12_host::note_host_root_signature(pc, graphics, host_root);
+                }
+                // SAFETY: mirrors the internal pseudo-root descriptors for the
+                // host root signature (host list only when not emulating).
+                bind_internal_root_params(pc, graphics, !active);
+            }
+            if root_detail_trace() {
+                let (trs, brs, hrs) = crate::d3d12_host::list_root_state(pc, true);
+                let (ga, ca) = crate::mh_bridge::cl_stage_flags(pc);
+                crate::logging::warn(format_args!(
+                    "stage=trace_root op=set_pso_emu pso=0x{:x} title_rs=0x{trs:x} binding_root=0x{brs:x} host_bound=0x{hrs:x} tracked_rs=0x{:x} stage_flags=({ga},{ca})",
+                    pso as usize,
+                    atole_mh::track::tracked_root_signature(pc as usize, true),
+                ));
+            }
             return;
         }
         let _ = pc_call!(
@@ -1141,6 +1256,7 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
         );
         crate::d3d12_host::note_list_pso(pc, pso);
         if let Some((graphics, host_root)) = crate::d3d12_host::rebind_root_after_pso(pc) {
+            atole_mh::track::retarget_root_signature(pc as usize, graphics, host_root);
             let slot = if graphics { 30 } else { 29 };
             let _ = pc_call!(
                 pc,
@@ -1148,9 +1264,18 @@ unsafe extern "system" fn list_set_pipeline_state(this: *mut ConsoleList, pso: *
                 unsafe extern "system" fn(*mut c_void, *mut c_void),
                 host_root as *mut c_void
             );
+            crate::d3d12_host::note_host_root_signature(pc, graphics, host_root);
             // SAFETY: binds the internal pseudo-root descriptors for the
             // native binding captured above on this live command list.
-            bind_internal_root_params(pc, graphics);
+            bind_internal_root_params(pc, graphics, true);
+        }
+        if root_detail_trace() {
+            let (trs, brs, hrs) = crate::d3d12_host::list_root_state(pc, true);
+            crate::logging::warn(format_args!(
+                "stage=trace_root op=set_pso pso=0x{:x} title_rs=0x{trs:x} binding_root=0x{brs:x} host_bound=0x{hrs:x} tracked_rs=0x{:x}",
+                pso as usize,
+                atole_mh::track::tracked_root_signature(pc as usize, true),
+            ));
         }
     });
 }
@@ -2381,8 +2506,9 @@ unsafe extern "system" fn list_set_descriptor_heaps(
 
 // SAFETY: invoked on the live PC command list `pc` after root bindings are
 // captured from the active native PSO; calls root-parameter vtable slots with
-// validated handles.
-unsafe fn bind_internal_root_params(pc: *mut c_void, graphics: bool) {
+// validated handles while mirroring the bindings into `atole-mh` tracking.
+// The host command list is only written when `bind_host` is true.
+unsafe fn bind_internal_root_params(pc: *mut c_void, graphics: bool, bind_host: bool) {
     use crate::d3d12_host::InternalRootBinding;
     let bindings = crate::d3d12_host::internal_root_bindings(pc, graphics);
     for (param, binding) in bindings {
@@ -2392,46 +2518,20 @@ unsafe fn bind_internal_root_params(pc: *mut c_void, graphics: bool) {
             ));
         }
         match binding {
-            InternalRootBinding::Table(gpu) => {
-                let slot = if graphics { 32 } else { 31 };
-                let _ = pc_call!(
-                    pc,
-                    slot,
-                    unsafe extern "system" fn(*mut c_void, u32, D3D12GpuDescriptorHandle),
-                    param,
-                    D3D12GpuDescriptorHandle { ptr: gpu }
+            InternalRootBinding::Table(gpu) => unsafe {
+                crate::d3d12_host::plan_set_root_descriptor_table(
+                    pc, graphics, bind_host, param, gpu,
                 );
-            }
-            InternalRootBinding::RootSrv(address) => {
-                let slot = if graphics { 40 } else { 39 };
-                let _ = pc_call!(
-                    pc,
-                    slot,
-                    unsafe extern "system" fn(*mut c_void, u32, u64),
-                    param,
-                    address
-                );
-            }
-            InternalRootBinding::RootUav(address) => {
-                let slot = if graphics { 42 } else { 41 };
-                let _ = pc_call!(
-                    pc,
-                    slot,
-                    unsafe extern "system" fn(*mut c_void, u32, u64),
-                    param,
-                    address
-                );
-            }
-            InternalRootBinding::RootCbv(address) => {
-                let slot = if graphics { 38 } else { 37 };
-                let _ = pc_call!(
-                    pc,
-                    slot,
-                    unsafe extern "system" fn(*mut c_void, u32, u64),
-                    param,
-                    address
-                );
-            }
+            },
+            InternalRootBinding::RootSrv(address) => unsafe {
+                crate::d3d12_host::plan_set_root_srv(pc, graphics, bind_host, param, address);
+            },
+            InternalRootBinding::RootUav(address) => unsafe {
+                crate::d3d12_host::plan_set_root_uav(pc, graphics, bind_host, param, address);
+            },
+            InternalRootBinding::RootCbv(address) => unsafe {
+                crate::d3d12_host::plan_set_root_cbv(pc, graphics, bind_host, param, address);
+            },
         }
     }
 }
@@ -2454,11 +2554,37 @@ unsafe fn set_root_signature_core(
     crate::mh_bridge::flush_pending_if_any(pc);
     let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
     let active = if graphics { g_active } else { c_active };
+    // Resolve the host-plan root signature for the active PSO binding before
+    // comparing/tracking so `atole-mh` sees the synthesized host root
+    // signature (what the translated stages and mesh PSO streams use).
+    let mapped_rs = crate::d3d12_host::note_list_root_signature(pc, graphics, rs as usize);
+    let host_rs = if rs.is_null() {
+        0
+    } else {
+        mapped_rs.unwrap_or(rs as usize)
+    };
+    if crate::d3d12_host::trace_device_removal_enabled() {
+        static RS_LOG: AtomicU64 = AtomicU64::new(0);
+        if RS_LOG.fetch_add(1, Ordering::Relaxed) < 48 {
+            let (trs, brs, hrs) = crate::d3d12_host::list_root_state(pc, graphics);
+            crate::logging::warn(format_args!(
+                "stage=console_set_rs graphics={graphics} title_rs=0x{:x} host_rs=0x{host_rs:x} active={active} ctx_title=0x{trs:x} binding_root=0x{brs:x} host_bound=0x{hrs:x}",
+                rs as usize
+            ));
+        }
+    }
+    if root_detail_trace() {
+        let (trs, brs, hrs) = crate::d3d12_host::list_root_state(pc, graphics);
+        crate::logging::warn(format_args!(
+            "stage=trace_root op=set_rs graphics={graphics} title_rs=0x{:x} host_rs=0x{host_rs:x} active={active} ctx_title=0x{trs:x} binding_root=0x{brs:x} host_bound=0x{hrs:x}",
+            rs as usize
+        ));
+    }
     if active {
         if atole_mh::track::root_signature_unchanged_while_active(
             pc as usize,
             graphics,
-            rs as usize,
+            host_rs,
         ) {
             // Re-setting the same root signature while emulation owns this
             // stage is a no-op: keep the emulated bindings cached so the host
@@ -2478,9 +2604,7 @@ unsafe fn set_root_signature_core(
             crate::mh_bridge::prepare_new_compute_root_signature(pc);
         }
     }
-    atole_mh::track::on_cmd_set_root_signature(pc as usize, graphics, rs as usize);
-    let host_rs = crate::d3d12_host::note_list_root_signature(pc, graphics, rs as usize)
-        .unwrap_or(rs as usize);
+    atole_mh::track::on_cmd_set_root_signature(pc as usize, graphics, host_rs);
     if trace_on() {
         crate::logging::info(format_args!(
             "stage=trace_cl op=set_root_signature_host graphics={graphics} title=0x{:x} host=0x{host_rs:x} pc=0x{:x}",
@@ -2495,9 +2619,10 @@ unsafe fn set_root_signature_core(
         unsafe extern "system" fn(*mut c_void, *mut c_void),
         host_rs as *mut c_void
     );
+    crate::d3d12_host::note_host_root_signature(pc, graphics, host_rs);
     // SAFETY: binds the internal pseudo-root descriptors for the host root
     // signature just set on this live command list.
-    bind_internal_root_params(pc, graphics);
+    bind_internal_root_params(pc, graphics, true);
     // Initialize host user-data root constants (zeroed) so no native shader
     // reads an uninitialized parameter before the title sets its own values.
     crate::d3d12_host::init_host_user_data(pc, graphics);
@@ -2521,51 +2646,106 @@ unsafe extern "system" fn list_set_graphics_root_signature(
     });
 }
 
+unsafe fn set_root_table_core(
+    this: *mut ConsoleList,
+    slot_index: u32,
+    handle: u64,
+    graphics: bool,
+) {
+    let pc = pc_of(this);
+    if pc.is_null() {
+        return;
+    }
+    let host_handle = if handle == 0 {
+        0
+    } else if let Some(translated) = crate::console_heap::translate_gpu_handle(handle) {
+        translated.host_gpu
+    } else {
+        if log_slot_once(if graphics { 159 } else { 158 }) {
+            crate::logging::warn(format_args!(
+                "stage=console_root_table_handle_untranslated graphics={graphics} slot={slot_index} handle=0x{handle:x}"
+            ));
+        }
+        handle
+    };
+    let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
+    let active = if graphics { g_active } else { c_active };
+    let bind_host = !active;
+    let has_binding = crate::d3d12_host::has_native_binding(pc, graphics);
+    if bind_host {
+        crate::mh_bridge::flush_pending_if_any(pc);
+        crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
+    }
+    let (title_rs, binding_root, host_rs_bound) = crate::d3d12_host::list_root_state(pc, graphics);
+    let tracked_rs = atole_mh::track::tracked_root_signature(pc as usize, graphics);
+    if root_detail_trace() {
+        crate::logging::warn(format_args!(
+            "stage=trace_root op=table graphics={graphics} slot={slot_index} handle=0x{handle:x} host_handle=0x{host_handle:x} active={active} has_binding={has_binding} bind_host={bind_host} title_rs=0x{title_rs:x} binding_root=0x{binding_root:x} host_bound=0x{host_rs_bound:x} tracked=0x{tracked_rs:x}"
+        ));
+    }
+    if bind_host {
+        let expected = if has_binding { binding_root } else { title_rs };
+        if expected != 0 && host_rs_bound != expected && tracked_rs != expected {
+            static RS_MISMATCH: AtomicU64 = AtomicU64::new(0);
+            if RS_MISMATCH.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::logging::warn(format_args!(
+                    "stage=console_root_table_rs_mismatch graphics={graphics} slot={slot_index} handle=0x{handle:x} host_handle=0x{host_handle:x} has_binding={has_binding} title_rs=0x{title_rs:x} binding_host_root=0x{binding_root:x} host_rs_bound=0x{host_rs_bound:x} tracked_rs=0x{tracked_rs:x} pc=0x{:x}",
+                    pc as usize
+                ));
+            }
+        }
+    }
+    if crate::d3d12_host::trace_device_removal_enabled() {
+        static TBL_LOG: AtomicU64 = AtomicU64::new(0);
+        if TBL_LOG.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::logging::warn(format_args!(
+                "stage=console_root_table_call graphics={graphics} slot={slot_index} handle=0x{handle:x} host_handle=0x{host_handle:x} active={active} has_binding={has_binding} bind_host={bind_host} title_rs=0x{title_rs:x} binding_host_root=0x{binding_root:x} host_rs_bound=0x{host_rs_bound:x} tracked_rs=0x{tracked_rs:x}"
+            ));
+        }
+    }
+    if has_binding {
+        // SAFETY: `pc` is the live PC command list and `handle` is the title's
+        // descriptor handle; the native root table translation validates the
+        // heap/handles and mirrors the plan-space bindings into `atole-mh`.
+        let _ = crate::d3d12_host::bind_native_root_table(
+            pc, graphics, bind_host, slot_index, handle,
+        );
+        crate::d3d12_host::check_device_removed("set_root_table_native", || {
+            format!(
+                "graphics={graphics} slot={slot_index} handle=0x{handle:x} host_handle=0x{host_handle:x} bind_host={bind_host} title_rs=0x{title_rs:x} binding_host_root=0x{binding_root:x} host_rs_bound=0x{host_rs_bound:x} tracked_rs=0x{tracked_rs:x} pc=0x{:x}",
+                pc as usize
+            )
+        });
+        return;
+    }
+    // Track the host-space handle so emulation restores/uses a valid PC GPU
+    // descriptor handle even when the title passed a console handle. For
+    // untranslated PSOs the title and host-plan parameter indices are equal.
+    // SAFETY: live command list, valid parameter and translated GPU handle.
+    unsafe {
+        crate::d3d12_host::plan_set_root_descriptor_table(
+            pc,
+            graphics,
+            bind_host,
+            slot_index,
+            host_handle,
+        );
+    }
+    crate::d3d12_host::check_device_removed("set_root_table_identity", || {
+        format!(
+            "graphics={graphics} slot={slot_index} handle=0x{handle:x} host_handle=0x{host_handle:x} bind_host={bind_host} title_rs=0x{title_rs:x} binding_host_root=0x{binding_root:x} host_rs_bound=0x{host_rs_bound:x} tracked_rs=0x{tracked_rs:x} pc=0x{:x}",
+            pc as usize
+        )
+    });
+}
+
 unsafe extern "system" fn list_set_compute_root_descriptor_table(
     this: *mut ConsoleList,
     slot_index: u32,
     handle: u64,
 ) {
     catch_ffi(35, (), || unsafe {
-        let pc = pc_of(this);
-        if pc.is_null() {
-            return;
-        }
-        let host_handle = if handle == 0 {
-            0
-        } else if let Some(translated) = crate::console_heap::translate_gpu_handle(handle) {
-            translated.host_gpu
-        } else {
-            if log_slot_once(158) {
-                crate::logging::warn(format_args!(
-                    "stage=console_root_table_handle_untranslated graphics=false slot={slot_index} handle=0x{handle:x}"
-                ));
-            }
-            handle
-        };
-        // Track the host-space handle so emulation restores/uses a valid PC
-        // GPU descriptor handle even when the title passed a console handle.
-        atole_mh::track::on_cmd_root_table(pc as usize, false, slot_index, host_handle);
-        let (_, c_active) = crate::mh_bridge::cl_stage_flags(pc);
-        if c_active {
-            return;
-        }
-        crate::mh_bridge::flush_pending_if_any(pc);
-        crate::mh_bridge::restore_host_state_if_active(pc, false, true);
-        if crate::d3d12_host::has_native_binding(pc, false) {
-            // SAFETY: `pc` is the live PC command list and `handle` is the
-            // title's descriptor handle; the native root table translation
-            // validates the heap/handles before binding.
-            let _ = crate::d3d12_host::bind_native_root_table(pc, false, slot_index, handle);
-            return;
-        }
-        let _ = pc_call!(
-            pc,
-            31,
-            unsafe extern "system" fn(*mut c_void, u32, D3D12GpuDescriptorHandle),
-            slot_index,
-            D3D12GpuDescriptorHandle { ptr: host_handle }
-        );
+        set_root_table_core(this, slot_index, handle, false);
     });
 }
 
@@ -2575,45 +2755,7 @@ unsafe extern "system" fn list_set_graphics_root_descriptor_table(
     handle: u64,
 ) {
     catch_ffi(36, (), || unsafe {
-        let pc = pc_of(this);
-        if pc.is_null() {
-            return;
-        }
-        let host_handle = if handle == 0 {
-            0
-        } else if let Some(translated) = crate::console_heap::translate_gpu_handle(handle) {
-            translated.host_gpu
-        } else {
-            if log_slot_once(159) {
-                crate::logging::warn(format_args!(
-                    "stage=console_root_table_handle_untranslated graphics=true slot={slot_index} handle=0x{handle:x}"
-                ));
-            }
-            handle
-        };
-        // Track the host-space handle so emulation restores/uses a valid PC
-        // GPU descriptor handle even when the title passed a console handle.
-        atole_mh::track::on_cmd_root_table(pc as usize, true, slot_index, host_handle);
-        let (g_active, _) = crate::mh_bridge::cl_stage_flags(pc);
-        if g_active {
-            return;
-        }
-        crate::mh_bridge::flush_pending_if_any(pc);
-        crate::mh_bridge::restore_host_state_if_active(pc, true, false);
-        if crate::d3d12_host::has_native_binding(pc, true) {
-            // SAFETY: `pc` is the live PC command list and `handle` is the
-            // title's descriptor handle; the native root table translation
-            // validates the heap/handles before binding.
-            let _ = crate::d3d12_host::bind_native_root_table(pc, true, slot_index, handle);
-            return;
-        }
-        let _ = pc_call!(
-            pc,
-            32,
-            unsafe extern "system" fn(*mut c_void, u32, D3D12GpuDescriptorHandle),
-            slot_index,
-            D3D12GpuDescriptorHandle { ptr: host_handle }
-        );
+        set_root_table_core(this, slot_index, handle, true);
     });
 }
 
@@ -2630,30 +2772,39 @@ unsafe fn set_root_const1_core(
     }
     let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
     let active = if graphics { g_active } else { c_active };
-    if active {
-        atole_mh::track::on_cmd_root_const1(
-            pc as usize,
-            graphics,
-            slot_index,
-            value,
-            offset,
-        );
-        return;
+    let bind_host = !active;
+    if root_detail_trace() {
+        crate::logging::warn(format_args!(
+            "stage=trace_root op=const1 graphics={graphics} slot={slot_index} value=0x{value:x} offset={offset} active={active} bind_host={bind_host}"
+        ));
     }
-    crate::mh_bridge::flush_pending_if_any(pc);
-    crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
-    atole_mh::track::on_cmd_root_const1(pc as usize, graphics, slot_index, value, offset);
-    let targets = match crate::d3d12_host::host_root_constant_targets(
-        pc, graphics, slot_index, offset, 1,
-    ) {
-        crate::d3d12_host::RootConstantLookup::Host(targets) => targets,
+    match crate::d3d12_host::host_root_constant_targets(pc, graphics, slot_index, offset, 1) {
+        crate::d3d12_host::RootConstantLookup::Host(targets) => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_const1 graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset} targets={targets:?}"
+                ));
+            }
+            if bind_host {
+                crate::mh_bridge::flush_pending_if_any(pc);
+                crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
+            }
+            for host_dword in targets.first().into_iter().flatten() {
+                // SAFETY: live command list, host user-data parameter 0 and a
+                // valid host dword index from the active PSO binding.
+                unsafe {
+                    crate::d3d12_host::plan_set_root_32bit_constant(
+                        pc, graphics, bind_host, 0u32, value, *host_dword,
+                    );
+                }
+            }
+        }
         crate::d3d12_host::RootConstantLookup::Unused => {
             if trace_on() {
                 crate::logging::info(format_args!(
                     "stage=trace_cl op=root_const1_unused graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset}"
                 ));
             }
-            Vec::new()
         }
         crate::d3d12_host::RootConstantLookup::Unknown => {
             if trace_on() {
@@ -2661,33 +2812,22 @@ unsafe fn set_root_const1_core(
                     "stage=trace_cl op=root_const1_unknown graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset}"
                 ));
             }
-            let slot = if graphics { 34 } else { 33 };
-            let _ = pc_call!(
-                pc,
-                slot,
-                unsafe extern "system" fn(*mut c_void, u32, u32, u32),
-                slot_index,
-                value,
-                offset
-            );
-            return;
+            if bind_host {
+                crate::mh_bridge::flush_pending_if_any(pc);
+                crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
+            }
+            // SAFETY: live command list and caller root parameter/offset.
+            unsafe {
+                crate::d3d12_host::plan_set_root_32bit_constant(
+                    pc,
+                    graphics,
+                    bind_host,
+                    slot_index,
+                    value,
+                    offset,
+                );
+            }
         }
-    };
-    if trace_on() {
-        crate::logging::info(format_args!(
-            "stage=trace_cl op=root_const1 graphics={graphics} title_slot={slot_index} value=0x{value:x} offset={offset} targets={targets:?}"
-        ));
-    }
-    let slot = if graphics { 34 } else { 33 };
-    for host_dword in targets.first().into_iter().flatten() {
-        let _ = pc_call!(
-            pc,
-            slot,
-            unsafe extern "system" fn(*mut c_void, u32, u32, u32),
-            0u32,
-            value,
-            *host_dword
-        );
     }
 }
 
@@ -2727,20 +2867,23 @@ unsafe fn set_root_consts_core(
     }
     let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
     let active = if graphics { g_active } else { c_active };
-    if active {
-        if !values.is_null() && count > 0 {
-            let slice = std::slice::from_raw_parts(values, count as usize);
-            atole_mh::track::on_cmd_root_const_n(pc as usize, graphics, slot_index, slice, offset);
-        }
-        return;
+    let bind_host = !active;
+    if root_detail_trace() {
+        let first = if values.is_null() || count == 0 {
+            0
+        } else {
+            unsafe { *values }
+        };
+        crate::logging::warn(format_args!(
+            "stage=trace_root op=consts graphics={graphics} slot={slot_index} count={count} offset={offset} first=0x{first:x} active={active} bind_host={bind_host}"
+        ));
     }
-    crate::mh_bridge::flush_pending_if_any(pc);
-    crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
-    if !values.is_null() && count > 0 {
-        let slice = std::slice::from_raw_parts(values, count as usize);
-        atole_mh::track::on_cmd_root_const_n(pc as usize, graphics, slot_index, slice, offset);
-    }
-    let slot = if graphics { 36 } else { 35 };
+    let slice: &[u32] = if values.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: caller passes `count` readable dwords at `values`.
+        std::slice::from_raw_parts(values, count as usize)
+    };
     match crate::d3d12_host::host_root_constant_targets(pc, graphics, slot_index, offset, count) {
         crate::d3d12_host::RootConstantLookup::Unused => {
             if trace_on() {
@@ -2755,49 +2898,46 @@ unsafe fn set_root_consts_core(
                     "stage=trace_cl op=root_consts_unknown graphics={graphics} title_slot={slot_index} count={count} offset={offset}"
                 ));
             }
-            let _ = pc_call!(
-                pc,
-                slot,
-                unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32),
-                slot_index,
-                count,
-                values.cast::<c_void>(),
-                offset
-            );
+            if bind_host {
+                crate::mh_bridge::flush_pending_if_any(pc);
+                crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
+            }
+            // SAFETY: live command list, caller root parameter/dwords offset,
+            // and the validated `slice`.
+            unsafe {
+                crate::d3d12_host::plan_set_root_32bit_constants(
+                    pc, graphics, bind_host, slot_index, slice, offset,
+                );
+            }
         }
         crate::d3d12_host::RootConstantLookup::Host(targets) => {
             if trace_on() {
-                let vals: Vec<String> = if values.is_null() {
-                    Vec::new()
-                } else {
-                    std::slice::from_raw_parts(values, count as usize)
-                        .iter()
-                        .map(|v| format!("0x{v:x}"))
-                        .collect()
-                };
+                let vals: Vec<String> =
+                    slice.iter().map(|v| format!("0x{v:x}")).collect();
                 crate::logging::info(format_args!(
                     "stage=trace_cl op=root_consts graphics={graphics} title_slot={slot_index} count={count} offset={offset} values=[{}] targets={targets:?}",
                     vals.join(",")
                 ));
             }
-            if values.is_null() {
+            if slice.is_empty() {
                 return;
             }
-            let slice = std::slice::from_raw_parts(values, count as usize);
-            let single_slot = if graphics { 34 } else { 33 };
+            if bind_host {
+                crate::mh_bridge::flush_pending_if_any(pc);
+                crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
+            }
             for (index, host_dwords) in targets.iter().enumerate() {
                 let Some(&value) = slice.get(index) else {
                     break;
                 };
                 for &host_dword in host_dwords {
-                    let _ = pc_call!(
-                        pc,
-                        single_slot,
-                        unsafe extern "system" fn(*mut c_void, u32, u32, u32),
-                        0u32,
-                        value,
-                        host_dword
-                    );
+                    // SAFETY: live command list, host user-data parameter 0
+                    // and a valid host dword index from the PSO binding.
+                    unsafe {
+                        crate::d3d12_host::plan_set_root_32bit_constant(
+                            pc, graphics, bind_host, 0u32, value, host_dword,
+                        );
+                    }
                 }
             }
         }
@@ -2839,6 +2979,28 @@ unsafe fn set_root_va_core(
     if pc.is_null() {
         return;
     }
+    let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
+    let active = if graphics { g_active } else { c_active };
+    let bind_host = !active;
+    // Resolve the host root parameter first so unused slots never trigger a
+    // title root shadow copy or a host root descriptor write.
+    let (host_param, is_host_binding) = match crate::d3d12_host::host_root_param(
+        pc,
+        graphics,
+        va_kind.min(2) as u8,
+        slot_index,
+    ) {
+        crate::d3d12_host::RootParamLookup::Host(host_param) => (host_param, true),
+        crate::d3d12_host::RootParamLookup::Unused => {
+            if trace_on() {
+                crate::logging::info(format_args!(
+                    "stage=trace_cl op=root_va_unused graphics={graphics} kind={va_kind} title_slot={slot_index} title_va=0x{address:x}"
+                ));
+            }
+            return;
+        }
+        crate::d3d12_host::RootParamLookup::Unknown => (slot_index, false),
+    };
     // Translate the title GPU virtual address to the host PC buffer VA through
     // the backing registered by CreateResourceAtAddress (or shadow). Emulation
     // and host-state restoration both operate on host-space VAs, so the tracked
@@ -2868,70 +3030,59 @@ unsafe fn set_root_va_core(
     } else {
         crate::mh_bridge::translate_title_va(address)
     };
-    let host_address = host_address_opt.unwrap_or(0);
-    atole_mh::track::on_cmd_root_va(pc as usize, graphics, va_kind, slot_index, host_address);
-    let (g_active, c_active) = crate::mh_bridge::cl_stage_flags(pc);
-    let active = if graphics { g_active } else { c_active };
-    if active {
-        return;
-    }
-    if host_address_opt.is_none() {
-        if address != 0 && log_slot_once(100 + va_kind as usize) {
-            crate::logging::warn(format_args!(
-                "stage=console_root_va_unmapped va_kind={va_kind} graphics={graphics} address=0x{address:x}"
-            ));
-        }
-        return;
-    }
-    crate::mh_bridge::flush_pending_if_any(pc);
-    crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
-    // Resolve the host root parameter so unused slots never trigger a title
-    // root descriptor write.
-    let lookup = crate::d3d12_host::host_root_param(
-        pc,
-        graphics,
-        va_kind.min(2) as u8,
-        slot_index,
-    );
-    let (host_param, is_host_binding) = match lookup {
-        crate::d3d12_host::RootParamLookup::Host(host_param) => (host_param, true),
-        crate::d3d12_host::RootParamLookup::Unused => {
-            if trace_on() {
-                crate::logging::info(format_args!(
-                    "stage=trace_cl op=root_va_unused graphics={graphics} kind={va_kind} title_slot={slot_index} title_va=0x{address:x}"
-                ));
+    let unmapped = host_address_opt.is_none();
+    let host_address = match host_address_opt {
+        Some(host_va) => host_va,
+        None => {
+            if address != 0 {
+                let n = ROOT_VA_UNMAPPED_COUNTS[va_kind.min(2) as usize]
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if n <= 8 || n.is_multiple_of(1024) {
+                    crate::logging::warn(format_args!(
+                        "stage=console_root_va_unmapped va_kind={va_kind} graphics={graphics} address=0x{address:x} count={n} active={active}"
+                    ));
+                }
             }
-            return;
+            // A PC root descriptor bound to VA 0 makes shader reads fault on
+            // the GPU (hang/removal); substitute a valid zeroed host buffer so
+            // unmapped title buffers read as zeros instead.
+            crate::d3d12_host::fallback_root_va(va_kind).unwrap_or(0)
         }
-        crate::d3d12_host::RootParamLookup::Unknown => (slot_index, false),
     };
-    let slot = match (graphics, va_kind) {
-        (false, 0) => 37,
-        (true, 0) => 38,
-        (false, 1) => 39,
-        (true, 1) => 40,
-        (false, _) => 41,
-        (true, _) => 42,
-    };
-    if trace_on() {
-        crate::logging::info(format_args!(
-            "stage=trace_cl op=root_va graphics={graphics} kind={va_kind} title_slot={slot_index} host_param={host_param} title_va=0x{address:x} host_va=0x{host_address:x} host_binding={is_host_binding}"
+    let root_uav_table = va_kind == 2 && slot_index < 64 && is_host_binding;
+    if root_detail_trace() {
+        crate::logging::warn(format_args!(
+            "stage=trace_root op=root_va graphics={graphics} kind={va_kind} title_slot={slot_index} host_param={host_param} title_va=0x{address:x} host_va=0x{host_address:x} unmapped={unmapped} host_binding={is_host_binding} active={active} bind_host={bind_host}"
         ));
     }
-    if va_kind == 2 && slot_index < 64 && is_host_binding {
+    if trace_on() {
+        crate::logging::info(format_args!(
+            "stage=trace_cl op=root_va graphics={graphics} kind={va_kind} title_slot={slot_index} host_param={host_param} title_va=0x{address:x} host_va=0x{host_address:x} host_binding={is_host_binding} unmapped={unmapped}"
+        ));
+    }
+    if bind_host {
+        crate::mh_bridge::flush_pending_if_any(pc);
+        crate::mh_bridge::restore_host_state_if_active(pc, graphics, !graphics);
+    }
+    if root_uav_table {
         // Root UAVs below slot 64 are one-view descriptor tables in the
         // synthesized host root signature; bind a valid null table rather than
         // calling Set*RootUnorderedAccessView on a table parameter.
-        let _ = crate::d3d12_host::bind_null_root_uav_table(pc, graphics, host_param);
+        let _ = crate::d3d12_host::bind_null_root_uav_table(pc, graphics, bind_host, host_param);
         return;
     }
-    let _ = pc_call!(
-        pc,
-        slot,
-        unsafe extern "system" fn(*mut c_void, u32, u64),
-        host_param,
-        host_address
-    );
+    match va_kind {
+        0 => unsafe {
+            crate::d3d12_host::plan_set_root_cbv(pc, graphics, bind_host, host_param, host_address);
+        },
+        1 => unsafe {
+            crate::d3d12_host::plan_set_root_srv(pc, graphics, bind_host, host_param, host_address);
+        },
+        _ => unsafe {
+            crate::d3d12_host::plan_set_root_uav(pc, graphics, bind_host, host_param, host_address);
+        },
+    }
 }
 
 unsafe extern "system" fn list_set_compute_root_cbv(

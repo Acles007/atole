@@ -698,6 +698,12 @@ unsafe fn list_set_gfx_consts(list: *mut c_void, slot: u32, values: &[u32], offs
     unsafe { f(list, slot, values.len() as u32, values.as_ptr().cast(), offset) };
 }
 
+unsafe fn list_set_gfx_root_srv(list: *mut c_void, slot: u32, address: u64) {
+    let f: unsafe extern "system" fn(*mut c_void, u32, u64) =
+        unsafe { std::mem::transmute(vtable_entry(list, 44)) };
+    unsafe { f(list, slot, address) };
+}
+
 unsafe fn list_set_topology(list: *mut c_void, topology: u32) {
     let f: unsafe extern "system" fn(*mut c_void, u32) =
         unsafe { std::mem::transmute(vtable_entry(list, 20)) };
@@ -1341,6 +1347,41 @@ fn gpu_fallback_pso_linkage_and_pixels_v01016() {
 }
 
 #[test]
+fn internal_descriptor_heaps_use_runtime_increment() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(host) = acquire_host() else {
+        eprintln!("mesh GPU test skipped: no D3D12 host device");
+        return;
+    };
+    let dev = host.device.as_ptr().cast::<c_void>();
+    let expected_view = descriptor_increment(host, dev, 0);
+    let expected_sampler = descriptor_increment(host, dev, 1);
+    assert!(expected_view >= 32, "view stride {expected_view}");
+    assert!(expected_sampler >= 16, "sampler stride {expected_sampler}");
+    let _ = drain_debug(dev);
+    let (view_stride, sampler_stride, view_gpu, table_gpu) =
+        with_internal(host, |resources| {
+            let handles = handles_of(resources);
+            (
+                resources.view_stride,
+                resources.sampler_stride,
+                resources.view_gpu,
+                handles.table_gpu,
+            )
+        })
+        .expect("internal descriptor resources");
+    assert_eq!(view_stride, expected_view);
+    assert_eq!(sampler_stride, expected_sampler);
+    assert_eq!(
+        table_gpu,
+        view_gpu + u64::from(TABLE_LIST_SLOT) * view_stride,
+        "internal table-list slot must be addressed with the runtime descriptor increment"
+    );
+    assert_eq!(unsafe { device_removed_reason(host, dev) }, 0);
+    assert_debug_clean(dev, "internal descriptor heaps runtime increment");
+}
+
+#[test]
 fn gpu_scratch_cross_cl_reuse_96mib_v01016() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _layout_guard = crate::console_list::TEST_NEWER_LAYOUT_LOCK
@@ -1718,5 +1759,265 @@ fn gpu_console_list_coexistence_state_restore_v01016() {
     release(pso_b);
     release(pso_a);
     release(rs);
+    reset_overrides();
+}
+
+const PS_ROOT_CONST_COLOR: &str = r#"
+cbuffer Color : register(b0) { float4 color; };
+float4 main() : SV_Target { return color; }
+"#;
+
+/// Real-title topology: the mesh PSO stream carries a synthesized host-plan
+/// root signature while the console command list binds a *different* title
+/// root signature, and root constants are set in title parameter/dword space.
+/// The root binding must translate the signature and constants into host-plan
+/// space so `DispatchMesh` emulates instead of skipping with
+/// `pso_rejected_or_rs_mismatch`.
+#[test]
+fn gpu_mesh_plan_root_binding_translates_title_rs_and_constants_v01016() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _layout_guard = crate::console_list::TEST_NEWER_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::console_list::set_newer_layout(true);
+    let Some(host) = acquire_host() else {
+        eprintln!("mesh GPU test skipped: no D3D12 host device");
+        return;
+    };
+    let Ok(dxc) = DxcSession::discover() else {
+        eprintln!("mesh GPU test skipped: DXC unavailable");
+        return;
+    };
+    let dev = host.device.as_ptr().cast::<c_void>();
+    let _ = drain_debug(dev);
+    atole_mh::set_topo_cache_enabled_override(Some(false));
+    atole_mh::set_barrier_fusion_override(Some(true));
+    atole_mh::set_scratch_pool_mb_override(Some(96));
+    atole_mh::debug_reset_scratch_stats();
+    atole_mh::debug_reset_inflight_stats();
+    atole_mh::variant::clear();
+    let baseline = mh_bridge::stats();
+
+    // Title root signature: one root-constants parameter at b0 space 0.
+    let title_rs = create_registered_rs(host, dev).expect("title root signature");
+
+    // Translated-stage fixture: the title constant at (slot 0, dword 1..5)
+    // fills the synthesized plan's user-data dwords 0..4.
+    let plan_ps = HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![0x44, 0x58, 0x42, 0x43],
+        user_data: (0..4u32)
+            .map(|i| UserData {
+                index: i,
+                slot: 0,
+                root: RootType::Constants,
+                dword: i + 1,
+            })
+            .collect(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![3],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
+    };
+    let stages = [(&plan_ps, D3D12_SHADER_VISIBILITY_PIXEL)];
+    let plan_root =
+        create_root_signature_for_stages(host, &stages, false).expect("plan root signature");
+    let plan_root_ptr = plan_root.as_ptr() as *mut c_void;
+    assert_ne!(
+        plan_root_ptr as usize, title_rs as usize,
+        "title and synthesized host root signatures must be distinct objects"
+    );
+
+    let ms = compile(&dxc, "ms_6_5", MS_WAVE_QUAD).expect("compile MS");
+    let ps = compile(&dxc, "ps_6_0", PS_ROOT_CONST_COLOR).expect("compile PS");
+    let ps_fixed = compile(&dxc, "ps_6_0", PS_FIXED_55_77_99).expect("compile fixed PS");
+    let mut mesh_pso = ptr::null_mut();
+    {
+        let mut buf = atole_mh::AlignedStreamBuf::new();
+        append_mesh_stream_subobjects(&mut buf, plan_root_ptr, &ms, &ps);
+        let desc = buf.as_mut_stream_desc();
+        let hr = unsafe {
+            mh_bridge::handle_create_pipeline_state(
+                dev,
+                &desc,
+                &IID_ID3D12_PIPELINE_STATE,
+                &mut mesh_pso,
+            )
+        };
+        assert!(
+            hr >= 0 && !mesh_pso.is_null(),
+            "mesh plan PSO hr=0x{:08x}",
+            hr as u32
+        );
+    }
+    let mut mesh_fixed = ptr::null_mut();
+    {
+        let mut buf = atole_mh::AlignedStreamBuf::new();
+        append_mesh_stream_subobjects(&mut buf, plan_root_ptr, &ms, &ps_fixed);
+        let desc = buf.as_mut_stream_desc();
+        let hr = unsafe {
+            mh_bridge::handle_create_pipeline_state(
+                dev,
+                &desc,
+                &IID_ID3D12_PIPELINE_STATE,
+                &mut mesh_fixed,
+            )
+        };
+        assert!(
+            hr >= 0 && !mesh_fixed.is_null(),
+            "mesh fixed plan PSO hr=0x{:08x}",
+            hr as u32
+        );
+    }
+    let plan_root_control =
+        create_root_signature_for_stages(host, &stages, false).expect("plan root signature 2");
+    register_pso_root_binding(mesh_fixed, &stages, plan_root, false, Vec::new());
+    register_pso_root_binding(mesh_pso, &stages, plan_root_control, false, Vec::new());
+
+    let rt = create_rt(host, dev).expect("render target");
+    let readback = create_buffer(
+        host,
+        dev,
+        READBACK_BYTES,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )
+    .expect("readback");
+    let rtv_heap = create_descriptor_heap(
+        host,
+        dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    )
+    .expect("rtv heap");
+    let rtv = heap_cpu_start(rtv_heap);
+    create_rtv(host, dev, rt, rtv);
+    let srv_heap = create_descriptor_heap(
+        host,
+        dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    )
+    .expect("srv heap");
+    let allocator = create_allocator(host, dev).expect("allocator");
+    let list = create_console_list(host, dev, allocator).expect("console list");
+    let queue = shared_console_queue(host, dev);
+    let fence = create_fence(host, dev).expect("fence");
+    let pc_list = unsafe { crate::console_list::resolve_pc_list(list) };
+
+    let want = [51u8, 102, 153, 255];
+    let floats = [
+        f32::from(want[0]) / 255.0,
+        f32::from(want[1]) / 255.0,
+        f32::from(want[2]) / 255.0,
+        f32::from(want[3]) / 255.0,
+    ];
+    let words = [
+        floats[0].to_bits(),
+        floats[1].to_bits(),
+        floats[2].to_bits(),
+        floats[3].to_bits(),
+    ];
+    unsafe {
+        list_set_rs(list, title_rs);
+        list_set_topology(list, 4);
+        list_set_rtv(list, rtv);
+        list_clear_rtv(list, rtv);
+        list_set_descriptor_heaps(list, &[srv_heap]);
+        // Control: fixed-color PS on the same synthesized plan root signature.
+        list_set_pso(list, mesh_fixed);
+        list_set_viewport(list, 0.0, 0.0, 1.0, RT_HEIGHT as f32);
+        list_set_scissor(list, 0, 0, 1, RT_HEIGHT as i32);
+        list_dispatch_mesh(list, 1, 1, 1);
+        // Candidate: PS reads root constants set in title parameter space.
+        list_set_pso(list, mesh_pso);
+        assert_eq!(
+            atole_mh::track::tracked_root_signature(pc_list as usize, true),
+            plan_root_ptr as usize,
+            "tracked root signature must be the mesh PSO's host plan signature"
+        );
+        // An unmapped non-zero title root SRV must track the valid zeroed host
+        // buffer VA (never VA 0, which makes shader reads fault on the GPU).
+        list_set_gfx_root_srv(list, 3, 0xdead_0000_0000);
+        let zero_srv = crate::d3d12_host::fallback_root_va(1).expect("zero srv VA");
+        assert_ne!(zero_srv, 0);
+        let state = atole_mh::track::describe_root_state(pc_list as usize, true);
+        assert!(
+            state.contains(&format!("1:srv(0x{zero_srv:x})")),
+            "unmapped root SRV must track the zero-buffer fallback (state={state})"
+        );
+        // Title constant offset 1..5 maps onto host plan user-data dwords 0..4.
+        list_set_gfx_consts(list, 0, &words, 1);
+        list_set_viewport(list, 1.0, 0.0, 1.0, RT_HEIGHT as f32);
+        list_set_scissor(list, 1, 0, 2, RT_HEIGHT as i32);
+        list_dispatch_mesh(list, 1, 1, 1);
+        // Barrier through the console list so it flushes Barrier-Fusion
+        // pending dispatches before the copy.
+        list_barrier_transition(list, rt, STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list_copy_rt_to_readback(pc_list, rt, readback);
+    }
+    let close_hr = unsafe { list_close(list) };
+    assert_eq!(close_hr, 0, "Close hr=0x{:08x}", close_hr as u32);
+    unsafe {
+        queue_execute_lists(queue, &[list]);
+        let hr = queue_signal(queue, fence, 1);
+        assert!(hr >= 0, "Signal hr=0x{:08x}", hr as u32);
+        assert!(wait_fence(fence, 1, Duration::from_secs(15)), "fence timeout");
+    }
+    assert_eq!(unsafe { device_removed_reason(host, dev) }, 0);
+    let px_fixed = unsafe { readback_pixel(readback, 0, 0) };
+    let px = unsafe { readback_pixel(readback, 1, 0) };
+    let stats = mh_bridge::stats();
+    eprintln!("plan root binding stats={stats:?} px_fixed={px_fixed:?} px={px:?}");
+    assert_eq!(
+        px_fixed,
+        [55u8, 77, 99, 255],
+        "control fixed-color plan dispatch pixel"
+    );
+    assert_eq!(
+        px, want,
+        "plan root-binding constant translation pixel (got {px:?})"
+    );
+    assert_eq!(stats.emulated_false, baseline.emulated_false);
+    assert_eq!(stats.scratch_alloc_failed, baseline.scratch_alloc_failed);
+    assert_eq!(stats.driver_pso_failure, baseline.driver_pso_failure);
+    assert!(
+        stats.dispatch_emulated > baseline.dispatch_emulated
+            || stats.fallback_count > baseline.fallback_count
+            || stats.fast_count > baseline.fast_count,
+        "mesh dispatch must emulate (stats={stats:?})"
+    );
+    assert_eq!(stats.codegen_rev, "v11_cg14");
+    assert_eq!(atole_mh::debug_scratch_clamped(), 0);
+    assert_debug_clean(dev, "mesh plan root binding test");
+
+    unsafe { crate::mh_bridge::on_cl_destroyed(pc_list) };
+    release(list);
+    release(allocator);
+    release(fence);
+    release(srv_heap);
+    release(rtv_heap);
+    release(readback);
+    release(rt);
+    release(mesh_fixed);
+    release(mesh_pso);
+    release(title_rs);
     reset_overrides();
 }
